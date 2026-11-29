@@ -880,6 +880,18 @@ const DEG = Math.PI / 180;
 // (COUNTRY KIT: on a suit whose own design is in those places, main.cpp moves them: ECHO SUIT's back print over its
 // identity disc, VECTOR's and NIGHTFORGE's on the left shoulder blade, VANGUARD's feminine crest on the chest plate,
 // PELURU LAYERED DRESS's lying on its flounced neckline along the hem)
+// FLAGS ON EVERY OUTFIT (0.3.27, astrobleem's patch 0005; main.cpp kFlagSpots): where a suit's own straps, rose, scarf,
+// studs or trim lie in the usual places, each print on plain cloth near them: [suit, feminine, back, yaw, pitch, x, y, z, size]
+const FLAG_SPOTS = [
+  [7, true, true, -8.8, 17.8, -0.090, -0.1784, 0.0730, 0.08], [7, false, true, -1.5, 2.7, -0.100, -0.1201, 0.1255, 0.09],
+  [7, true, false, -152.8, -48.3, -0.100, -0.1128, -0.1522, 0.055], [7, false, false, -159.9, -3.6, -0.100, -0.1446, -0.1477, 0.055],
+  [10, true, true, 2.2, -10.4, 0.040, -0.0688, 0.0907, 0.08],
+  [10, true, false, 173.5, -44.5, 0.080, -0.1190, -0.1601, 0.055], [10, false, false, 164.7, -12.0, 0.080, -0.1438, -0.1501, 0.055],
+  [15, true, false, 169.2, -30.7, -0.070, -0.1299, -0.1775, 0.055], [15, false, false, -165.6, 4.8, -0.080, -0.1519, -0.1555, 0.055],
+  [17, true, true, -2.2, -10.4, -0.040, -0.0688, 0.0907, 0.10], [17, false, true, 3.0, -7.9, -0.050, -0.0775, 0.1211, 0.11],
+  [17, true, false, -170.1, -52.7, 0.050, -0.0955, -0.1413, 0.04], [17, false, false, -154.1, -2.1, -0.080, -0.1874, -0.1455, 0.05],
+  [20, true, false, -178.8, -48.3, 0.080, -0.1098, -0.1552, 0.055], [20, false, false, 163.6, -10.1, 0.080, -0.1427, -0.1534, 0.055],
+];
 function printBoxes(fem, suit) {
   const qx = (a) => new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), a);
   const qy = (a) => new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), a);
@@ -899,9 +911,15 @@ function printBoxes(fem, suit) {
     crest.q = fem ? qy(153.5 * DEG).multiply(qx(-38.8 * DEG)) : qy(165.0 * DEG).multiply(qx(3.4 * DEG));
     crest.p = fem ? [0.100, -0.125, -0.1663] : [0.090, -0.150, -0.1492]; crest.depth = 0.06;
   }
+  crest.size = 0.055;
+  for (const [s, f, isBack, yaw, pitch, x, y, z, size] of FLAG_SPOTS) {
+    if (s !== suit || f !== !!fem) continue;
+    const b = isBack ? back : crest;
+    b.q = qy(yaw * DEG).multiply(qx(pitch * DEG)); b.p = [x, y, z]; b.size = size; b.depth = 0.08;
+  }
   return [
     { q: back.q, p: back.p, size: [back.size, back.size / 1.5, back.depth] },
-    { q: crest.q, p: crest.p, size: [0.055, 0.055 / 1.5, crest.depth] },
+    { q: crest.q, p: crest.p, size: [crest.size, crest.size / 1.5, crest.depth] },
   ];
 }
 function decalCoords(M, fem, suit) {   // each vertex's place in both boxes, and which way its normal faces through them
