@@ -2909,7 +2909,9 @@ bool Game::botRopeShape(int p, const PlayerInput& in, Vec3* pts, float& floor, V
     touch = {};
     float weight = 0.f;
     for (int i = 0; i < kRopePts; ++i) {
-        const float u = (float)i / (float)(kRopePts - 1), bow = std::sin(kPi * u);
+        // (never below 0: at u = 1 the float sin of kPi is -9e-8, and its pow(.., 0.7) was NaN, the rope's last point
+        // NaN every frame; found by the asset viewer's THE ROPE, 2026-11-28)
+        const float u = (float)i / (float)(kRopePts - 1), bow = std::max(0.f, std::sin(kPi * u));
         const float a = ang - kRopeTrail * bow;
         Vec3 P = A + (B - A) * u + (fwd * std::cos(a) - kUp * std::sin(a)) * (reach * std::pow(bow, 0.7f));
         // (near the floor it curves down onto it, a bend about kRopeBend round; past it, it lies along it, the rest of

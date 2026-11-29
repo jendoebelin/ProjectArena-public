@@ -1,6 +1,12 @@
 """Builds and runs the arena room test against a private relay on 127.0.0.1:47781 (always stopped afterwards).
-Usage: python -I tools/run_room_test.py"""
+Usage: python -I tools/run_room_test.py
+
+One at a time on this computer (the PICO session's finding, 2026-11-28: two runs started together, one relay couldn't
+bind 47781 and both runs' players joined the other's relay: false failures in both): a run holds TCP 127.0.0.1:47819
+from start to end and waits up to 20 minutes for another run to let go of it. A relay that never starts listening
+fails the run as "port in use", not as the game's failures. (Runs from before this guard don't hold 47819.)"""
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -10,6 +16,22 @@ b = subprocess.run(['cmd.exe', '/c', os.path.join(ROOT, 'tools', 'run_room_test.
 if b.returncode:
     print(b.stdout[-3000:], b.stderr[-2000:])
     sys.exit('build failed')
+guard = socket.socket(socket.AF_INET, socket.SOCK_STREAM)   # (this run's turn: held until the process ends)
+if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+    guard.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+waited = 0
+while True:
+    try:
+        guard.bind(('127.0.0.1', 47819))
+        guard.listen(1)
+        break
+    except OSError:
+        if waited == 0:
+            print('  (another room test is running on this computer: waiting for it)', flush=True)
+        if waited >= 1200:
+            sys.exit('port in use: another room test held 127.0.0.1:47819 for 20 minutes')
+        time.sleep(5)
+        waited += 5
 stats_db = os.path.join(ROOT, 'build', 'tests', 'room_test_stats.db')   # a fresh statistics table each run
 if os.path.exists(stats_db):
     os.remove(stats_db)
@@ -22,7 +44,15 @@ relay = subprocess.Popen([sys.executable, '-I', os.path.join(ROOT, 'server', 'pr
                           '--stats', os.path.join(ROOT, 'build', 'tests', 'room_test_stats.db'),
                           '--crowd', '127.0.0.1:47782'], stdout=open(relay_log, 'w'), stderr=subprocess.STDOUT)
 try:
-    time.sleep(1.0)
+    listening = False   # (its 'listening on UDP' line, flushed as it binds; or it stops, the port taken)
+    for _ in range(100):
+        time.sleep(0.1)
+        listening = 'relay listening on UDP' in open(relay_log, errors='replace').read()
+        if listening or relay.poll() is not None:
+            break
+    if not listening:
+        sys.exit('port in use: the room test\'s relay didn\'t start listening on 127.0.0.1:47781 (another program has it?)')
+    time.sleep(0.5)
     env = dict(os.environ)
     if '-v' not in sys.argv:
         env['PROJECTARENA_QUIET'] = '1'

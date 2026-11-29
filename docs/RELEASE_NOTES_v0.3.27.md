@@ -39,16 +39,30 @@
   polished, where the legs end in a portal's glow; BLOOM is stronger; each effect is ON or OFF.
 - **Hand tracking**: catching and the grab off the spawner reach a little further, your own throw can't be caught
   straight back, and throws are read only from moments your hand was seen. Controllers are unchanged.
+- **SOUNDS** (SETTINGS, under VOLUME): the game's own sounds have a volume of their own, apart from the music and
+  voices. BALL SOUND sits beside it.
+- **SEE BACK** in the avatar builder: the mirror shows you from behind, so you can check your outfit's back. SEE FRONT
+  returns to the mirror.
 
 ## Better
 - **A grown ball** stops at 2.75 times its size, and its glow stays close to it, so long matches keep their frame rate.
 - **The frame-rate guard** steps down gently in a match: bloom first, then smoothing 4X to 2X, then off. It leaves
   menus and loading alone.
 - **The avatar builder** draws its panels much faster.
+- **The masculine body's seat** is fuller and rounder, shaped after the feminine body's, and every outfit, skirt and
+  dress fits over it.
 - **Your own reflection** is left out of the floor (it cost the most and you can't see it).
 - **Arms that swing**: an elbow no longer snaps from one side of the arm to the other, tucks in behind your back, turns
   inside out, or lifts up to your shoulder like a wing when your hand swings low behind your hip; it swings round
-  as a real one does. Arms hanging by your sides sit closer to the body.
+  as a real one does. Arms hanging by your sides sit closer to the body, and a shoulder no longer pinches when the arm
+  turns far round (a sleeve no longer rolls over at the top of the arm).
+- **The sound, rebalanced and warmer**: a ball's throw, bounces, strike, shield block and return sound the same
+  whoever threw it, a little quieter at the far end than at yours. Your shield, a strike on you and your own throws
+  no longer shout over everything at your hands, a ball coming at you is a short swish as it reaches you, and your
+  new ball arrives with a deeper, softer sound. Every game sound has a warmer, less harsh top. Watching the lobby's
+  bots or a match, both sides sound alike.
+- **Country flags on the outfits**: on PILOT, CIRCUIT RUNNER, NIGHTFORGE and PELURU TUXEDO, the flags moved off
+  straps, traces, the rose and the sash onto plain cloth.
 
 ## Fixed
 - **A crash** when the game was closed while it loaded.
@@ -59,6 +73,10 @@
   straps every hairstyle showed a band of bare scalp at the back.
 - **The lobby's rail sign** stood behind you in the avatar builder's mirror: it steps aside while a menu is open, and
   the rail while the builder is.
+- **PELURU TUXEDO**: shorts and skirts came through its coat and tails (the TENNIS SKIRT the most); its coat hangs over
+  every LOWER BODY now, and a skirt swings out from under its hem. The coat is lined, so nothing shows through its
+  vent at the back.
+- **SERVER NOT RESPONDING** came up for a moment after the headset had been off your head while the game started.
 
 0.3.14 to 0.3.27 play together online. From December 2, versions before 0.3.20 no longer play online: update to keep
 playing.

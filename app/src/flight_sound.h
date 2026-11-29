@@ -47,23 +47,39 @@ inline FlightParams flightParams(const Vec3& pos, const Vec3& vel, const Vec3& h
 
 // how it sounds (the owner, 2026-11-20, of the first: "close but not quite as subtle or blended in as I wanted"): the
 // whoosh's band (lowHz far .. lowHz + spanHz near), its width (damp: higher, broader and softer) and level; a tone's
-// level (hum, pitch rising as it closes in); a low rumble's (noise under 120 Hz, rising as it nears); all of it (level)
-struct FlightStyle { float lowHz, spanHz, damp, whoosh, hum, rumble, level; };
-static constexpr FlightStyle kFlightStyles[4] = {
-    {500.f, 2700.f, 0.9f, 0.70f, 0.28f, 0.f, 1.f},     // 0: the first (11-20)
-    {500.f, 2700.f, 0.9f, 0.70f, 0.06f, 0.f, 0.55f},   // A: the first, quieter, the hum all but gone
-    {250.f, 1300.f, 1.4f, 0.80f, 0.f, 0.f, 0.77f},     // B: a soft rush of air: darker, broader, no tone
-    {250.f, 1300.f, 1.4f, 0.72f, 0.f, 5.f, 0.55f},     // C: B with a low rumble under it as it nears
+// level (hum, pitch rising as it closes in); a low rumble's (noise under 120 Hz, rising as it nears); all of it (level);
+// (0.3.27) ease: the near part turned down, the far part kept (0 as the first four; 0.5: half as loud at you, as loud
+// as before 8 m off: heard as early, rising less); late: how late it comes up (0 as the first four; 2.5: mostly the
+// last two or three metres); flutter: pulsing as a spinning ball does (flutterHz, faster as it closes in fast; depth 0..1)
+// tools/run_mix_demo.bat renders each in a practice match: B (the game's) peaks about 6 dB over the throws and catches
+// at your hands and is heard from 0.6 s before a 15 m/s ball reaches you; D, E and F peak 5 dB under B and are heard as
+// early (E a little earlier), G 3 dB under, for only the last 0.2 s
+struct FlightStyle { float lowHz, spanHz, damp, whoosh, hum, rumble, level, ease, late, flutterHz, flutter; };
+static constexpr FlightStyle kFlightStyles[] = {
+    {500.f, 2700.f, 0.9f, 0.70f, 0.28f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f},     // 0: the first (11-20)
+    {500.f, 2700.f, 0.9f, 0.70f, 0.06f, 0.f, 0.55f, 0.f, 0.f, 0.f, 0.f},   // A: the first, quieter, the hum all but gone
+    {250.f, 1300.f, 1.4f, 0.80f, 0.f, 0.f, 0.77f, 0.f, 0.f, 0.f, 0.f},     // B: a soft rush of air: darker, broader, no tone
+    {250.f, 1300.f, 1.4f, 0.72f, 0.f, 5.f, 0.55f, 0.f, 0.f, 0.f, 0.f},     // C: B with a low rumble under it as it nears
+    // 0.3.27 (the owner, 2026-11-28, of B in a practice match: "the woosh takes up so much audio space in my
+    // immersion, give me a few alternatives"): four that leave more room, all well under the throws and catches
+    {250.f, 1300.f, 1.4f, 0.80f, 0.f, 0.f, 0.77f, 0.55f, 0.f, 0.f, 0.f},   // D: B, as early, but rising less: quieter at you
+    {1600.f, 2600.f, 0.7f, 0.80f, 0.f, 0.f, 0.30f, 0.55f, 0.f, 0.f, 0.f},  // E: thin air: high and narrow, above the other sounds
+    {300.f, 1500.f, 1.3f, 0.80f, 0.f, 0.f, 0.80f, 0.45f, 0.f, 8.f, 0.85f}, // F: a spinning ball: B's air, pulsing
+    {450.f, 2400.f, 1.2f, 0.80f, 0.f, 0.f, 0.36f, 0.f, 2.5f, 0.f, 0.f},    // G: a late swish: only as it reaches you
 };
-static constexpr int kFlightStyle = 2;   // (the one the game plays)
+static constexpr int kFlightStyleCount = int(sizeof kFlightStyles / sizeof kFlightStyles[0]);
+// (the one the game plays: G since 0.3.27, the owner, 2026-11-28, of the six in a match: "i liked late swish"; B before)
+static constexpr int kFlightStyle = 7;
 
 struct FlightSynth {
     FlightParams want;   // (set by the game, read by the mixer: under the mixer's lock)
     int style = kFlightStyle;
     void render(float* out, int frames, float level) {   // added into 48 kHz stereo
-        const FlightStyle& st = kFlightStyles[style < 0 || style > 3 ? kFlightStyle : style];
-        const float tl = want.gain * level * st.level * std::sqrt(0.5f * (1.f - want.pan));
-        const float tr = want.gain * level * st.level * std::sqrt(0.5f * (1.f + want.pan));
+        const FlightStyle& st = kFlightStyles[style < 0 || style >= kFlightStyleCount ? kFlightStyle : style];
+        // (bright: 0 at 8 m .. 1 at you)
+        const float shape = (1.f - st.ease * want.bright) * (st.late > 0.f ? std::pow(want.bright, st.late) : 1.f);
+        const float tl = want.gain * level * st.level * shape * std::sqrt(0.5f * (1.f - want.pan));
+        const float tr = want.gain * level * st.level * shape * std::sqrt(0.5f * (1.f + want.pan));
         if (tl < 1e-4f && tr < 1e-4f && gL < 1e-4f && gR < 1e-4f) { gL = gR = 0; lp = bp = lo = lo2 = 0; return; }
         const float kPi2 = 6.2831853f;
         const float fcWant = 2.f * std::sin(0.5f * kPi2 * (st.lowHz + st.spanHz * want.bright) / 48000.f);
@@ -88,11 +104,16 @@ struct FlightSynth {
                 lo2 += fLow * (lo - lo2);
                 s += lo2 * rum;
             }
+            if (st.flutter > 0.f) {   // (the spin: hz / 120 is the closing pitch, 1 .. 1.6)
+                spin += st.flutterHz * (hz / 120.f) * (kPi2 / 48000.f);
+                if (spin > kPi2) spin -= kPi2;
+                s *= 1.f - st.flutter * 0.5f * (1.f + std::cos(spin));
+            }
             out[2 * i] += s * gL;
             out[2 * i + 1] += s * gR;
         }
     }
     static constexpr float kGlide = 0.0007f;   // per sample: about 30 ms to follow a change
-    float gL = 0, gR = 0, fc = 0.07f, hz = 120.f, rum = 0, lp = 0, bp = 0, lo = 0, lo2 = 0, phase = 0;
+    float gL = 0, gR = 0, fc = 0.07f, hz = 120.f, rum = 0, lp = 0, bp = 0, lo = 0, lo2 = 0, phase = 0, spin = 0;
     uint32_t rng = 0x9e3779b9u;
 };

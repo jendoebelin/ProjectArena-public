@@ -54,8 +54,9 @@ ARENA = [
      'markings and player rings.', 'tools/blender/make_arena.py: build_court'),
     ('A02', 'floor', 'Polished floor', 'Dark polished tiles with the pale runway and team-tinted end zones, lit by the '
      'baked lightmap (T13).', 'make_arena.py: build_court (floor)'),
-    ('A03', 'court_fx', 'Glow, holograms and hex energy', 'Soft halos around every neon tube, the holographic back-wall '
-     'targets, hex energy on the end-zone glass, the faint floor grid, the overhead light shafts.',
+    ('A03', 'court_fx', 'Glow, holograms and hex energy', 'Soft halos around every neon tube, hex energy on the end-zone '
+     "glass and, faint in the team's colour, on the back walls, the faint floor grid, the overhead light shafts (0.3.27: "
+     'no rings on the back walls or in the floor; the only rings are the strike zones).',
      'make_arena.py: halo_line / hex_card / neon'),
     ('A04', 'court_pulse', 'Energy pulses', 'Cards along each neon tube that the game scrolls so energy pulses race '
      'around the outline (texture T12).', 'make_arena.py: neon (pulse cards)'),
@@ -85,8 +86,9 @@ PROPS = [
      'collision box). Drawn translucent.', 'make_props.py: knuckleguard'),
     ('P06', ['shield'], 'Hex shield', 'The energy shield that forms while you hold a charged ball (hex texture T04, '
      'bright rim).', 'make_props.py: shield'),
-    ('P07', ['strikezone'], 'Strike ring', 'The holographic ring behind each player; a ball through it is a strike '
-     '(texture T03). The game draws it at the room\'s STRIKE ZONE size.', 'make_props.py: strikezone'),
+    ('P07', ['strikezone'], 'Strike ring', 'The holographic ring round each player\'s strike zone (texture T03); from '
+     "0.3.27 the zone inside it is frosted glass in the player's colour (drawn by the game), both exactly as big as the "
+     "room's STRIKE ZONE scores. Any part of the ball crossing inside is a strike.", 'make_props.py: strikezone'),
     ('P08', ['head'], 'Old android head', 'The first placeholder head, used only if the avatar parts are missing.',
      'make_props.py: head'),
     ('P09', ['torso'], 'Old android torso', 'The first placeholder torso, used only if the avatar parts are missing.',
@@ -107,7 +109,7 @@ PROPS = [
 TEXTURES = [
     ('T01', 'open_soft_strip', 'Soft strip', 'The soft band used for every halo and glow line.'),
     ('T02', 'open_soft_dot', 'Soft dot', 'Round glow sprite.'),
-    ('T03', 'open_holo_ring', 'Holo ring', 'Back-wall targets and the strike ring.'),
+    ('T03', 'open_holo_ring', 'Holo ring', 'The strike ring.'),
     ('T04', 'open_hex', 'Hex grid', 'End-zone energy and the shield.'),
     ('T05', 'open_slats', 'Light slats', 'The stadium light galleries.'),
     ('T06', 'open_sky', 'Night sky', 'Starfield and violet nebula on the sky dome.'),
@@ -145,6 +147,15 @@ CODE_FX = [
      "each phone (up to 40), faster as the hype rises, and cheer bursts throw hearts, stars and little flags up out of the "
      "stands: the end's country flag (the F IDs), or with no country a foam finger in the end's colour.",
      'main.cpp: drawFanFlags, drawFlag'),
+    ('C12', 'The gutter', 'THE GUTTER (0.3.27): the curved cove where the side walls meet the floor in the SQUARE, DIAMOND '
+     'and FOUR CORNERS (12 cm as standard; the host picks OFF, 12, 25 or 40 cm), lit glass facets with a neon line where '
+     "it meets each face and a fainter one down its middle; past each foul line, in that end's colour. A ball comes off "
+     'it as off a wall.', 'main.cpp: drawGutter; game.cpp: the collision'),
+    ('C13', 'Players in the floor', 'FLOOR REFLECTIONS (0.3.27): the players and bots mirrored in the polished floor, fading '
+     "with depth, their legs ending in a portal's glow. Your own reflection is left out.", 'main.cpp: drawWorld (floor)'),
+    ('C14', 'The jump rope', "THE ROPE (0.3.27), a practice bot's victory: a hologram cord in its glow colour from handle "
+     'to handle, turned in big circles, bending along the floor where it slaps down and kicking up a few white-gold '
+     'sparks. See it turned: Avatar builder, Pose or animation, THE ROPE.', 'game.cpp: Game::botRopeShape; main.cpp: stepRopeFx'),
 ]
 # tools/gen_catalog.py SOUNDS (the codes the SOUND STUDIO and tools/add_sound.py use): the open set's sounds
 # (app/assets_open/audio); a fifth item names the licensed sound the game plays there instead (app/assets_music,
@@ -193,7 +204,10 @@ DESC = {
                   'The feminine body: every suit, lower body and head part is fitted to it.'],
     'FACE': ['The base face.', 'A face of its own; face shields and masks are fitted to each face.',
              'A face of its own; face shields and masks are fitted to each face.',
-             'A face of its own; face shields and masks are fitted to each face.'],
+             'A face of its own; face shields and masks are fitted to each face.',
+             'A face of its own (0.3.27); face shields and masks are the base face\'s.',
+             'A face of its own (0.3.27); face shields and masks are the base face\'s. The masculine FACE 6 is clean-shaven: '
+             'FACIAL HAIR decides.'],
     'SUIT': ['Long-sleeve bodysuit with glowing circuit piping, a high collar and cuff rings.',
              'Loose crew-neck sports tee: short sleeves with trim bands, trim collar and side stripes. Also the team kit '
              'of every COUNTRY (COUNTRY KIT: TEAM JERSEY; MY OUTFIT keeps your own suit in its colours).',
@@ -218,7 +232,12 @@ DESC = {
              'A charro jacket made with a member of the community: white shirt front and bow tie, an embroidered '
              'bandolier, satin lapels and tails, flowers in the glow colour.',
              'An off-shoulder folk dress made with a member of the community: a flounced neckline, an embroidered bodice '
-             'and a layered skirt that sways (the viewer shows it at rest), with hoop earrings that swing.'],
+             'and a layered skirt that sways (the viewer shows it at rest), with hoop earrings that swing.',
+             'Crimson silk with a gold dragon, its skirt in the LOWER BODY\'s place (0.3.27). With a COUNTRY and MY OUTFIT, '
+             'in the flag\'s colours.',
+             'A felt circle skirt with a poodle on its lead, a white blouse, a neck scarf and a buttoned belt; the skirt '
+             'swishes and twirls as you move (see THE SWISH under Pose or animation) and takes the LOWER BODY\'s place '
+             '(0.3.27). With a COUNTRY and MY OUTFIT, in the flag\'s colours.'],
     'LOWER BODY': ['The body ends at the waist in an energy fade.',
                    'Athletic shorts with a split hem and white piping; the thighs fade above the knee.',
                    'Long circuit shorts with glowing lines down the legs and on the waistband.',
@@ -236,7 +255,11 @@ DESC = {
                  'Gold plates with black filigree and a faceted jewel in the glow colour; in the game its fingers open on '
                  'the trigger.'],
     'BUILD': ['Slimmer shoulders and arms.', 'The base proportions.', 'Broader shoulders and chest, thicker arms.',
-              'Slightly broader, stronger arms.'],
+              'Slightly broader, stronger arms.',
+              'STRONG (0.3.27): a body of its own, every outfit shaped to it by a grid of movements baked from the '
+              'outfits made for it.',
+              'LEAN on the masculine body, SOFT on the feminine (0.3.27): a body of its own, every outfit shaped to it by a '
+              'grid of movements baked from the outfits made for it.'],
     'PATTERN': ['', 'Circuit traces with pads, in the glow colour.', 'Twin racing stripes front and back, pinstripes on the sides.',
                 'Chevrons across the chest.', 'Honeycomb lines with trim-colour cells.', 'Left half in the trim colour.',
                 'Digital camo blocks in the trim colour.', 'Horizontal bands in the trim colour.'],
@@ -245,7 +268,11 @@ DESC = {
              'Short spikes swept back.', 'Chin-length bob with a fringe.', 'Shaved with a bun on top.',
              'Short and layered, swept up and to the side, ends flicking out.',
              'Two high ties, each tail springing up and out before it falls; they swing as you move.',
-             'Locs in two staggered rows with beads and cuffs, swept back behind the ears; they swing as you move.'],
+             'Locs in two staggered rows with beads and cuffs, swept back behind the ears; they swing as you move.',
+             'Parted at the side and swept across, over the ears to the nape (0.3.27).',
+             'Short and textured on top with a short fringe, the sides cut close (0.3.27).',
+             'Cropped short all over, a little longer on top (0.3.27).',
+             'Combed straight back from the brow and tied low at the nape (0.3.27).'],
     'HEADGEAR': ['', 'Full helmet with a glowing face rim, midline and side lines.',
                  'Rounded racing helmet with twin stripes and a rear spoiler.', 'Soft fabric hood with a trim edge.',
                  'Helmet with a crest fin and cheek guards.', 'Over-ear headphones with glowing rings (hair stays visible).',
@@ -264,13 +291,23 @@ DESC = {
              'Smooth full-face plate with glowing eye slits.',
              'A sugar-skull mask fitted to each face, made with a member of the community: eye holes, dotted rings and '
              'flowers in the trim and glow colours.'],
+    # FACIAL HAIR (0.3.27): fitted to each face, in the hair colour, swaying as you move (the viewer: at rest); under a
+    # MASK none shows
+    'FACIAL HAIR': ['', 'A mustache over the upper lip, fitted to each face, in the hair colour (0.3.27).',
+                    'A goatee: a mustache and a beard on the chin, fitted to each face, in the hair colour (0.3.27).',
+                    'A short beard along the jaw from the sideburns, fitted to each face, in the hair colour (0.3.27).',
+                    'A long beard hanging below the chin, fitted to each face, in the hair colour; it sways as you move '
+                    '(0.3.27).'],
 }
 # field -> (look key, models for body b / face f, where the view looks, the part shown on its own look)
 PARTS = [
     ('BODY TYPE', 'body', lambda i: ['av_bhead_%s' % 'mf'[i], 'av_top_6_%s' % 'mf'[i]], 'full', {'suit': 6, 'lower': 1}),
-    ('FACE', 'face', lambda i: ['av_bhead_m%s' % (i or ''), 'av_bhead_f%s' % (i or '')], 'head', {}),
-    ('SUIT', 'suit', lambda i: ['av_top_%d_m' % i, 'av_top_%d_f' % i] + (['av_top_18e_m', 'av_top_18e_f'] if i == 18 else []),
-     'full', {}),
+    ('FACE', 'face', lambda i: ['av_bhead_m%s%s' % (i or '', 's' if i == 5 else ''), 'av_bhead_f%s' % (i or '')], 'head', {}),
+    # (FACIAL HAIR, 0.3.27: a model for each face of each body)
+    ('FACIAL HAIR', 'facialhair', lambda i: ['av_fhair_%d_%s%s' % (i, b, f or '') for b in 'mf' for f in range(6)], 'head',
+     {'mask': 0}),   # (under a mask none shows)
+    ('SUIT', 'suit', lambda i: ['av_top_%d_m' % i, 'av_top_%d_f' % i] + (['av_top_18e_m', 'av_top_18e_f'] if i == 18 else []) +
+     (['av_top_%dc_m' % i, 'av_top_%dc_f' % i] if i in (19, 20) else []), 'full', {}),
     ('LOWER BODY', 'lower', lambda i: ['av_bottom_%d_m' % i, 'av_bottom_%d_f' % i] if i else ['av_wfade_m', 'av_wfade_f'], 'full', {}),
     ('GAUNTLET', 'gauntlet', lambda i: ['lancer'] if i == 3 else ['gauntlet_%d_hand' % i, 'gauntlet_%d_cuff' % i] +
      (['gauntlet_%d_fist' % i] + ['gauntlet_%d_f%d' % (i, k) for k in range(5)] if i >= 4 else []), 'hands', {}),
@@ -304,7 +341,8 @@ def col_major(M):
 def rig_data():
     """for each body (0, 1), build (0-3) and pose: the skin matrices, the waist, the forearm twist, the head's matrix,
     the bones, and each hand's gauntlet (fist and cuff as main.cpp drawGauntlet places them, the classic controller
-    and the knuckle guard as tools/preview_avatar.py does)"""
+    and the knuckle guard as tools/preview_avatar.py does). (BUILD 4 and 5, 0.3.27: STANDARD's rig, avatar.cpp buildOf;
+    their shape is their grid, data.json 'shapes': the page uses build 1's rig and animations for them)"""
     rig = {}
     for body in (0, 1):
         for build in range(4):
@@ -344,7 +382,7 @@ def presets(opt):
     keys = {'SUIT': 'suit', 'BUILD': 'build', 'PATTERN': 'pattern', 'MAIN COLOR': 'primary', 'TRIM COLOR': 'secondary',
             'GLOW': 'glow', 'HAIR': 'hair', 'HAIR COLOR': 'haircolor', 'HEADGEAR': 'headgear', 'FACE SHIELD': 'visor',
             'SHIELD TINT': 'visortint', 'MASK': 'mask', 'SKIN': 'skin', 'LOWER BODY': 'lower', 'BODY TYPE': 'body',
-            'GAUNTLET': 'gauntlet', 'FACE': 'face'}
+            'GAUNTLET': 'gauntlet', 'FACE': 'face', 'FACIAL HAIR': 'facialhair', 'SIDE COLOR': 'sidecolor'}
     names = {f['name']: [o['name'] for o in f['options']] for f in opt['fields']}
     out = []
     for i, name in enumerate(opt['presets']):
@@ -381,29 +419,40 @@ def nations():
 # each field's options as first published (2026-11-18, V01-V72); options added since take the IDs after V72, in the
 # order of PARTS, so a published ID never changes (people refer to parts by them)
 PUBLISHED = {'BODY TYPE': 2, 'FACE': 4, 'SUIT': 16, 'LOWER BODY': 7, 'GAUNTLET': 4, 'BUILD': 4, 'PATTERN': 8, 'HAIR': 9,
-             'HEADGEAR': 9, 'FACE SHIELD': 8, 'MASK': 6}
+             'HEADGEAR': 9, 'FACE SHIELD': 8, 'MASK': 6, 'FACIAL HAIR': 1}
 PUBLISHED_PRESETS = 14
 # what the release doesn't have yet says "from" this version in the viewer (as COUNTRY KIT does); None once it's out
 UNRELEASED = '0.3.22'
+# the waves after the first, each with the counts it had when it was published and the version its parts say they're
+# from: V73-V83 (published 2026-11-24, gh-pages 500e9ff, "from 0.3.22" as they were), then 0.3.27's (V84 on). A new
+# wave goes on the end, so a published ID never changes
+WAVES = [
+    ({'BODY TYPE': 2, 'FACE': 4, 'SUIT': 19, 'LOWER BODY': 7, 'GAUNTLET': 7, 'BUILD': 4, 'PATTERN': 8, 'HAIR': 11,
+      'HEADGEAR': 11, 'FACE SHIELD': 8, 'MASK': 7, 'FACIAL HAIR': 1}, '0.3.22'),
+    (None, '0.3.27'),   # (the rest: FACE 5 and 6, FACIAL HAIR, the QIPAO and the POODLE SKIRT, BUILD 4 and 5, four hairstyles)
+]
 
 
 def avatar_ids(opt):
     names = {f['name']: [o['name'] for o in f['options']] for f in opt['fields']}
     out, n = [], 0
-    for later in (False, True):
+    bounds = [PUBLISHED] + [w for w, _ in WAVES]
+    for wave in range(len(bounds)):
+        lo = bounds[wave - 1] if wave else None
+        hi = bounds[wave]
         for field, key, models, view, base in PARTS:
             for i, oname in enumerate(names[field]):
-                if field in ('PATTERN', 'HAIR', 'HEADGEAR', 'FACE SHIELD', 'MASK') and i == 0:
+                if field in ('PATTERN', 'HAIR', 'HEADGEAR', 'FACE SHIELD', 'MASK', 'FACIAL HAIR') and i == 0:
                     continue   # (NONE)
-                if (i >= PUBLISHED[field]) != later:
+                if (lo is not None and i < lo[field]) or (hi is not None and i >= hi[field]):
                     continue
                 n += 1
                 look = dict(base)
                 look[key] = i
                 out.append({'id': 'V%02d' % n, 'field': field, 'key': key, 'value': i, 'name': oname.title(),
                             'desc': DESC[field][i], 'models': models(i), 'view': view, 'look': look})
-                if later and UNRELEASED:
-                    out[-1]['since'] = UNRELEASED
+                if wave:
+                    out[-1]['since'] = WAVES[wave - 1][1]
     order = {p[0]: k for k, p in enumerate(PARTS)}
     out.sort(key=lambda a: (order[a['field']], a['value']))   # (listed as the builder has them)
     return out
@@ -634,8 +683,18 @@ def main():
             radii = struct.unpack_from('<%df' % (rows * cols), b, 44)
             swish[f[:-6]] = {'kind': kind, 'waist': round(v[0], 5), 'hem': round(v[1], 5), 'c': [round(x, 5) for x in v[2:5]],
                              'p': [round(v[5], 5), round(1.0 / v[6], 5), rows, cols], 'r': [round(x, 4) for x in radii]}
+    # BUILD 4 and 5's own bodies (0.3.27): their grids as the game has them (av_build_<m|f><4|5>.grd: 'SGRD', u32 nx ny
+    # nz, f32 min[3], max[3], then half floats x y z, x fastest; render.cpp loadShapeGrid), fetched by the page when one
+    # is worn: grid/<file>
+    os.makedirs(os.path.join(out, 'grid'), exist_ok=True)
+    shapes = {}
+    for f in sorted(os.listdir(ASSETS)):
+        if f.startswith('av_build_') and f.endswith('.grd'):
+            shutil.copyfile(os.path.join(ASSETS, f), os.path.join(out, 'grid', f))
+            shapes[f[len('av_build_'):-4]] = 'grid/' + f
     data = {
         'models': models,
+        'shapes': shapes,   # ('m4': 'grid/av_build_m4.grd', ...)
         'modelExt': '.mdl.gz',
         'modelBundle': bundle_of if text_models else None,   # (--text-models: each model's bundle)
         'texUse': tex_use,

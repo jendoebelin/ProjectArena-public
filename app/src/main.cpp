@@ -669,6 +669,7 @@ struct App {
     PlayerInput localIn;           // the latest local input (the builder's mirror runs while the game is frozen)
     // avatar builder: a mirror 0.85 m ahead (the reflection copies you) and a pointer-driven panel beside it
     bool builderOpen = false, prevBuilderTrig = true;
+    bool mirrorBack = false;   // (the builder's SEE BACK, 0.3.27: in the mirror's place, you from behind)
     bool replaceBuilder = false;   // (a recenter while the builder is open: its mirror and panel placed again)
     float mirrorArmsLogged = 0;    // (the mirror's ARM SIZING as last written to the log)
     AvatarDesc builderStart;   // the look when the builder opened (CANCEL puts it back)
@@ -737,6 +738,8 @@ struct App {
     // MUSIC row (settings.cfg musicmenu=, musicgame=, musicvol=)
     bool musicMenu = true, musicGame = false;
     int musicVolume = 3;   // 0..10 (30%: kMusicFull's 0.3; the owner, 2026-11-21: "I had it at 30% ... very lovely")
+    // GAME SOUNDS (0.3.27, settings.cfg sounds=): the game's sounds 0..10 apart from the music and voices (Audio::setSoundsLevel)
+    int soundsVolume = 10;
     int flightKey[Audio::kFlights] = {-1, -1, -1, -1};
     int turnMode = 0;              // spectating, the right stick turns: 0 snap (30 deg), 1 smooth, 2 smooth fast (per player)
     int volume = 8;                // 0..10
@@ -1856,8 +1859,9 @@ static bool initContent(App& a) {
             for (int s : {avatar::kSuitQipao, avatar::kSuitPoodle}) {   // (their country versions: build_country_kits.py)
                 snprintf(n, sizeof n, "av_top_%dc_%c", s, bk); part(n); loadSwish(a, n);
             }
-            for (int s = 14; s < 16; ++s)   // VECTOR and NIGHTFORGE: their own LOWER BODY 1-4
-                for (int k = 1; k <= 4; ++k) { snprintf(n, sizeof n, "av_sbottom_%d_%d_%c", s, k, bk); part(n); }
+            for (int s : {14, 15, avatar::kSuitTuxedo})   // VECTOR and NIGHTFORGE: their own LOWER BODY 1-4; the TUXEDO: 1-6
+                for (int k = 1; k <= 6; ++k)
+                    if (avatar::ownLower(s, k)) { snprintf(n, sizeof n, "av_sbottom_%d_%d_%c", s, k, bk); part(n); if (k >= 5) loadSwish(a, n); }
             for (int k = 10; k < 14; ++k) { snprintf(n, sizeof n, "av_tpulse_%d_%c", k, bk); part(n); }   // the moving pulses
             for (int k = 1; k <= 6; ++k) { snprintf(n, sizeof n, "av_bottom_%d_%c", k, bk); part(n); if (k >= 5) loadSwish(a, n); }
             // head parts fitted to this body's head (tools/blender/make_avatar.py --head)
@@ -3230,7 +3234,7 @@ enum class MenuAct { None, MainMenu, Nav, Quit, Bug, BugCat, BugNote, BugSend, B
                      BouncePage, BounceWalls, BounceGrip, BounceAssist, BounceBack, FeelThrow, FeelPunch, BounceGutter, BounceCurve, BounceAimWalls,
                      SimpleMatch, SimplePower, SimpleStandard, SetupCustom, SetupSimple, SavesPage, SaveLoad, SaveStore, SavesBack,
                      TrainMode, TrainOpts, TrainOptsDone, TrainOptMaiden, GfxFoveation, GfxMsaa, GfxGrade, GfxBloom, GfxReflect,
-                     MutedPage, Unmute, MutedPrev, MutedNext, MusicDown, MusicUp, MusicMenu, MusicGame };
+                     MutedPage, Unmute, MutedPrev, MutedNext, MusicDown, MusicUp, MusicMenu, MusicGame, SoundsDown, SoundsUp };
 // HOW TO PLAY > CREDITS: one page, film-credit style (small grey headings, the names under them)
 enum { CR_HEAD, CR_NAME, CR_SMALL };
 struct CreditRow { int kind; const char* text; };
@@ -3289,6 +3293,7 @@ static void applyDefaults(App& a, int page) {
     case DEF_SETTINGS:
         a.volume = 8; a.audio.setVolume(a.volume / 10.f);
         a.musicMenu = true; a.musicGame = false; a.musicVolume = 3;   // (MUSIC)
+        a.soundsVolume = 10; a.audio.setSoundsLevel(1.f);              // (GAME SOUNDS)
         a.hideOutside = false;
         a.crowdMode = 0;
         a.turnMode = 0;
@@ -4380,33 +4385,39 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({"+", -0.045f, 0.215f, 0.07f, 0.065f, MenuAct::MusicUp, 0, a.musicVolume < 10});
         v.push_back({a.musicMenu ? "MENU: ON" : "MENU: OFF", 0.10f, 0.215f, 0.17f, 0.065f, MenuAct::MusicMenu, 0, true});
         v.push_back({a.musicGame ? "GAME: ON" : "GAME: OFF", 0.28f, 0.215f, 0.17f, 0.065f, MenuAct::MusicGame, 0, true});
+        // (0.3.27: GAME SOUNDS under VOLUME, the rows under it 0.08 apart, not 0.09, and 0.065 tall, not 0.075)
         snprintf(b, sizeof b, "VOLUME %d%%", a.volume * 10);
-        v.push_back({b, -0.19f, 0.13f, 0.20f, 0.075f, MenuAct::None, 0, true});
-        v.push_back({"-", -0.335f, 0.13f, 0.07f, 0.075f, MenuAct::VolDown, 0, a.volume > 0});
-        v.push_back({"+", -0.045f, 0.13f, 0.07f, 0.075f, MenuAct::VolUp, 0, a.volume < 10});
+        v.push_back({b, -0.19f, 0.135f, 0.20f, 0.065f, MenuAct::None, 0, true});
+        v.push_back({"-", -0.335f, 0.135f, 0.07f, 0.065f, MenuAct::VolDown, 0, a.volume > 0});
+        v.push_back({"+", -0.045f, 0.135f, 0.07f, 0.065f, MenuAct::VolUp, 0, a.volume < 10});
         v.push_back({!a.hasPassthrough || a.ptFailed ? "PASSTHROUGH: N/A" : std::string("PASSTHROUGH: ") + kPtModeName[a.ptMode % PT_COUNT],
-                     0.19f, 0.13f, 0.36f, 0.075f, MenuAct::Passthrough, 0, a.hasPassthrough && !a.ptFailed});
-        v.push_back({"CONTROLLERS", -0.19f, 0.04f, 0.36f, 0.075f, MenuAct::CtlPage, 0, true});   // (POINTER and the angle)
-        v.push_back({a.net.botFill() ? "BOT FILLS IN: ON" : "BOT FILLS IN: OFF", 0.19f, 0.04f, 0.36f, 0.075f, MenuAct::BotFill, 0, true});
-        v.push_back({"GRAPHICS AND VIEW", -0.19f, -0.05f, 0.36f, 0.075f, MenuAct::GfxPage, 0, true});
-        v.push_back({a.hideOutside ? "OUTSIDE: HIDDEN" : "OUTSIDE: SHOWN", 0.19f, -0.05f, 0.36f, 0.075f, MenuAct::HideOutside, 0, true});
-        v.push_back({std::string("ROOM: ") + roomName(a.game.tun), -0.19f, -0.14f, 0.36f, 0.075f, MenuAct::Rules, 0,   // (0.3.26: its name only)
+                     0.19f, 0.135f, 0.36f, 0.065f, MenuAct::Passthrough, 0, a.hasPassthrough && !a.ptFailed});
+        snprintf(b, sizeof b, "SOUNDS %d%%", a.soundsVolume * 10);   // GAME SOUNDS (0.3.27): the game's sounds, apart from music and voices
+        v.push_back({b, -0.19f, 0.055f, 0.20f, 0.065f, MenuAct::None, 0, true});
+        v.push_back({"-", -0.335f, 0.055f, 0.07f, 0.065f, MenuAct::SoundsDown, 0, a.soundsVolume > 0});
+        v.push_back({"+", -0.045f, 0.055f, 0.07f, 0.065f, MenuAct::SoundsUp, 0, a.soundsVolume < 10});
+        v.push_back({a.ballSound ? "BALL SOUND: ON" : "BALL SOUND: OFF", 0.19f, 0.055f, 0.36f, 0.065f, MenuAct::BallSound, 0, true});
+        v.push_back({"CONTROLLERS", -0.19f, -0.025f, 0.36f, 0.065f, MenuAct::CtlPage, 0, true});   // (POINTER and the angle)
+        v.push_back({a.net.botFill() ? "BOT FILLS IN: ON" : "BOT FILLS IN: OFF", 0.19f, -0.025f, 0.36f, 0.065f, MenuAct::BotFill, 0, true});
+        v.push_back({"GRAPHICS AND VIEW", -0.19f, -0.105f, 0.36f, 0.065f, MenuAct::GfxPage, 0, true});
+        v.push_back({a.hideOutside ? "OUTSIDE: HIDDEN" : "OUTSIDE: SHOWN", 0.19f, -0.105f, 0.36f, 0.065f, MenuAct::HideOutside, 0, true});
+        v.push_back({std::string("ROOM: ") + roomName(a.game.tun), -0.19f, -0.185f, 0.36f, 0.065f, MenuAct::Rules, 0,   // (0.3.26: its name only)
                      a.net.mode() != Net::Mode::Client && a.net.mode() != Net::Mode::Spectate});
-        v.push_back({"VOICE AND MUTES", 0.19f, -0.14f, 0.36f, 0.075f, MenuAct::VoicePage, 0, true});
+        v.push_back({"VOICE AND MUTES", 0.19f, -0.185f, 0.36f, 0.065f, MenuAct::VoicePage, 0, true});
         // The Crowd (fans on phones): flags in the stands and the ends' flaring lights
         // (no sound from the fans since 0.3.23: FLAGS AND LIGHTS, or OFF)
-        v.push_back({a.crowdMode < 2 ? "CROWD: FLAGS AND LIGHTS" : "CROWD: OFF", -0.19f, -0.23f, 0.36f, 0.075f, MenuAct::Crowd, 0, true});
+        v.push_back({a.crowdMode < 2 ? "CROWD: FLAGS AND LIGHTS" : "CROWD: OFF", -0.19f, -0.265f, 0.36f, 0.065f, MenuAct::Crowd, 0, true});
         static const char* turn[3] = {"TURNING: SNAP", "TURNING: SMOOTH", "TURNING: SMOOTH FAST"};
-        v.push_back({turn[a.turnMode % 3], 0.19f, -0.23f, 0.36f, 0.075f, MenuAct::Turn, 0, true});
+        v.push_back({turn[a.turnMode % 3], 0.19f, -0.265f, 0.36f, 0.065f, MenuAct::Turn, 0, true});
         std::string sv = "SERVER: " + (a.serverAddr.empty() ? std::string("NOT SET") : a.serverAddr);
         if (sv.size() > 34) sv = sv.substr(0, 33) + ".";
         const bool custom = PA_DEFAULT_SERVER[0] && a.serverAddr != PA_DEFAULT_SERVER;
-        v.push_back({sv, custom ? -0.12f : 0.f, -0.31f, custom ? 0.50f : 0.74f, 0.065f, MenuAct::Server, 0, true});
-        if (custom) v.push_back({"USE DEFAULT", 0.26f, -0.31f, 0.22f, 0.065f, MenuAct::ServerDefault, 0, true});
-        saveBackRow(v, a, DEF_SETTINGS, -0.385f, 0.055f);
+        v.push_back({sv, custom ? -0.12f : 0.f, -0.34f, custom ? 0.50f : 0.74f, 0.06f, MenuAct::Server, 0, true});
+        if (custom) v.push_back({"USE DEFAULT", 0.26f, -0.34f, 0.22f, 0.06f, MenuAct::ServerDefault, 0, true});
+        saveBackRow(v, a, DEF_SETTINGS, -0.405f, 0.055f);
         if (a.devMode) {
-            v.push_back({"TUNING (DEVELOPER)", -0.19f, -0.455f, 0.36f, 0.05f, MenuAct::Tuning, 0, true});
-            v.push_back({a.devBotWin == 3 ? "BOT WINS: THE ROPE" : "BOT WINS: ANY", 0.19f, -0.455f, 0.36f, 0.05f, MenuAct::DevBotWin, 0, true});
+            v.push_back({"TUNING (DEVELOPER)", -0.19f, -0.47f, 0.36f, 0.05f, MenuAct::Tuning, 0, true});
+            v.push_back({a.devBotWin == 3 ? "BOT WINS: THE ROPE" : "BOT WINS: ANY", 0.19f, -0.47f, 0.36f, 0.05f, MenuAct::DevBotWin, 0, true});
         }
         return v;
     }
@@ -5142,6 +5153,12 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::VolUp: a.volume = std::min(10, a.volume + 1); a.audio.setVolume(a.volume / 10.f); saveSettings(a); break;
     case MenuAct::MusicDown: a.musicVolume = std::max(0, a.musicVolume - 1); saveSettings(a); break;   // MUSIC
     case MenuAct::MusicUp: a.musicVolume = std::min(10, a.musicVolume + 1); saveSettings(a); break;
+    case MenuAct::SoundsDown: case MenuAct::SoundsUp:   // GAME SOUNDS: and a ball's bounce at the new level, to hear it
+        a.soundsVolume = std::max(0, std::min(10, a.soundsVolume + (it.act == MenuAct::SoundsUp ? 1 : -1)));
+        a.audio.setSoundsLevel(a.soundsVolume / 10.f);
+        a.audio.cue("Bounce", kBallTravelLevel);
+        saveSettings(a);
+        break;
     case MenuAct::MusicMenu: a.musicMenu = !a.musicMenu; saveSettings(a); LOGI("menu: music in the menu %s", a.musicMenu ? "on" : "off"); break;
     case MenuAct::MusicGame: a.musicGame = !a.musicGame; saveSettings(a); LOGI("menu: music in the game %s", a.musicGame ? "on" : "off"); break;
     case MenuAct::Hand: a.pointerHand = 1 - a.pointerHand; saveSettings(a); break;
@@ -5354,9 +5371,10 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::Discord: return "DISCORD STATUS: YOUR DISCORD SHOWS YOU PLAYING PROJECT ARENA";
     // SETTINGS
     case MenuAct::MusicDown: case MenuAct::MusicUp: return "MUSIC: HOW LOUD THE BACKGROUND MUSIC IS";
+    case MenuAct::SoundsDown: case MenuAct::SoundsUp: return "SOUNDS: HOW LOUD THE GAME'S SOUNDS ARE (THE BALLS, THE ARENA),|APART FROM THE MUSIC AND VOICES";
     case MenuAct::MusicMenu: return "MENU: MUSIC WHILE YOU ARE IN THE MENUS";
     case MenuAct::MusicGame: return "GAME: MUSIC DURING A MATCH";
-    case MenuAct::VolDown: case MenuAct::VolUp: return "VOLUME: HOW LOUD THE GAME IS";
+    case MenuAct::VolDown: case MenuAct::VolUp: return "VOLUME: HOW LOUD EVERYTHING IS: THE GAME'S SOUNDS, THE MUSIC AND VOICES";
     case MenuAct::Passthrough: return "PASSTHROUGH: SEE YOUR REAL ROOM AROUND THE COURT|HOW MUCH OF IT, AND HOW IT LOOKS";
     case MenuAct::CtlPage: return "CONTROLLERS: WHICH HAND POINTS, WHAT EACH BUTTON DOES,|AND HOW YOUR HANDS SIT ON THE CONTROLLERS";
     case MenuAct::BotFill: return "BOT FILLS IN: HOSTING WITH NOBODY THERE YET,|A BOT PLAYS YOU UNTIL SOMEONE JOINS";
@@ -6515,13 +6533,17 @@ static void handleEvents(App& a) {
         // the listener's side and right hand (it was always player 0's: the orange player heard their hits as the
         // other player's, and their left and right swapped)
         const Game& g = a.game;
-        const bool ours = e.player >= 0 && (e.type == EventType::HitPlayer  ? e.player == L
+        // playing as L: not watching the lobby's bots (player 0 a bot there, and L 0 offline), spectating, viewing or
+        // waiting your turn; otherwise neither side is yours, and both sound alike (the owner, 2026-11-28, watching the
+        // lobby's bots: "it's very noticeable the difference in the decible level between the two, make them match")
+        const bool playing = !a.viewing && !a.spectating && !a.net.localWaiting() && L >= 0 && L < g.np && !g.pl[L].isBot;
+        const bool ours = e.player >= 0 && (e.type == EventType::HitPlayer  ? playing && e.player == L
                                           : e.type == EventType::MatchEnd   ? e.player == g.team(L)   // (the winning team)
                                           : e.type == EventType::RoundEnd   ? g.team(e.player) == g.team(L) : false);
         Vec3 right;
         if (a.viewing) { const Vec3 r = a.viewHead.q.rotate({1, 0, 0}); right = normalize(Vec3{r.x, 0, r.z}); }
         else { const Vec3 f = g.facing(L); right = {-f.z, 0, f.x}; }
-        a.audio.onEvent(e, a.viewing ? a.viewHead.p : g.pl[L].in.head.p, ours, right);
+        a.audio.onEvent(e, a.viewing ? a.viewHead.p : g.pl[L].in.head.p, ours, right, !playing);
     }
 }
 
@@ -7030,6 +7052,53 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
             backSize = 0.075f;
             backDepth = 0.04f;
         }
+        // DRAGON SILK QIPAO (astrobleem's patch, 2026-11-28; the owner had asked for the outfits' flags "to better align
+        // them aesthetically"): its dragon climbs the left breast to the collar, and the crest, there on every other suit,
+        // lay on the dragon's neck and head (97% of it on the feminine, 78% on the masculine). On the right breast instead,
+        // at the crest's usual height: below the placket's fringe, clear of the whiskers and the clouds by 1.4 / 1.5 cm of
+        // plain silk all round, turned and tipped as the cloth lies there (found by casting the print onto the cloth of
+        // av_top_19c_* and av_top_19_*, the same cut). The back's flag stays: on plain silk above the medallion
+        if (suit == avatar::kSuitQipao) {
+            crestAt = fem ? Pose{Quat::axisAngle({0, 1, 0}, deg2rad(153.5f)) * Quat::axisAngle({1, 0, 0}, deg2rad(-38.8f)), {0.100f, -0.125f, -0.1663f}}
+                          : Pose{Quat::axisAngle({0, 1, 0}, deg2rad(165.0f)) * Quat::axisAngle({1, 0, 0}, deg2rad(3.4f)), {0.090f, -0.150f, -0.1492f}};
+            crestDepth = 0.06f;
+        }
+        // FLAGS ON EVERY OUTFIT (astrobleem's patch 0005, 2026-11-28, after the qipao's; the owner had asked for the
+        // outfits' flags "to better align them aesthetically"): where a suit's own straps, studs, rose, scarf or a panel's
+        // edge lie in the usual places, its print on plain cloth near them, found by casting each print onto the cloth (all
+        // of it on one piece, facing out, off the design's edges, 1 cm clear all round, within 30 degrees of the usual
+        // facing; a back's flag centred if any size from 13 cm down fits, else on a shoulder blade as VECTOR's and
+        // NIGHTFORGE's are). PILOT: the back's lay under its harness straps, now on the left shoulder blade; its crest off
+        // the strap. CIRCUIT RUNNER and CHERRY POODLE SKIRT: the crest on the right breast, clear of the raised traces /
+        // the scarf (the left has no room); the feminine CIRCUIT RUNNER's back off the studs. NIGHTFORGE: the crest on the
+        // chest plate, off its white band. PELURU TUXEDO: the crest out from under the rose (feminine: a 4 cm pin by the
+        // lapel); the back's above the sash. Left as they were: ECHO SUIT's back over its disc, the LAYERED DRESS's on its
+        // flounce, GRID RUNNER's and CIRCUIT VEST's glow lines (they give way under a print). The same table:
+        // tools/viewer/viewer.js FLAG_SPOTS
+        struct FlagSpot { int suit; bool fem, back; float yaw, pitch; Vec3 at; float size; };
+        static const FlagSpot kFlagSpots[] = {
+            {7, true, true, -8.8f, 17.8f, {-0.090f, -0.1784f, 0.0730f}, 0.080f},         // PILOT, feminine, back
+            {7, false, true, -1.5f, 2.7f, {-0.100f, -0.1201f, 0.1255f}, 0.090f},         // PILOT, masculine, back
+            {7, true, false, -152.8f, -48.3f, {-0.100f, -0.1128f, -0.1522f}, 0.055f},    // PILOT, feminine, crest
+            {7, false, false, -159.9f, -3.6f, {-0.100f, -0.1446f, -0.1477f}, 0.055f},    // PILOT, masculine, crest
+            {10, true, true, 2.2f, -10.4f, {0.040f, -0.0688f, 0.0907f}, 0.080f},         // CIRCUIT RUNNER, feminine, back
+            {10, true, false, 173.5f, -44.5f, {0.080f, -0.1190f, -0.1601f}, 0.055f},     // CIRCUIT RUNNER, feminine, crest
+            {10, false, false, 164.7f, -12.0f, {0.080f, -0.1438f, -0.1501f}, 0.055f},    // CIRCUIT RUNNER, masculine, crest
+            {15, true, false, 169.2f, -30.7f, {-0.070f, -0.1299f, -0.1775f}, 0.055f},    // NIGHTFORGE, feminine, crest
+            {15, false, false, -165.6f, 4.8f, {-0.080f, -0.1519f, -0.1555f}, 0.055f},    // NIGHTFORGE, masculine, crest
+            {17, true, true, -2.2f, -10.4f, {-0.040f, -0.0688f, 0.0907f}, 0.100f},       // PELURU TUXEDO, feminine, back
+            {17, false, true, 3.0f, -7.9f, {-0.050f, -0.0775f, 0.1211f}, 0.110f},        // PELURU TUXEDO, masculine, back
+            {17, true, false, -170.1f, -52.7f, {0.050f, -0.0955f, -0.1413f}, 0.040f},    // PELURU TUXEDO, feminine, crest
+            {17, false, false, -154.1f, -2.1f, {-0.080f, -0.1874f, -0.1455f}, 0.050f},   // PELURU TUXEDO, masculine, crest
+            {20, true, false, -178.8f, -48.3f, {0.080f, -0.1098f, -0.1552f}, 0.055f},    // CHERRY POODLE SKIRT, feminine, crest
+            {20, false, false, 163.6f, -10.1f, {0.080f, -0.1427f, -0.1534f}, 0.055f},    // CHERRY POODLE SKIRT, masculine, crest
+        };
+        for (const FlagSpot& s : kFlagSpots) {
+            if (s.suit != suit || s.fem != fem) continue;
+            const Pose at{Quat::axisAngle({0, 1, 0}, deg2rad(s.yaw)) * Quat::axisAngle({1, 0, 0}, deg2rad(s.pitch)), s.at};
+            if (s.back) { backAt = at; backSize = s.size; backDepth = 0.08f; }
+            else { crestAt = at; crestSize = s.size; crestDepth = 0.08f; }
+        }
         nationBox[0] = box(backAt, backSize, backSize / 1.5f, backDepth);   // (deep enough for every build's back, short of the chest)
         nationBox[1] = box(crestAt, crestSize, crestSize / 1.5f, crestDepth);
         nationTex = a.gfx.texture(avatar::nation(avatar::nationOf(in.avatar))->flag, true);
@@ -7331,6 +7400,8 @@ static const BuilderRow kBuilderRows[] = {
 };
 static float builderRowY(int row) { return kBRow0 - row * kBRowH; }
 static float builderButtonsY() { return builderRowY(8) - 0.095f; }
+// the right panel's buttons, left to right: RANDOM, SEE BACK (0.3.27), CANCEL, SAVE AND APPLY
+static const float kBBtnX[4] = {-0.315f, -0.125f, 0.065f, 0.285f}, kBBtnW[4] = {0.17f, 0.17f, 0.17f, 0.24f};
 // the left panel's rows, top to bottom: PRESET, with a country its COUNTRY and COUNTRY KIT, then BODY TYPE and BUILD
 enum { BL_PRESET = -1, BL_COUNTRY = -2, BL_KIT = -3 };
 static int builderLeftRows(const App& a, int out[5]) {
@@ -7357,7 +7428,8 @@ static const char* presetLabel(const App& a) {
 }
 
 // hit codes: field * 2 (+1 = next), 100 / 101 preset prev / next, 102 random, 103 save and apply, 104 / 105 country
-// prev / next, 106 cancel, 107 / 108 COUNTRY KIT prev / next, 110 / 111 / 112 + 3k MY LOOKS slot k's WEAR / SAVE / CLEAR
+// prev / next, 106 cancel, 107 / 108 COUNTRY KIT prev / next, 109 SEE BACK / FRONT, 110 / 111 / 112 + 3k MY LOOKS
+// slot k's WEAR / SAVE / CLEAR
 static int builderLeftCode(int item) { return item == BL_PRESET ? 100 : item == BL_COUNTRY ? 104 : item == BL_KIT ? 107 : item * 2; }
 static int arrowHit(float lx, float ly, float cx, float y, int code) {
     if (std::fabs(ly - y) > 0.026f) return -1;
@@ -7383,9 +7455,10 @@ static int builderHitTest(const App& a, int panel, float lx, float ly) {
         if (int h = arrowHit(lx, ly, kBColX[r.col], builderRowY(r.row), (int)r.f * 2); h >= 0) return h;
     const float yb = builderButtonsY();
     if (std::fabs(ly - yb) < 0.032f) {
-        if (std::fabs(lx + 0.24f) < 0.105f) return 102;
-        if (std::fabs(lx) < 0.105f) return 106;
-        if (std::fabs(lx - 0.24f) < 0.12f) return 103;
+        if (std::fabs(lx - kBBtnX[0]) < kBBtnW[0] * 0.5f) return 102;
+        if (std::fabs(lx - kBBtnX[1]) < kBBtnW[1] * 0.5f) return 109;
+        if (std::fabs(lx - kBBtnX[2]) < kBBtnW[2] * 0.5f) return 106;
+        if (std::fabs(lx - kBBtnX[3]) < kBBtnW[3] * 0.5f) return 103;
     }
     return -1;
 }
@@ -7415,6 +7488,7 @@ static void placeBuilder(App& a, const Pose& head) {
 static void openBuilder(App& a, const PlayerInput& in) {
     placeBuilder(a, in.head);
     a.builderOpen = true;
+    a.mirrorBack = false;
     a.builderStart = a.myAvatar;
     a.menuOpen = false;
     a.prevBuilderTrig = true;
@@ -7427,6 +7501,7 @@ static void openBuilder(App& a, const PlayerInput& in) {
 static void closeBuilder(App& a) {
     if (!a.builderOpen) return;
     a.builderOpen = false;
+    a.mirrorBack = false;   // (SEE BACK: not left on for the TUNING mirror)
     saveAvatar(a);
     // a country you leave with, other than the one you came in with, counts as chosen once more
     const int n = avatar::nationOf(a.myAvatar);
@@ -7515,6 +7590,9 @@ static void builderActivate(App& a, int hit) {
         }
     } else if (hit == 102) {
         d = avatar::randomLook(clockSeed());
+    } else if (hit == 109) {   // SEE BACK / SEE FRONT (the owner, 2026-11-28: no way to see your own back in the mirror)
+        a.mirrorBack = !a.mirrorBack;
+        LOGI("avatar builder: %s", a.mirrorBack ? "back view" : "mirror");
     } else if (hit == 103) {   // SAVE AND APPLY (a tester's report: the look shows live, but DONE didn't say it saves)
         closeBuilder(a);
         a.net.noticeLocal("LOOK SAVED");
@@ -7730,15 +7808,20 @@ static void drawTitleShowcase(App& a, int pass) {
 static AvatarLook drawMirror(App& a, int pass) {
     const int L = a.net.localIndex();
     const PlayerInput in = handsApart(a, a.localIn, a.localIn.avatar);
-    const Mat4 R = reflectMat(a.mirrorPoint, a.mirrorNormal);
-    drawAvatarBody(a, in, L, pass, R, true, false, 0, kMirrorRig);   // (its own rig, not your court place's)
+    // SEE BACK (0.3.27): you, not reflected, moved to where your reflection stands, facing the glass as you do, so
+    // its back is to you (your left hand on its left). The same distance off as the reflection, moving as it does
+    const bool back = a.mirrorBack;
+    const Vec3 mn = a.mirrorNormal;
+    const Vec3 standOff = mn * (-2.f * dot(Vec3{in.head.p.x, a.mirrorPoint.y, in.head.p.z} - a.mirrorPoint, mn));
+    const Mat4 R = back ? Mat4::fromPose({Quat{}, standOff}) : reflectMat(a.mirrorPoint, a.mirrorNormal);
+    drawAvatarBody(a, in, L, pass, R, !back, false, 0, kMirrorRig);   // (its own rig, not your court place's)
     {   // (the arms' sizing in the log as it changes: what a headset test did, not a guess from its video)
         const float s = a.rigStates[kMirrorRig].armScale;
         if (std::fabs(s - a.mirrorArmsLogged) >= 0.04f) { LOGI("avatar builder: arms x%.2f", s); a.mirrorArmsLogged = s; }
     }
     const AvatarLook look = lookOf(a, in.avatar, L);
     for (int h = 0; h < 2; ++h)
-        if (in.hand[h].tracked) drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, R, true, in.avatar, in.hand[h].trigger);
+        if (in.hand[h].tracked) drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, R, !back, in.avatar, in.hand[h].trigger);
     if (pass != 1) return look;
     // the mirror: a faint glass pane with a glowing frame, a light ring where the reflection stands
     const Vec3 n = a.mirrorNormal;
@@ -7859,12 +7942,12 @@ static void drawBuilder(App& a, int pass) {
         P = &a.builderPose;
     }
     const float yb = builderButtonsY();
-    quad(-0.24f, yb, 0.20f, 0.06f, 0.003f, a.builderHover == 102 ? hov : btn);
-    quad(0.0f, yb, 0.20f, 0.06f, 0.003f, a.builderHover == 106 ? hov : btn);
-    quad(0.24f, yb, 0.24f, 0.06f, 0.003f, a.builderHover == 103 ? hov : btn);
-    text("RANDOM", -0.24f, yb, 0.026f, white);
-    text("CANCEL", 0.0f, yb, 0.026f, white);
-    text("SAVE AND APPLY", 0.24f, yb, 0.019f, white);
+    const int btnId[4] = {102, 109, 106, 103};
+    for (int b = 0; b < 4; ++b) quad(kBBtnX[b], yb, kBBtnW[b], 0.06f, 0.003f, a.builderHover == btnId[b] ? hov : btn);
+    text("RANDOM", kBBtnX[0], yb, 0.024f, white);
+    text(a.mirrorBack ? "SEE FRONT" : "SEE BACK", kBBtnX[1], yb, 0.020f, a.mirrorBack ? cyan : white);
+    text("CANCEL", kBBtnX[2], yb, 0.024f, white);
+    text("SAVE AND APPLY", kBBtnX[3], yb, 0.019f, white);
     a.gfx.uiEnd();
     if (flagNat) drawFlag(a, flagNat, flagAt, 0.04f);
     // laser + cursor
@@ -12639,6 +12722,7 @@ static void saveSettings(App& a) {
         fprintf(fp, "ctlup=%d\nctlfwd=%d\nctlout=%d\n", a.ctlUp, a.ctlFwd, a.ctlOut);             // (HAND POSITION, cm)
         fprintf(fp, "ballsound=%d\n", a.ballSound ? 1 : 0);   // (BALL IN FLIGHT, 0.3.24)
         fprintf(fp, "musicmenu=%d\nmusicgame=%d\nmusicvol=%d\n", a.musicMenu ? 1 : 0, a.musicGame ? 1 : 0, a.musicVolume);   // (MUSIC)
+        fprintf(fp, "sounds=%d\n", a.soundsVolume);   // (GAME SOUNDS, 0.3.27)
         fprintf(fp, "botnew=%d\n", a.botEveryMatch ? 1 : 0);   // (NEW BOT, 0.3.23: EVERY MATCH or ON PUSH; the bot itself never)
         fprintf(fp, "buttons=%s\n", controls::save(a.btnMap).c_str());   // (BUTTONS)
         fprintf(fp, "dcglass=%.2f\n", a.dcGlass);   // (the PC spectator's ARENA GLASS)
@@ -12746,6 +12830,7 @@ static void loadSettings(App& a) {
         else if (k == "musicmenu") a.musicMenu = v != 0;   // (MUSIC)
         else if (k == "musicgame") a.musicGame = v != 0;
         else if (k == "musicvol") a.musicVolume = std::max(0, std::min(10, (int)v));
+        else if (k == "sounds") a.soundsVolume = std::max(0, std::min(10, (int)v));   // (GAME SOUNDS)
         else if (k == "botnew") a.botEveryMatch = v != 0;   // (NEW BOT: EVERY MATCH or ON PUSH)
         else if (k == "turn") a.turnMode = std::max(0, std::min(2, (int)v));
         else if (k == "botlevel") a.game.tun.botLevel = std::max(0, std::min(kBotLevels - 1, (int)v));
@@ -12805,6 +12890,7 @@ static void loadSettings(App& a) {
     fclose(fp);
     a.game.reset(true);
     a.audio.setVolume(a.volume / 10.f);
+    a.audio.setSoundsLevel(a.soundsVolume / 10.f);   // (GAME SOUNDS)
     LOGI("settings: rules %s, shield %d", a.game.tun.advanced ? "advanced" : "basic", a.game.tun.shieldPlacement);
     logGraphics(a);
 }
@@ -13012,6 +13098,7 @@ struct ShotView {
     int w = 1280, h = 720; bool custom = false; Vec3 p; float yaw = 0, pitch = 0, fovY = 64;
     std::string title; float titleH = 0.12f, titleY = 0;   // title height (fraction of the image) and offset (-1..1)
     std::string menu;   // --menu title|xp: draw that menu page in front of the camera (layout checks)
+    bool mirrorBack = false;   // --back: --scene builder with SEE BACK on (you from behind in the mirror's place)
     std::string hover;  // --hover LABEL: the option whose label starts so under the pointer, its HOVER TEXT shown
     std::vector<std::string> press;   // --press LABEL (any number): those buttons pressed, in order, before the picture
     std::string buttons;   // --buttons DIGITS: BUTTONS as settings.cfg has them (controls::save)
@@ -13185,6 +13272,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         else if (k == "swingLong") T.swingLong = val != 0.f;
         else if (k == "behindPoleX") T.behindPole.x = val; else if (k == "behindPoleY") T.behindPole.y = val; else if (k == "behindPoleZ") T.behindPole.z = val;
         else if (k == "foreStraight") T.foreStraight = val != 0.f;
+        else if (k == "upperTwist") T.upperTwist = val != 0.f;
         else LOGE("--rig: no %s", k.c_str());
     }
     a.shotArmScale = v.armScale;   // (--armscale: ARM SIZING as given)
@@ -13293,7 +13381,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         for (int h = 0; h < 2; ++h) { in[0].hand[h].tracked = true; in[0].hand[h].grip = {face, in[0].head.p + face.rotate({h ? 0.25f : -0.25f, -0.55f, -0.2f})}; }
         const size_t us2 = us == std::string::npos ? us : v.scene.find('_', us + 1);   // (botwin1_1_2.4: 2.4 s into it)
         const float secs = win ? (us2 != std::string::npos ? (float)std::atof(v.scene.c_str() + us2 + 1) : 1.5f)
-                               : cheer ? 0.45f : (float)std::atof(v.scene.c_str() + 8);
+                               : cheer ? (us != std::string::npos ? (float)std::atof(v.scene.c_str() + us + 1) : 0.45f)   // (botcheer1_1.4: 1.4 s of it)
+                                       : (float)std::atof(v.scene.c_str() + 8);
         if (win) {
             g.match = MatchState::MatchSummary; g.matchWinner = 1;
             g.pl[1].botWonSeen = true; g.pl[1].botWinKind = us != std::string::npos ? std::atoi(v.scene.c_str() + us + 1) % 4 : 0;
@@ -13813,6 +13902,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 LOGI("motion: take %d at %.2f s (frame %d of %d)", v.motionTake, fr[last].t, (int)last + 1, (int)fr.size());
             }
         }
+        a.mirrorBack = v.mirrorBack;   // (--back: SEE BACK on)
     }
     if (v.menu == "careers") {   // the jumbotron's career lines (made-up, wide numbers); no menu
         a.careersOk = true;
@@ -15855,6 +15945,7 @@ int main(int argc, char** argv) {
             i += 3;
         }
         else if (!strcmp(argv[i], "--menu") && i + 1 < argc) view.menu = argv[++i];
+        else if (!strcmp(argv[i], "--back")) view.mirrorBack = true;   // (--scene builder: SEE BACK)
         else if (!strcmp(argv[i], "--hover") && i + 1 < argc) view.hover = argv[++i];
         else if (!strcmp(argv[i], "--press") && i + 1 < argc) view.press.push_back(argv[++i]);   // (a button by its label)
         else if (!strcmp(argv[i], "--buttons") && i + 1 < argc) view.buttons = argv[++i];

@@ -166,9 +166,12 @@ a { color: var(--link); }
     <section id="pDl"><h2>Download</h2><div id="dlBox"></div></section>
     <section id="pParts"><h2>In view</h2><div class="parts" id="parts"></div></section>
     <section>
-      <p>The models are the game's own files (<code>app/assets_open</code>), read as they ship. Animation, cloth swing,
-        the trails and the arena's moving lights are left out; everything else is drawn the way the game draws it.
-        The AVATAR IDs were renumbered for 0.3.21 (new suits, lower bodies, faces and helmets).</p>
+      <p>The models are the game's own files (<code>app/assets_open</code>), read as they ship. The practice bot's
+        animations and the skirts' swing are under Pose or animation; the ball's trails, the arena's moving lights, what
+        the game draws in code (the C IDs: the gutter, the frosted strike zones) and the facial hair's sway are left out.
+        Everything else is drawn the way the game draws it, BUILD STRONG and LEAN / SOFT shaped by their grids as the game
+        shapes them. The AVATAR IDs were renumbered for 0.3.21 (new suits, lower bodies, faces and helmets); since then
+        new parts take the next IDs.</p>
       <p>Rebuild this page with <code>python -I tools/gen_viewer.py</code>.</p>
     </section>
   </aside>

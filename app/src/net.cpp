@@ -599,6 +599,7 @@ bool Net::goOnline(const char* hostPort) {
     serverPort_ = port ? port : kRelayPort;
     std::snprintf(serverName_, sizeof serverName_, "%s", hostPort);
     online_ = true; vip_ = 0; lastRelayHeard_ = now_;
+    lastExchange_ = monoNow();   // (a pause before this isn't sleep through a session: exchange()'s gap counts from the hello)
     relayHello();
     LOGI("net: going online via %s", serverName_);
     return true;
@@ -1681,9 +1682,23 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
     now_ = monoNow();
     const double gap = lastExchange_ > 0 ? now_ - lastExchange_ : 0;   // (a headset asleep: no frames)
     lastExchange_ = now_;
-    if (online_ && vip_ && gap > 8.0) {   // asleep that long: the relay has let our session go (10 s). A new one
-        LOGW("net: no frames for %.0f s: a new session on the relay", gap);
+    if (online_ && gap > 8.0) {   // asleep that long: the relay has let our session go (10 s). A new one
+        // (welcomed or not yet: and what came in while we slept thrown away. The 2026-11-28 headset said hello, went idle
+        // for 31 s before it was shown, then took the welcome that had waited as "online" to a session the relay had let
+        // go: SERVER NOT RESPONDING 12 s later, in practice, and a new session after it)
+        int dropped = 0;
+        for (uint8_t junk[2048]; sock_ >= 0 && dropped < 4096;) {
+            sockaddr_in f{}; socklen_t fl = sizeof f;
+            const int n = (int)recvfrom(sock_, (char*)junk, sizeof junk, 0, (sockaddr*)&f, &fl);
+#ifdef _WIN32
+            if (n < 0 && WSAGetLastError() == WSAECONNRESET) { ++dropped; continue; }   // (a stray ICMP error; any other: stop)
+#endif
+            if (n <= 0) break;
+            ++dropped;
+        }
+        LOGW("net: no frames for %.0f s: a new session on the relay (%d old packets dropped)", gap, dropped);
         vip_ = 0;
+        lastRelayHeard_ = now_;
         relayHello();
     }
     if (gap > kHostQuiet && mode_ == Mode::Host) {   // we slept: our room has another host by now. Rejoin it as a player

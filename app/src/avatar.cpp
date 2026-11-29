@@ -1440,6 +1440,45 @@ Rig solveWith(const RigFrame& F, const PlayerInput& in, const AvatarDesc& d, con
                                {ax.x, ax.y, ax.z, 0.f}};
         for (int j = 0; j < 4; ++j) std::memcpy(t + (2 * j + k) * 4, v[j], sizeof v[j]);
         if (std::fabs(roll * fade) > 1e-4f) r.twisted = true;
+        // UPPER ARM TWIST (0.3.27; the owner, 2026-11-28, the feminine body in the QIPAO turning THE ROPE in the asset
+        // viewer: "you can see hers pinch"): the upper arm as the collarbone carries it (its bind way and front, turned the
+        // least way onto where the upper arm points) is the untwisted one; the roll is how far the elbow's way turns it
+        // from that, about the upper arm. The shader turns the upper arm's skin back by it at the shoulder, less and less
+        // toward the elbow (none from 96% of the way), so a shoulder shared with the collarbone isn't averaged across most
+        // of a half turn (THE ROPE: up to 176 degrees once a turn, the top of the shoulder notched). With the rig's state
+        // the roll goes on from the last frame's past half a turn (no flip from one side to the other); without it (a
+        // picture's single pose) it fades out from 135 degrees as the forearm's does
+        {
+            const Mat4& Mc = r.skin[BONE_CLAV_L + k];
+            const Vec3 du = K.elbow[k] - K.shoulder[k];
+            const Vec3 ufront = bu.front - du * (dot(bu.front, du) / std::max(1e-8f, dot(du, du)));
+            const Vec3 Sw = xfPoint(Mu, K.shoulder[k]), dwu = xfDir(Mu, du);
+            const float Lu = std::max(1e-4f, length(dwu));
+            const Vec3 axu = dwu / Lu;
+            Vec3 g0 = fromTo(normalize(xfDir(Mc, du)), axu).rotate(xfDir(Mc, ufront)), ga = xfDir(Mu, ufront);
+            g0 = g0 - axu * dot(g0, axu);
+            ga = ga - axu * dot(ga, axu);
+            float ur = 0.f;
+            if (length2(g0) > 1e-10f && length2(ga) > 1e-10f) ur = std::atan2(dot(cross(g0, ga), axu), dot(g0, ga));
+            float uFade = 1.f;
+            if (swing && T.upperTwist && hi.tracked) {
+                if (swing->upperKnown[k]) ur = swing->upperRoll[k] + wrapAngle(ur - swing->upperRoll[k]);
+                if (std::fabs(ur) > 1.5f * kPi) ur = wrapAngle(ur);   // (wound past three half turns: back within one)
+                swing->upperRoll[k] = ur;
+                swing->upperKnown[k] = true;
+            } else {
+                if (swing) swing->upperKnown[k] = false;
+                uFade = 1.f - smooth01((std::fabs(ur) - 2.356194f) / (kPi - 2.356194f));
+            }
+            if (!T.upperTwist) uFade = 0.f;
+            r.upperRoll[k] = ur;
+            const float u[4][4] = {{K.shoulder[k].x, K.shoulder[k].y, K.shoulder[k].z, 1.f / (0.96f * std::max(1e-8f, dot(du, du)))},
+                                   {du.x, du.y, du.z, ur * uFade},
+                                   {Sw.x, Sw.y, Sw.z, 1.f / (0.96f * Lu)},
+                                   {axu.x, axu.y, axu.z, 0.f}};
+            for (int j = 0; j < 4; ++j) std::memcpy(t + 32 + (2 * j + k) * 4, u[j], sizeof u[j]);
+            if (std::fabs(ur * uFade) > 1e-4f) r.twisted = true;
+        }
     }
     return r;
 }
@@ -1851,7 +1890,7 @@ void drawList(const Rig& r, const PlayerInput& in, const AvatarDesc& din, std::v
     std::snprintf(name, sizeof name, shaven ? "av_bhead_%ss" : "av_bhead_%s", fk);
     add(name, I, false, PART_SKINNED);
     if (fullDress(d.suit)) {}   // PELURU LAYERED DRESS, QIPAO, POODLE SKIRT: their skirts in the LOWER BODY's place (nothing under it)
-    else if (d.lower >= 1 && d.lower <= 4 && (d.suit == 14 || d.suit == 15))   // VECTOR and NIGHTFORGE: their own shorts
+    else if (ownLower(d.suit, d.lower))   // VECTOR and NIGHTFORGE: their own shorts; the TUXEDO: its own lower bodies
         { std::snprintf(name, sizeof name, "av_sbottom_%d_%d_%c", d.suit, d.lower, bk); add(name, I, false, PART_SKINNED); }
     else if (d.lower) { std::snprintf(name, sizeof name, "av_bottom_%d_%c", d.lower, bk); add(name, I, false, PART_SKINNED); }
     else { std::snprintf(name, sizeof name, "av_wfade_%c", bk); add(name, I, false, PART_SKINNED); }

@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "sound_levels.h"
 #include "log.h"
 #include "platform.h"
 #include <algorithm>
@@ -67,6 +68,13 @@ static void resampleTo48k(std::vector<float>& s, int channels, int rate) {   // 
 const Audio::Clip* Audio::get(const std::string& name) {
     auto it = clips_.find(name);
     if (it != clips_.end()) return it->second.samples.empty() ? nullptr : &it->second;
+    const size_t hash = name.find('#');
+    if (hash != std::string::npos) {   // "<clip>#warm": the clip deeper and softer (sound_levels.h warmClip: your new ball's)
+        const Clip* base = get(name.substr(0, hash));
+        Clip& w = clips_[name];
+        if (base) { w = *base; warmClip(w.samples, w.channels); }
+        return w.samples.empty() ? nullptr : &w;
+    }
     Clip& c = clips_[name];
     std::vector<uint8_t> file;
     // (music/: the licensed music, app/assets_music; not in the public repository, so it may be missing)
@@ -95,6 +103,11 @@ void Audio::mix(float* out, int frames) {
     Audio* self = this;
     std::memset(out, 0, frames * 2 * sizeof(float));
     std::lock_guard<std::mutex> lk(self->mu_);
+    // WARMER (0.3.27, sound_levels.h): the game's sounds (every clip, the ambience, the balls in flight) mixed apart and
+    // through the high shelf, then into the output; the music and voice chat after it, as they were
+    if (self->sfx_.size() < size_t(frames) * 2) self->sfx_.resize(size_t(frames) * 2);   // (grows once or twice: init reserves)
+    float* const sfx = self->sfx_.data();
+    std::memset(sfx, 0, frames * 2 * sizeof(float));
     {   // CROWD UNDER VOICES: someone talking turns the crowd down (from the voices playing as this block starts)
         bool talk = false;
         for (const auto& kv : self->vq_) talk |= kv.second.playing;
@@ -112,8 +125,8 @@ void Audio::mix(float* out, int frames) {
             float l, r;
             if (v.clip->channels == 2) { l = v.clip->samples[v.pos * 2]; r = v.clip->samples[v.pos * 2 + 1]; }
             else l = r = v.clip->samples[v.pos];
-            out[f * 2] += l * v.gainL * dk;
-            out[f * 2 + 1] += r * v.gainR * dk;
+            sfx[f * 2] += l * v.gainL * dk;
+            sfx[f * 2 + 1] += r * v.gainR * dk;
             ++v.pos;
         }
     }
@@ -121,8 +134,11 @@ void Audio::mix(float* out, int frames) {
         return !v.loop && v.pos >= v.clip->samples.size() / v.clip->channels; }), self->voices_.end());
     {   // BALL IN FLIGHT (0.3.24): the balls coming at you, as the game last set them (not under voices: you need it)
         const float lvl = self->flightLevel_.load();
-        for (FlightSynth& f : self->flights_) f.render(out, frames, lvl);
+        for (FlightSynth& f : self->flights_) f.render(sfx, frames, lvl);
     }
+    self->warm_.run(sfx, frames);
+    const float sounds = self->soundsLevel_.load();   // (GAME SOUNDS)
+    for (int i = 0; i < frames * 2; ++i) out[i] += sfx[i] * sounds;
     if (self->musicReady_.load(std::memory_order_acquire)) {   // MUSIC: looped, gliding to its level, under voices
         const float want = self->musicWant_.load();
         float& g = self->musicGain_;
@@ -161,6 +177,8 @@ void Audio::mix(float* out, int frames) {
 }
 
 bool Audio::init() {
+    warm_.set(kWarmHz, kWarmDb);   // (WARMER: the game's sounds, sound_levels.h; set before the output starts mixing)
+    sfx_.resize(8192 * 2);
     // event -> clip mapping (audio/events.txt: "<Event> <clip>"), then the licensed sounds' own (music/events.txt,
     // app/assets_music: in the builds only, not in the public repository) over it: those events get its clips
     for (const char* path : {"audio/events.txt", "music/events.txt"}) {
@@ -304,7 +322,7 @@ bool Audio::cue(const std::string& key, float gain, float pan) {
     return true;
 }
 
-void Audio::onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right) {
+void Audio::onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right, bool watching) {
     std::string key = eventName(e.type);
     // from the listener's side (it used to be player 0's: the orange player heard "you were hit" when they scored)
     if (e.type == EventType::HitPlayer) key = ours ? "HitPlayerSelf" : "HitPlayerOpponent";
@@ -316,8 +334,8 @@ void Audio::onEvent(const GameEvent& e, const Vec3& listener, bool ours, const V
         auto o = override_.find(key);
         if (o != override_.end()) {
             const float d = length(e.pos - listener);
-            const float gain = (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) ? 1.f : clampf(2.0f / (1.0f + d), 0.15f, 1.f);
-            play(o->second, gain, clampf(dot(e.pos - listener, right) * 0.4f, -0.8f, 0.8f), false, duck);
+            const float gain = (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) ? 1.f : eventLevel(key, d, watching);
+            play(isSpawnSound(key) ? o->second + "#warm" : o->second, gain, clampf(dot(e.pos - listener, right) * 0.4f, -0.8f, 0.8f), false, duck);
             return;
         }
     }
@@ -333,9 +351,9 @@ void Audio::onEvent(const GameEvent& e, const Vec3& listener, bool ours, const V
     if (it == eventMap_.end() && e.type == EventType::RingClose) it = eventMap_.find("Countdown");
     if (it == eventMap_.end()) return;
     float d = length(e.pos - listener);
-    float gain = (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) ? 1.f : clampf(2.0f / (1.0f + d), 0.15f, 1.f);
+    float gain = (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) ? 1.f : eventLevel(key, d, watching);   // (sound_levels.h)
     float pan = clampf(dot(e.pos - listener, right) * 0.4f, -0.8f, 0.8f);   // court-relative pan, toward the listener's right
-    play(it->second, gain, pan, false, duck);
+    play(isSpawnSound(key) ? it->second + "#warm" : it->second, gain, pan, false, duck);   // (your new ball: deeper, softer)
 }
 
 // ------------------------------------------------------------------ voice chat

@@ -7,6 +7,7 @@
 #include "../src/training.h"
 #include "../src/controls.h"
 #include "../src/flight_sound.h"
+#include "../src/sound_levels.h"
 #include "../src/motion_log.h"
 #include <chrono>
 #include <functional>
@@ -621,6 +622,27 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
                       d.suit == 16, "RONIN WRAP is suit 16 (games before 0.3.22 read it as GRID RUNNER)");
             CHECK(top && shorts && !own, "RONIN WRAP: its own top over the usual shorts");
         }
+        {   // PELURU TUXEDO (0.3.27; the owner, 2026-11-28: "this tuxedo overlaps some lower body outfits and clips into the
+            // jacket"): each LOWER BODY its own, kept inside the coat (av_sbottom_17_*), on both bodies; NONE the waist fade
+            bool own = true;
+            for (int body = 0; body < 2; ++body)
+                for (int low = 0; low <= 6; ++low) {
+                    AvatarDesc d;
+                    d.suit = avatar::kSuitTuxedo;
+                    d.lower = (uint8_t)low;
+                    d.body = (uint8_t)body;
+                    avatar::sanitize(d);
+                    std::vector<avatar::PartDraw> list;
+                    avatar::drawList(avatar::solveRig(in, d), in, d, list);
+                    char want[32];
+                    if (low) std::snprintf(want, sizeof want, "av_sbottom_17_%d_%c", low, body ? 'f' : 'm');
+                    else std::snprintf(want, sizeof want, "av_wfade_%c", body ? 'f' : 'm');
+                    int n = 0, plain = 0;
+                    for (const avatar::PartDraw& p : list) { n += !std::strcmp(p.model, want); plain += !std::strncmp(p.model, "av_bottom_", 10); }
+                    own &= n == 1 && plain == 0;
+                }
+            CHECK(own, "PELURU TUXEDO: every LOWER BODY its own, kept inside the coat (both bodies; NONE as ever)");
+        }
         {   // RONIN KABUTO (PR #27, 0.3.22): headgear 9, a helmet drawn on the head like the others, on both bodies
             bool drawn = true;
             for (int body = 0; body < 2; ++body) {
@@ -655,7 +677,7 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
                 char top[24], ears[24], shorts[24];
                 std::snprintf(top, sizeof top, "av_top_18_%c", bk);
                 std::snprintf(ears, sizeof ears, "av_top_18e_%c", bk);
-                std::snprintf(shorts, sizeof shorts, "av_bottom_1_%c", bk);
+                std::snprintf(shorts, sizeof shorts, "av_sbottom_17_1_%c", bk);   // (the TUXEDO's own, 0.3.27: inside its coat)
                 AvatarDesc d;
                 d.suit = 18; d.lower = 1; d.body = (uint8_t)body;
                 avatar::sanitize(d);
@@ -1139,13 +1161,22 @@ static void botTests(const std::vector<CollisionTri>& tris) {
             float floor = 0, show = 0, handLo = 9.f, handHi = -9.f, fwdLo = 9.f, fwdHi = -9.f, endGap = 0, jumpLo = 9.f, jumpHi = -9.f;
             float under = 9.f;   // (the rope's lowest)
             int touches = 0, wings = 0;
-            bool was = false, ropeAll = true;
+            bool was = false, ropeAll = true, finite = true;
             const Vec3 fwd = g.botFacing(1).rotate({0, 0, -1});
             avatar::RigState ropeRig;   // (its arms as they're drawn: NO WINGS, the owner's video from the far end)
+            float upMost = 0.f, upStep = 0.f, upPrev[2] = {0, 0};   // (UPPER ARM TWIST: the upper arms' roll as drawn)
+            bool upFirst = true, upDrawn = true;
             hold(2.11f, [&]() {   // (two turns)
                 const PlayerState& s = g.pl[1];
                 avatar::stepRig(ropeRig, s.in, s.in.avatar, 1000.0 + g.now, 1000.0 + g.now);
                 const avatar::Rig rr = avatar::solveRig(s.in, s.in.avatar, &ropeRig);
+                for (int k = 0; k < 2; ++k) {
+                    upMost = std::max(upMost, std::fabs(rr.upperRoll[k]));
+                    if (!upFirst) upStep = std::max(upStep, std::fabs(rr.upperRoll[k] - upPrev[k]));
+                    upPrev[k] = rr.upperRoll[k];
+                    upDrawn &= std::fabs(rr.twist[32 + (2 + k) * 4 + 3] - rr.upperRoll[k]) < 1e-5f;   // (all of it undone at the shoulder)
+                }
+                upFirst = false;
                 const Quat riq = rr.torso.q.conj();
                 for (int k = 0; k < 2; ++k) {
                     const Vec3 S = riq.rotate(rr.upper[k].a - rr.torso.p), E = riq.rotate(rr.upper[k].b - rr.torso.p),
@@ -1160,7 +1191,7 @@ static void botTests(const std::vector<CollisionTri>& tris) {
                 fwdLo = std::min(fwdLo, dot(m, fwd)); fwdHi = std::max(fwdHi, dot(m, fwd));
                 endGap = std::max({endGap, length(pts[0] - s.in.hand[0].grip.p), length(pts[Game::kRopePts - 1] - s.in.hand[1].grip.p)});
                 jumpLo = std::min(jumpLo, s.in.head.p.y); jumpHi = std::max(jumpHi, s.in.head.p.y);
-                for (const Vec3& q : pts) under = std::min(under, q.y);
+                for (const Vec3& q : pts) { under = std::min(under, q.y); finite &= std::isfinite(q.x + q.y + q.z); }
                 if (floor > 0.f && !was) ++touches;
                 was = floor > 0.f;
             });
@@ -1170,6 +1201,15 @@ static void botTests(const std::vector<CollisionTri>& tris) {
             CHECK(ropeAll && show > 0.95f && handHi - handLo > 0.3f && fwdHi - fwdLo > 0.35f && jumpHi - jumpLo > 0.08f,
                   "the match won: THE ROPE (a rope in its hands, big circles from the shoulders, a jump a turn)");
             CHECK(touches == 2 && under >= 0.f && endGap < 0.12f, "THE ROPE: the rope comes down on the floor once a turn, never through it");
+            // (its last point was NaN every frame, the float sin of kPi a hair below 0 under a pow; the asset viewer, 2026-11-28)
+            CHECK(finite, "THE ROPE: every point of the rope is a number (none NaN), both ends too");
+            // UPPER ARM TWIST (the owner, 2026-11-28, the feminine body in the QIPAO: "you can see hers pinch"): its upper
+            // arms turn far round against the collarbones once a turn; the shader takes that back at the shoulder, so the
+            // roll must go on smoothly from frame to frame (no flip from one side to the other past half a turn)
+            std::printf("       THE ROPE: its upper arms turned up to %.0f degrees against the collarbones, %.1f at most in a frame\n",
+                        rad2deg(upMost), rad2deg(upStep));
+            CHECK(upMost > 2.4f && upStep < deg2rad(25.f) && upMost <= 1.5f * kPi + 1e-3f && upDrawn,
+                  "THE ROPE: UPPER ARM TWIST: the upper arms' roll (past 140 degrees here) taken back at the shoulder, never a jump");
             std::printf("       THE ROPE: its elbows up by its shoulders with its hands low: %d frames in two turns\n", wings);
             CHECK(wings == 0, "THE ROPE: no wings (its elbows never lift up by its shoulders while its hands are low)");
             CHECK(!g.botRopeShape(0, g.pl[0].in, pts, floor, touch, slide, show), "... and none for a player");
@@ -4525,9 +4565,80 @@ int main(int argc, char** argv) {
         off.render(quiet.data(), 48000 / 10, 0.f);
         float q = 0;
         for (float x : quiet) q = std::max(q, std::fabs(x));
-        char msg[128];
+        char msg[160];
+        // (heard: over -40 dB at 1.5 m, about 10 dB over the arena ambience; the late swish since 0.3.27, quieter than B)
         std::snprintf(msg, sizeof msg, "the sound: heard, never past full scale (peak %.2f, loudness %.3f); BALL SOUND off: silent", peak, rms);
-        CHECK(finite && rms > 0.02f && peak < 0.95f && q == 0.f, msg);
+        CHECK(finite && rms > 0.01f && peak < 0.95f && q == 0.f, msg);
+        // 0.3.27 (the owner, 2026-11-28: "i liked late swish"): every style sound and safe; the game's comes up late
+        auto loud = [&](int style, const FlightParams& f) {
+            FlightSynth s;
+            s.style = style;
+            s.want = f;
+            std::vector<float> b(48000 / 5 * 2, 0.f);
+            s.render(b.data(), 48000 / 5, 1.f);
+            double acc = 0;
+            bool ok = true;
+            for (size_t i = b.size() / 2; i < b.size(); ++i) { acc += b[i] * b[i]; ok &= std::isfinite(b[i]) && std::fabs(b[i]) < 0.95f; }
+            return ok ? (float)std::sqrt(acc / (b.size() / 2)) : -1.f;   // (after 0.1 s: settled)
+        };
+        bool every = true;
+        for (int s = 0; s < kFlightStyleCount; ++s) every &= loud(s, close) > 0.005f && loud(s, far) >= 0.f;
+        CHECK(every, "every ball sound (the first .. G): heard close up, never past full scale");
+        const float gMid = loud(kFlightStyle, mid), gClose = loud(kFlightStyle, close), bMid = loud(2, mid), bClose = loud(2, close);
+        std::snprintf(msg, sizeof msg, "LATE SWISH (the game's): quieter than B at 6 m by more than at 1.5 m (%.1f dB vs %.1f dB under)",
+                      20 * std::log10(bMid / std::max(gMid, 1e-6f)), 20 * std::log10(bClose / std::max(gClose, 1e-6f)));
+        CHECK(kFlightStyle == 7 && gClose > 0.f && gMid * 3.f < bMid && gClose * 3.f > bClose * 0.75f, msg);
+    }
+    {   // SOUND LEVELS (0.3.27; the owner, 2026-11-28: "the shield sound is also loudly pronounced"; "16db down"; "my ball
+        // throwing sound was too loud now"; "Make them both the same including the return ball sound"; 6 dB near to far
+        // as in their recording of another game; "the ball sounds need to be slightly louder maybe by a couple db"; "the
+        // ball spawn sound is also louder than i want"; watching the lobby's bots, "make them match", "meet in the middle")
+        std::printf("[SOUND LEVELS: a ball's sounds alike, whoever's; 6 dB from your end to the far end]\n");
+        const float near = 20 * std::log10(eventLevel("ShieldBreak", 0.5f, false));
+        bool same = near < -13.5f && near > -14.5f;
+        for (const char* k : {"ThrowSlow", "ThrowMed", "ThrowFast", "ThrowFull", "ThrowFail", "ShieldBlock", "ShieldBreak", "Strike"})
+            same &= eventLevel(k, 0.4f, false) == eventLevel("ShieldBreak", 0.5f, false) &&
+                    std::fabs(20 * std::log10(eventLevel(k, 13.f, false) / eventLevel(k, 0.4f, false)) + 6.f) < 0.1f;
+        CHECK(same, "playing: throws (and one that fails), shield blocks and breaks and strikes 14 dB down at your end, 6 dB under that at the far end (whoever's)");
+        const float travel = 20 * std::log10(eventLevel("Bounce", 0.5f, false)), back = eventLevel("Returned", 2.8f, false), far = eventLevel("Returned", 15.8f, false);
+        CHECK(travel < -5.5f && travel > -6.5f && std::fabs(20 * std::log10(far / eventLevel("Bounce", 0.5f, false)) + 6.f) < 0.1f &&
+              back < eventLevel("Bounce", 0.5f, false) && back > far * 1.4f && back < eventGain(2.8f) && far > eventGain(15.8f) * 1.3f,
+              "playing: bounces and the return 6 dB down near you, 6 dB under that at the far end: the bot's at the wall behind you 2 dB under, yours 16 m off 6 dB");
+        const float spawn = 20 * std::log10(eventLevel("Spawn", 1.f, false));
+        CHECK(spawn < -9.5f && spawn > -10.5f && eventLevel("SpawnRise", 1.45f, false) < eventLevel("Spawn", 1.f, false) &&
+              std::fabs(20 * std::log10(eventLevel("Spawn", 13.f, false) / eventLevel("Spawn", 1.f, false)) + 6.f) < 0.1f,
+              "playing: your new ball's sounds 10 dB down at your spot, the bot's 6 dB under that");
+        CHECK(eventLevel("Caught", 0.3f, false) == 1.f && eventLevel("Grab", 0.3f, false) == 1.f && eventLevel("HitPlayerSelf", 0.2f, false) == 1.f &&
+              eventLevel("Caught", 13.f, false) == eventGain(13.f),
+              "your catches, grabs and the hits on you by distance, as they were");
+        CHECK(eventGain(0.5f) == 1.f && std::fabs(eventGain(9.f) - 0.2f) < 1e-4f && eventGain(30.f) == 0.15f,
+              "nearer, louder: all of it within a metre, a fifth at 9 m, never under 0.15");
+        bool alike = true;
+        for (const char* k : {"ThrowFast", "ThrowFail", "ShieldBlock", "ShieldBreak", "Strike"})
+            alike &= std::fabs(20 * std::log10(eventLevel(k, 6.f, true) / eventGain(6.f)) + 8.f) < 0.1f;
+        CHECK(alike && eventLevel("Caught", 6.f, true) == eventGain(6.f) && eventLevel("Returned", 6.f, true) == eventGain(6.f),
+              "watching (the lobby's bots, spectating): by distance, both players' throws, shields and strikes 8 dB down; the rest as they were");
+        // WARMER: the game's sounds through a high shelf; your new ball's clips deeper and softer
+        char msg[160];
+        auto tone = [](float hz, int n) { std::vector<float> s(n * 2); for (int i = 0; i < n; ++i) s[2 * i] = s[2 * i + 1] = std::sin(6.2831853f * hz * i / 48000.f) * 0.5f; return s; };
+        auto rmsDb = [](const std::vector<float>& s, size_t from) { double a = 0; for (size_t i = from; i < s.size(); ++i) a += s[i] * s[i]; return 20 * std::log10(std::sqrt(a / (s.size() - from)) + 1e-12); };
+        std::vector<float> lo = tone(150.f, 9600), hi = tone(8000.f, 9600);
+        const double loIn = rmsDb(lo, 4800), hiIn = rmsDb(hi, 4800);
+        HighShelf w1, w2;
+        w1.set(kWarmHz, kWarmDb);
+        w2.set(kWarmHz, kWarmDb);
+        w1.run(lo.data(), 9600);
+        w2.run(hi.data(), 9600);
+        const double loDb = rmsDb(lo, 4800) - loIn, hiDb = rmsDb(hi, 4800) - hiIn;
+        std::snprintf(msg, sizeof msg, "WARMER: the game's sounds 6 dB down above 2 kHz (8 kHz: %.1f dB), the low end as it was (150 Hz: %.1f dB)", hiDb, loDb);
+        CHECK(std::fabs(hiDb - kWarmDb) < 0.5 && std::fabs(loDb) < 0.3, msg);
+        std::vector<float> sp = tone(500.f, 4800);
+        warmClip(sp, 2);
+        int ups = 0;
+        for (size_t i = 2; i < sp.size(); i += 2) ups += sp[i - 2] < 0.f && sp[i] >= 0.f;
+        const float hz = ups / (sp.size() / 2 / 48000.f);
+        std::snprintf(msg, sizeof msg, "your new ball's clip deeper and softer: a 500 Hz tone at %.0f Hz, a quarter longer", hz);
+        CHECK(sp.size() / 2 >= 5990 && sp.size() / 2 <= 6010 && hz > 390.f && hz < 410.f, msg);
     }
     {   // NEW BOT (0.3.23; the owner, 2026-11-20: "hosts may not want it to change so we need a push to change button"):
         // the bot's stance comes from botLook: the same every match until a new one; beginners an open one

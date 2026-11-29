@@ -1206,6 +1206,29 @@ int main() {
               "TRAINING: the lesson's result reaches the relay and its leaderboard answers on the result card");
         for (auto& n : ts) { if (n->net.online()) n->net.goOffline(); n->net.shutdown(); }
     }
+    {   // ASLEEP BEFORE THE WELCOME (0.3.27; the 2026-11-28 headset: it said hello, sat 31 s idle before it was shown, then
+        // took the welcome that had waited as "online" to a session the relay had let go: SERVER NOT RESPONDING 12 s on,
+        // in practice). Hello, no frames for 15 s, then on: online again on a new session, and no alarm past 12 s
+        std::printf("[asleep before the relay's welcome]\n");
+        std::vector<std::unique_ptr<Node>> zs;
+        zs.emplace_back(new Node("SLEEPY", 0.f));
+        zs[0]->net.goOnline(server);
+        {   // (one exchange: its hello goes, and the welcome isn't read: it waits, as it did through the headset's idle)
+            PlayerInput in[kMaxPlayers];
+            zs[0]->net.exchange(zs[0]->local, in, zs[0]->game, 1.f / 90.f);
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(15));   // (the relay welcomes it, then lets it go at 10 s)
+        bool alarm = false, readySoon = false;
+        for (int i = 0; i < 160; ++i) {   // (16 s: past the 12 s silence check)
+            pump(zs, 0.1);
+            const char* t = zs[0]->net.noticeText();
+            alarm |= t && std::strstr(t, "SERVER NOT RESPONDING");
+            if (i < 30) readySoon |= zs[0]->net.onlineReady();
+        }
+        CHECK(readySoon && zs[0]->net.onlineReady() && !alarm,
+              "a headset asleep between its hello and the relay's welcome: online again within 3 s of waking, no SERVER NOT RESPONDING");
+        for (auto& n : zs) { if (n->net.online()) n->net.goOffline(); n->net.shutdown(); }
+    }
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

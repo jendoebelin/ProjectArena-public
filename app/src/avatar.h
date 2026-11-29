@@ -76,6 +76,14 @@ constexpr int kSuitDress = 18;
 // (av_top_19c_* / av_top_20c_*, tools/build_country_kits.py). Older versions see GRID RUNNER
 constexpr int kSuitQipao = 19, kSuitPoodle = 20;
 inline bool fullDress(int suit) { return suit == kSuitDress || suit == kSuitQipao || suit == kSuitPoodle; }
+// SUIT 17 PELURU TUXEDO: its coat skirt goes right round the hips (the tails at the back), so every LOWER BODY under it
+// is its own, kept inside the coat and out from under its hem (av_sbottom_17_<1-6>_*, tools/tuck_under_tuxedo.py; the
+// owner, 2026-11-28: "this tuxedo overlaps some lower body outfits and clips into the jacket")
+constexpr int kSuitTuxedo = 17;
+// VECTOR and NIGHTFORGE's own shorts (LOWER BODY 1-4), the TUXEDO's own lower bodies (1-6): av_sbottom_<suit>_<lower>_*
+inline bool ownLower(int suit, int lower) {
+    return lower >= 1 && ((lower <= 4 && (suit == 14 || suit == 15)) || (lower <= 6 && suit == kSuitTuxedo));
+}
 void setNation(AvatarDesc& d, int n);
 // the builder's COUNTRY order (0.3.23; the owner, 2026-11-20: "reordered by frequently chosen and then
 // alphabetically ... if it's the first time chosen there isn't a frequent chosen"): the countries this player has
@@ -173,8 +181,13 @@ struct Rig {
     // out from the line, and the line's own way, shoulder to wrist), for stepRig; Ok: an arm bent enough to have one
     Vec3 elbowWant[2], elbowAxis[2];
     bool elbowWantOk[2] = {false, false};
-    float twist[32] = {};
+    // UPPER ARM TWIST (0.3.27): the same for each upper arm against its collarbone, turned back at the shoulder, less and
+    // less toward the elbow: twist[32..63], 8 more vec4 laid out as the forearms' (the bind shoulder and shoulder ->
+    // elbow, the shoulder (world), the upper arm's axis); upperRoll: the roll (rad; with the rig's state it goes on past
+    // half a turn from the last frame's)
+    float twist[64] = {};
     float roll[2] = {0, 0};        // each forearm's turn against the upper arm's, untwisted (rad, -pi .. pi)
+    float upperRoll[2] = {0, 0};
     bool twisted = false;
 };
 
@@ -230,6 +243,10 @@ struct RigState {
     BeardMotion beard;            // FACIAL HAIR
     Vec3 elbowDir[2];             // ELBOW SWING: each elbow's way out from its shoulder-to-wrist line (torso space)
     bool elbowKnown[2] = {false, false};
+    // UPPER ARM TWIST: each upper arm's roll as last drawn, so the next goes on from it past half a turn instead of
+    // flipping to the other side (kept by solveRig itself: the drawn rig is the one that knows it)
+    mutable float upperRoll[2] = {0, 0};
+    mutable bool upperKnown[2] = {false, false};
 };
 
 // Skeleton and arm-attachment values the rig uses, adjustable live in developer mode (MENU > SETTINGS > TUNING; the
@@ -264,6 +281,7 @@ struct RigTuning {
     bool swingLong = false;                     // ... the long way round when the short way is through the body
     bool insideOut = true;                      // INSIDE OUT: the arms' bones turned so they can't flip (avatar.cpp)
     bool foreStraight = false;                  // ... the forearm's front from a straightened wrist (tried: its twist flipped more)
+    bool upperTwist = true;                     // UPPER ARM TWIST: the upper arm's roll spread along it from the shoulder
     float reach = 0.09f;                       // the shoulder follows a hand out of reach by up to this (m; 7 cm
                                                 // until the cuff moved under the fist, 2026-11-16, its wrist 4.5 cm lower)
     float reachStart = 1.0f;                    // ... once the hand is beyond this share of the arm's length (0.97 until

@@ -23,7 +23,7 @@ uniform vec3 uBeardMotion;  // FACIAL HAIR's swing (bind space): each vertex by 
 uniform int uBend;          // THE REACH: bending at the waist: bone 0 is uPelvis below it, uBones[0] above (bind-space height)
 uniform mat4 uPelvis;
 uniform int uTwist;         // FOREARM TWIST (PR #25): the forearm's skin turned back toward the elbow (avatar.h Rig::twist)
-uniform vec4 uTw[8];
+uniform vec4 uTw[16];       // (0..7 the forearms; 8..15 the upper arms, 0.3.27's UPPER ARM TWIST: back toward the shoulder)
 uniform int uSwish;         // TENNIS SKIRT / KILT (PR #25): swung about the hips, kept out of the body (avatar.h Swish)
 uniform vec4 uSw;           // the swing: x, z (m, the garment's frame), twist (rad), lift (m)
 uniform vec4 uSwC;          // the hips' centre x, z, the most a vertex moves (m)
@@ -129,13 +129,14 @@ void main() {
             if (int(aBone.w) == 0) B[3] = T;
         }
         // (the forearm twist: a forearm influence turned about the forearm by -roll at the elbow, none from 96% of the way
-        // to the wrist (smoothly); the normal follows the turn and its change along the arm)
+        // to the wrist (smoothly); the normal follows the turn and its change along the arm. The upper arm the same about
+        // the upper arm from the shoulder toward the elbow: its entries 8 further on, k 2 and 3 here)
         float twG[4] = float[4](0.0, 0.0, 0.0, 0.0);
         if (uTwist == 1) {
             for (int i = 0; i < 4; ++i) {
                 int b = int(aBone[i]);
-                if (b == 5 || b == 6) {
-                    int k = b - 5;
+                if (b >= 3 && b <= 6) {
+                    int k = b >= 5 ? b - 5 : b + 5;   // (5, 6 the forearms: 0, 1; 3, 4 the upper arms: 8, 9)
                     float s = clamp(dot(aPos - uTw[k].xyz, uTw[2 + k].xyz) * uTw[k].w, 0.0, 1.0);
                     float th = -uTw[2 + k].w * (1.0 - s * s * (3.0 - 2.0 * s));
                     vec3 ax = uTw[6 + k].xyz, E = uTw[4 + k].xyz;
@@ -155,7 +156,8 @@ void main() {
         if (uTwist == 1) {
             for (int i = 0; i < 4; ++i) {
                 if (twG[i] != 0.0) {
-                    int k = int(aBone[i]) - 5;
+                    int b = int(aBone[i]);
+                    int k = b >= 5 ? b - 5 : b + 5;
                     vec3 ax = uTw[6 + k].xyz;
                     nrm -= aWeight[i] * twG[i] * ax * dot(cross(ax, p.xyz - uTw[4 + k].xyz), nrm);
                 }
@@ -926,7 +928,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     su2f(uChestMotion_, skin ? dp.chestMotion.y : 0.f, skin ? dp.chestMotion.z : 0.f);
     su3f(uBeardMotion_, skin ? dp.beardMotion.x : 0.f, skin ? dp.beardMotion.y : 0.f, skin ? dp.beardMotion.z : 0.f);
     su1i(uTwist_, skin && dp.twist ? 1 : 0);
-    if (skin && dp.twist) glUniform4fv(uTw_, 8, dp.twist);
+    if (skin && dp.twist) glUniform4fv(uTw_, 16, dp.twist);   // (the forearms', then the upper arms')
     const bool swish = skin && dp.swish && dp.swishShape && dp.swishShape->tex;
     su1i(uSwish_, swish ? 1 : 0);
     if (swish) {

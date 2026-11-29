@@ -1,6 +1,6 @@
 // BALL IN FLIGHT, to listen to (app/src/flight_sound.h): a few balls flown past a still listener, rendered to a .wav
 // as the game would play them (the game sets the sound once a frame, at 72 Hz; the mixer smooths it), with each one's
-// loudness every quarter second printed. Usage: flight_demo out.wav [style: 0 the first, 1 A, 2 B, 3 C; the game's]
+// loudness every quarter second printed. Usage: flight_demo out.wav [style: 0 the first, 1 A, 2 B, 3 C, 4 D .. 7 G; the game's]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

@@ -27,9 +27,13 @@ struct Anim {
     std::vector<PlayerInput> steps;   // the head and hands each step, in the avatar's frame
     std::vector<Mat4> prop;           // AIR GUITAR's guitar each step, in the avatar's frame (Game::botGuitar), and how
     std::vector<float> show;          // far it has come to its hands (0: none)
+    std::vector<std::vector<Vec3>> rope;   // THE ROPE's rope each step (0.3.27; Game::botRopeShape, in the avatar's
+    std::vector<float> ropeShow;           // frame, every other point), and how far it has come to its hands (0: none)
 };
 std::vector<Mat4> g_prop;    // (the last playBot's)
 std::vector<float> g_show;
+std::vector<std::vector<Vec3>> g_rope;
+std::vector<float> g_ropeShow;
 
 std::vector<CollisionTri> loadCol(const char* path) {
     FILE* f = std::fopen(path, "rb");
@@ -83,6 +87,8 @@ std::vector<PlayerInput> playBot(const std::vector<CollisionTri>& tris, int stan
     std::vector<PlayerInput> out;
     g_prop.clear();
     g_show.clear();
+    g_rope.clear();
+    g_ropeShow.clear();
     const Vec3 stand = g.tun.start[1];
     const Quat toAv = Quat::axisAngle({0, 1, 0}, kPi) * Quat::axisAngle({0, 1, 0}, deg2rad(90.f)).conj();   // (toAvatar's)
     for (int i = 0; i < (int)(seconds * kHz); ++i) {
@@ -98,6 +104,14 @@ std::vector<PlayerInput> playBot(const std::vector<CollisionTri>& tris, int stan
         if (!g.botGuitar(1, g.pl[1].in, m, show)) show = 0;
         g_prop.push_back(Mat4::fromPose({toAv, toAv.rotate(Vec3{-stand.x, 0, -stand.z})}) * m);
         g_show.push_back(show);
+        Vec3 pts[Game::kRopePts], touch, slide;   // (THE ROPE: its rope for the bot's head and hands as drawn)
+        float floor = 0, rshow = 0;
+        std::vector<Vec3> rope;
+        if (g.botRopeShape(1, g.pl[1].in, pts, floor, touch, slide, rshow))
+            for (int k = 0; k < Game::kRopePts; k += 2) rope.push_back(toAv.rotate(pts[k] - Vec3{stand.x, 0, stand.z}));
+        else rshow = 0;
+        g_rope.push_back(rope);
+        g_ropeShow.push_back(rshow);
     }
     return out;
 }
@@ -184,6 +198,8 @@ int main(int argc, char** argv) {
                                  [](Game&, PlayerInput*, int) {})});
         anims.back().prop = g_prop;
         anims.back().show = g_show;
+        anims.back().rope = g_rope;
+        anims.back().ropeShow = g_ropeShow;
     };
     win("win_kitten", "KITTEN: a big wave", STANCE_KITTEN, 0);
     win("win_relaxed", "RELAXED: both arms raised", STANCE_RELAXED, 0);
@@ -193,6 +209,8 @@ int main(int argc, char** argv) {
     win("win_monkey", "MONKEY: jumping, its arms up", STANCE_MONKEY, 0);
     win("win_guitar", "AIR GUITAR: slow, big strokes", STANCE_RELAXED, 1, 5.4f);   // (a bar: two strokes and one from over its head)
     win("win_roof", "RAISE THE ROOF: pushed up from its head", STANCE_RELAXED, 2);
+    // THE ROPE (0.3.27): four turns (game.cpp kRopeRate, 0.95 a second), the rope drawn where the frame has it
+    win("win_rope", "THE ROPE: a jump rope turned in big circles, a jump each turn", STANCE_RELAXED, 3, 4.f / 0.95f);
     const size_t botClips = anims.size();   // the following two are scripted garment demonstrations, not bots
     // THE SKIRTS' SWING on its own
     anims.push_back({"swish_side", "THE SWISH (TENNIS SKIRT, KILT, DRESS)", "Side to side", 1.f, 4.3f, scripted(5.3f, false)});
@@ -213,7 +231,7 @@ int main(int argc, char** argv) {
         std::fclose(f);
     }
     for (int body = 0; body < 2; ++body)
-        for (int build = 0; build < 4; ++build) {
+        for (int build = 0; build < 4; ++build) {   // (BUILD 4 and 5, 0.3.27: STANDARD's rig, their shape a grid: the page uses x1)
             AvatarDesc d;
             std::string t = "body=" + std::to_string(body) + "\nbuild=" + std::to_string(build) +
                             "\nsuit=0\nlower=0\nhair=0\nheadgear=0\nvisor=1\nmask=0\ngauntlet=0";
@@ -279,11 +297,22 @@ int main(int argc, char** argv) {
                         std::snprintf(xb, sizeof xb, "],\"xs\":%.3f", A.show[i]);
                         s += xb;
                     }
+                    if (i < (int)A.ropeShow.size() && A.ropeShow[i] > 0.02f && !A.rope[i].empty()) {   // THE ROPE's rope
+                        s += ",\"r\":[";
+                        char rb[48];
+                        for (size_t j = 0; j < A.rope[i].size(); ++j) {
+                            const Vec3 q = A.rope[i][j];
+                            std::snprintf(rb, sizeof rb, "%s%.3f,%.3f,%.3f", j ? "," : "", q.x, q.y, q.z);
+                            s += rb;
+                        }
+                        std::snprintf(rb, sizeof rb, "],\"rs\":%.3f", A.ropeShow[i]);
+                        s += rb;
+                    }
                     if (r.bent) { s += ",\"p\":["; put34(s, r.pelvis); s += "]"; }
                     if (r.twisted) {
                         s += ",\"t\":[";
                         char b[24];
-                        for (int j = 0; j < 32; ++j) { std::snprintf(b, sizeof b, "%s%.4f", j ? "," : "", r.twist[j]); s += b; }
+                        for (int j = 0; j < 64; ++j) { std::snprintf(b, sizeof b, "%s%.4f", j ? "," : "", r.twist[j]); s += b; }   // (forearms, upper arms)
                         s += "]";
                     }
                     char b[160];   // the TENNIS SKIRT's swing, then the KILT's (x, z, twist)

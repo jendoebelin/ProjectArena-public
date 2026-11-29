@@ -69,7 +69,7 @@ struct DrawParams {
     const Mat4* pelvis = nullptr;
     Vec3 chestMotion{};   // bind-space display offset, for the current flexible feminine tops and attached pulses
     Vec3 beardMotion{};   // FACIAL HAIR's (bind space; each vertex by its UV1.x share)
-    const float* twist = nullptr;   // FOREARM TWIST: 8 vec4 (avatar::Rig::twist); null: none
+    const float* twist = nullptr;   // FOREARM and UPPER ARM TWIST: 16 vec4 (avatar::Rig::twist); null: none
     // TENNIS SKIRT / KILT: the swing (x, z, twist, lift: avatar::Swish) and the garment's shape (its .swish file)
     const float* swish = nullptr;
     const struct SwishShape* swishShape = nullptr;

@@ -151,6 +151,16 @@ def sway(src_mdl, src_motion, dst_mdl, dst_swish):
     return done, int((w > 0).sum())
 
 
+def shape_masculine(path):
+    """THE MASCULINE GLUTES (0.3.27): his fits were made on the masculine body before it was reshaped (the fuller seat;
+    tools/body_shape.py), so each moves with it, the skirts' radius tables too"""
+    sys.path.insert(0, os.path.join(ROOT, 'tools'))
+    import body_shape
+    b = open(path, 'rb').read()
+    nb = body_shape.shape_swish_bytes(b)[0] if path.endswith('.swish') else body_shape.shape_mdl_bytes(b, os.path.exists(path[:-4] + '.swish'))[0]
+    open(path, 'wb').write(nb)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('src', help="the PR's clothing/assets.zip, extracted")
@@ -185,6 +195,8 @@ def main():
         elif dst.endswith('.mdl'):
             style = 'nightforge' if 'nightforge' in src else False
             print(dst, '<-', src, 'channels', recolour(p, os.path.join(a.out, dst), style, body), '(posed)' if body else '')
+            if q and dst.endswith('_m.mdl') and dst.startswith(('av_bottom_', 'av_top_', 'av_sbottom_')):
+                shape_masculine(os.path.join(a.out, dst))
         else:
             shutil.copyfile(p, os.path.join(a.out, dst))
             print(dst, '<-', src)
@@ -193,6 +205,9 @@ def main():
             src = os.path.join(a.src, 'lowers', 'av_%s_lower_%s%s' % (name, s, lower))
             dst = os.path.join(a.out, 'av_bottom_%d_%s' % (n, s))
             done, moving = sway(src + '.mdl', src + '.motion.json', dst + '.mdl', dst + '.swish')
+            if q and s == 'm':
+                shape_masculine(dst + '.mdl')
+                shape_masculine(dst + '.swish')
             print('av_bottom_%d_%s.mdl/.swish <-' % (n, s), os.path.basename(src), 'channels', done, 'swaying vertices', moving)
 
 

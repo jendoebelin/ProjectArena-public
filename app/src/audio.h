@@ -10,6 +10,7 @@
 #include <vector>
 #include "game.h"
 #include "flight_sound.h"
+#include "sound_levels.h"
 #include "ima_adpcm.h"
 
 #ifdef __ANDROID__
@@ -28,9 +29,15 @@ public:
     // one looping clip at a volume that can change every frame (The Crowd's crowd sound); 0 stops it
     void setLoop(const std::string& clip, float gain, bool duck = false);
     // local: the listener's player index (HitPlayer names the victim, RoundEnd / MatchEnd the winner)
-    // ours: the event is on the listener's side (they were hit, their team won); right: the listener's right, flat
-    void onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right = {0, 0, 1});
+    // ours: the event is on the listener's side (they were hit, their team won); right: the listener's right, flat;
+    // watching: the listener isn't playing in this match (the lobby's bots, spectating); how loud each sound plays,
+    // playing or watching: sound_levels.h (a ball's sounds in a match at one level, whoever's ball and wherever)
+    void onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right = {0, 0, 1}, bool watching = false);
     void setVolume(float v) { volume_ = v < 0 ? 0 : v > 1 ? 1 : v; }   // master 0..1
+    // GAME SOUNDS (0.3.27; the owner, 2026-11-28: "a setting in audio that allows for game sounds audio levels to be
+    // adjusted by the player separate of the game music or all game audio"): the game's sounds (every clip, the ambience,
+    // the balls in flight) 0..1, under the master volume; not the music, not voice chat
+    void setSoundsLevel(float l) { soundsLevel_ = l < 0 ? 0 : l > 1 ? 1 : l; }
     // SOUND STUDIO (0.3.16): a sound from a file (the library's, downloaded) under a clip name of its own, and an event
     // (events.txt's key, e.g. "ShieldBreak") played with another clip while the studio is open; "" puts the event back
     bool loadFile(const std::string& clip, const std::string& path);
@@ -78,6 +85,8 @@ private:
     float musicGain_ = 0;                     // (the mixer's own: its level now, and where it plays)
     ima::Player musicPlay_;
     FlightSynth flights_[kFlights];
+    HighShelf warm_;              // WARMER (0.3.27): the game's sounds, before the music and voices (the mixer's own)
+    std::vector<float> sfx_;      // (the game's sounds, mixed apart each block)
     std::atomic<float> flightLevel_{1.f};
     struct Clip { std::vector<float> samples; int channels = 1; };   // 48 kHz
     struct Voice { const Clip* clip; size_t pos; float gainL, gainR; bool loop; bool duck = false; };
@@ -95,6 +104,7 @@ private:
     std::map<std::string, std::string> override_;   // SOUND STUDIO's choices: event key -> clip
     const std::string* clipFor(const std::string& key) const;   // the event's clip: the studio's choice, else events.txt's
     std::atomic<float> volume_{0.8f};
+    std::atomic<float> soundsLevel_{1.f};   // (GAME SOUNDS)
     std::atomic<bool> outOn_{false}, capOn_{false}, paused_{false};
     std::mutex capMu_;
     std::vector<int16_t> cap_;               // 16 kHz captured samples

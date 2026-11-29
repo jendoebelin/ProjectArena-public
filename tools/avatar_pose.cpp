@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
     if (r.bent) { std::printf(",\"pelvis\":"); printMat(r.pelvis); }
     if (r.twisted) {
         std::printf(",\"twist\":[");
-        for (int i = 0; i < 32; ++i) std::printf("%s%.6f", i ? "," : "", r.twist[i]);
+        for (int i = 0; i < 64; ++i) std::printf("%s%.6f", i ? "," : "", r.twist[i]);   // (the forearms, then the upper arms)
         std::printf("]");
     }
     // the rig's bones as segments (joint -> joint, world): the neck, each collarbone (neck base -> shoulder), upper arm

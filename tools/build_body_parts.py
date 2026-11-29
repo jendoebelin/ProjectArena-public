@@ -46,6 +46,8 @@ CLAV_AUTHORED = False   # the body being written comes with its collarbones' wei
 OUT = os.environ.get('PA_PARTS_OUT') or os.path.join(ROOT, 'app', 'assets_open')   # (a trial build elsewhere)
 sys.path.insert(0, os.path.join(ROOT, 'tools', 'blender'))
 import palette  # noqa: E402
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import body_shape  # noqa: E402  (THE MASCULINE GLUTES)
 
 CH, TWOSIDED, PATTERN = palette.CH, palette.TWOSIDED, palette.PATTERN
 DESIGN = 32
@@ -66,6 +68,8 @@ class Body:
         self.N = d['nrm'].astype(np.float64)
         self.UV = d['uv'].astype(np.float64)
         self.T = d['tris'].astype(np.int64)
+        if key[0] == 'm' and BODIES == 'q':   # THE MASCULINE SEAT (0.3.27: fuller; tools/body_shape.py), before anything is cut
+            self.P, self.N, _ = body_shape.shape_mesh(self.P, self.N, self.T)
         self.B = d['bone'].astype(np.int64)
         self.W = d['weight'].astype(np.float64)
         self.region = d['region']
