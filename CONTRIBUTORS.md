@@ -15,3 +15,9 @@ each is credited here, and as the author of a credit commit, so GitHub lists the
 - **PELURU** (pull request #30, 0.3.22): the PELURU TUXEDO, the PELURU LAYERED DRESS, the SOMBRERO and the SUGAR SKULL
   mask, fitted to every body and face by tools/build_peluru.py.
 
+## grantponting
+
+- **BOUNCES** (pull request #26, 0.3.22): the room option's LIVELY walls (his shared side-wall rebound), WALL GRIP
+  (his spin exchange on the walls, floor, ceiling and knuckle guards) and BANK ASSIST (his last-leg correction of a
+  near-miss bank shot), built into app/src/game.cpp as host options; and his finding that the strike zone's scoring
+  should match the ring players see.
