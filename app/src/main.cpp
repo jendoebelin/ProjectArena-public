@@ -650,7 +650,7 @@ struct App {
     std::map<int, avatar::RigState> rigStates;
     // hair under headgear (av_gear_* / av_visor_*.tuck): per body the maps, and a texture per body, gear and face shield
     struct Tuck { bool ok = false; int w = 0, h = 0; float c[3] = {0, 0, 0}; std::vector<uint8_t> v; };
-    static constexpr int kGearMaps = 11;   // (headgear 1-10: RONIN KABUTO, 9, and the SOMBRERO, 10, from 0.3.22)
+    static constexpr int kGearMaps = 12;   // (headgear 1-11: RONIN KABUTO, 9, and the SOMBRERO, 10, from 0.3.22; HOPLITE HELM, 11)
     Tuck tuckGear[2][kGearMaps], tuckVisor[2][8];
     std::map<int, GLuint> tuckTex;
     GLuint patternTex[2][8] = {};   // per body: each body's own UV layout (tex/open_pat_<name>_<m|f>)
@@ -7151,7 +7151,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
                 const float len = std::max(0.1f, (sw->second.waistY - sw->second.hemY) * 0.6f);
                 swing4[0] = x; swing4[1] = z; swing4[2] = a.shotSwishOn ? a.shotSwish[2] : s.twist;
                 // (the hem lifted as it swings out: a circle skirt's more, the poodle skirt's, 2026-11-27)
-                swing4[3] = std::min(s.kind == 2 ? 0.035f : 0.018f, (x * x + z * z) / (2.f * len));
+                swing4[3] = std::min(s.kind == 2 || s.kind == 4 ? 0.035f : 0.018f, (x * x + z * z) / (2.f * len));   // (the cloak's too)
                 dp.swish = swing4;
                 dp.swishShape = &sw->second;
             }

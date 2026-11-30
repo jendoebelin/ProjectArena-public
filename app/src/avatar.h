@@ -75,6 +75,9 @@ constexpr int kSuitDress = 18;
 // felt), not MAIN or TRIM COLOR; under a COUNTRY KIT of MY OUTFIT their country versions, in the flag's colours
 // (av_top_19c_* / av_top_20c_*, tools/build_country_kits.py). Older versions see GRID RUNNER
 constexpr int kSuitQipao = 19, kSuitPoodle = 20;
+// SUIT 21, 22 HOPLITE CUIRASS and HOPLITE CLOAK (contrib/outfit/hoplite-cuirass): leather strips that sway (swishKind 3);
+// the cloak's version its cloak too (4)
+constexpr int kSuitHoplite = 21, kSuitHopliteCloak = 22;
 inline bool fullDress(int suit) { return suit == kSuitDress || suit == kSuitQipao || suit == kSuitPoodle; }
 // SUIT 17 PELURU TUXEDO: its coat skirt goes right round the hips (the tails at the back), so every LOWER BODY under it
 // is its own, kept inside the coat and out from under its hem (av_sbottom_17_<1-6>_*, tools/tuck_under_tuxedo.py; the
@@ -204,7 +207,8 @@ struct Swish {
     float x = 0, z = 0, twist = 0;       // the swing, in the garment's frame (m, rad)
     float vx = 0, vz = 0, vt = 0;
 };
-int swishKind(const AvatarDesc& d);      // the skirt worn: 0 tennis, 1 kilt, 2 poodle (a circle skirt), -1 none
+int swishKind(const AvatarDesc& d);      // the skirt worn: 0 tennis, 1 kilt, 2 poodle (a circle skirt), 3 the hoplite's strips,
+                                         // 4 its cloak, -1 none
 void stepSwish(Swish& s, int kind, float px, float pz, float yaw, double now);
 
 // THE REACH (PR #25; ARM SIZING): one avatar's rig across frames, its own (never shared): the torso's

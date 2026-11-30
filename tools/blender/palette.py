@@ -147,6 +147,7 @@ P.update({
     'av_hair_lock':    dict(kind='prop', shader='lit', rgb=(1, 1, 1), gloss=-0.85, flags=CH['hair'] << 8 | TWOSIDED),
     'av_trim':         dict(kind='prop', shader='lit', rgb=(1, 1, 1), gloss=0.7, flags=CH['trim'] << 8),
     'av_dark':         dict(kind='prop', shader='lit', rgb=(0.035, 0.037, 0.042), gloss=0.25),
+    'av_leather':      dict(kind='prop', shader='lit', rgb=(0.11, 0.065, 0.035), gloss=0.12),   # dark brown, whatever the colours (the hoplite's strips)
     'av_piping':       dict(kind='prop', shader='lit', rgb=(0.80, 0.80, 0.82), gloss=0.10),
     'av_armor':        dict(kind='prop', shader='lit', rgb=(0.045, 0.047, 0.052), gloss=0.45),
     'av_armor_white':  dict(kind='prop', shader='lit', rgb=(0.78, 0.79, 0.81), gloss=0.55),

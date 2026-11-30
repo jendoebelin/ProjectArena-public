@@ -18,7 +18,9 @@ const char* kSuit[] = {"GRID RUNNER", "ARENA JERSEY", "VANGUARD", "STREET JACKET
                        "RONIN WRAP",              // 16: PR #27, 0.3.22 (contrib/outfit/ronin-wrap; older versions: GRID RUNNER)
                        "PELURU TUXEDO", "PELURU LAYERED DRESS",    // 17, 18: PR #30, 0.3.22 (tools/build_peluru.py; the
                                                                    // dress its own skirt; older versions: GRID RUNNER)
-                       "DRAGON SILK QIPAO", "CHERRY POODLE SKIRT"};   // 19, 20: 0.3.27 (contrib/outfit; dresses, older: GRID RUNNER)
+                       "DRAGON SILK QIPAO", "CHERRY POODLE SKIRT",    // 19, 20: 0.3.27 (contrib/outfit; dresses, older: GRID RUNNER)
+                       "HOPLITE CUIRASS", "HOPLITE CLOAK"};   // 21, 22: contrib/outfit/hoplite-cuirass (its leather strips
+                                                              // sway; 22 its cloak too, over the back; older: GRID RUNNER)
 const char* kLower[] = {"NONE", "ATHLETIC SHORTS", "CIRCUIT SHORTS", "BIKE SHORTS",
                         "LONG SHORTS", "TENNIS SKIRT", "KILT"};   // 4-6: PR #25 (the skirts sway; older versions: NONE)
 const char* kBody[] = {"MASCULINE", "FEMININE"};
@@ -37,7 +39,8 @@ const char* kHair[] = {"NONE", "BUZZ CUT", "SWEPT", "PONYTAIL", "MOHAWK", "SPIKE
 const char* kHeadgear[] = {"NONE", "GRID HELMET", "RACER HELMET", "HOOD", "CREST HELMET", "HEADPHONES", "CAP",
                            "HORNED HELMET", "VECTOR HELMET",   // 7, 8: PR #25 (older versions: NONE)
                            "RONIN KABUTO",                     // 9: PR #27, 0.3.22 (contrib/headgear/ronin-kabuto; older: NONE)
-                           "SOMBRERO"};                        // 10: PR #30, 0.3.22 (tools/build_peluru.py; older: NONE)
+                           "SOMBRERO",                         // 10: PR #30, 0.3.22 (tools/build_peluru.py; older: NONE)
+                           "HOPLITE HELM"};                    // 11: contrib/headgear/hoplite-helm (older versions: NONE)
 const char* kVisor[] = {"NONE", "BAND VISOR", "FULL SHIELD", "SHADES", "GOGGLES", "HEADSET", "HALO", "SLIT VISOR"};
 const char* kMask[] = {"NONE", "MOUTH GUARD", "CYBER JAW", "BREATHER", "BANDANA", "FACEPLATE",
                        "SUGAR SKULL"};   // 6: PR #30, 0.3.22 (a mask on each face; older versions: NONE)
@@ -137,6 +140,7 @@ const Preset kPresets[] = {
     {"PELURU DRESS", withLower(make(18, 1, 0, 13, 5, 11, 9, 0, 10, 0, 0, 6, 5), 0, 1)},
     {"VECTOR", withLower(make(14, 1, 0, 13, 1, 2, 6, 0, 8, 0, 0, 0, 1), 4, 1)},          // PR #25: its helmet, its shorts
     {"NIGHTFORGE", withLower(make(15, 3, 0, 13, 8, 2, 1, 0, 7, 0, 0, 0, 6), 4)},         // PR #25: the HORNED HELMET
+    {"HOPLITE", withLower(make(kSuitHopliteCloak, 4, 0, 10, 8, 2, 0, 0, 11, 0, 0, 0, 4), 1)},   // crimson cloak, gilt trim
 };
 
 }  // namespace
@@ -1529,15 +1533,22 @@ void poseBotHips(Rig& r, const PlayerInput& in, int slot, float sideMetres) {
 // (0.12 s), a step back in time or another skirt: afresh, at rest.
 namespace {
 struct SwishStyle { float omega, damping, maxOffset, maxTwist, drag, inertia, turnLag; };
-const SwishStyle kSwish[3] = {{11.f, 0.61f, 0.065f, 0.23f, 0.025f, 0.007f, 0.10f},    // the tennis skirt
+const SwishStyle kSwish[5] = {{11.f, 0.61f, 0.065f, 0.23f, 0.025f, 0.007f, 0.10f},    // the tennis skirt
                               {8.f, 0.72f, 0.05f, 0.17f, 0.020f, 0.006f, 0.12f},      // the kilt
                               // the CHERRY POODLE SKIRT, a full circle skirt (the owner, 2026-11-27: "the poodle skirt
                               // needs to swish way more"): it trails further and slower, swings back past the middle
                               // before it settles, and twirls behind a turn
-                              {6.5f, 0.38f, 0.17f, 0.55f, 0.070f, 0.020f, 0.28f}};
+                              {6.5f, 0.38f, 0.17f, 0.55f, 0.070f, 0.020f, 0.28f},
+                              // HOPLITE CUIRASS: its leather strips, stiff (a little swing, quick to settle)
+                              {9.f, 0.55f, 0.045f, 0.12f, 0.020f, 0.008f, 0.10f},
+                              // HOPLITE CLOAK: heavy cloth from the shoulders, trailing behind a run and slow to swing
+                              // back (its strips are weighted down to the leather's swing in the model)
+                              {5.f, 0.45f, 0.14f, 0.35f, 0.080f, 0.020f, 0.25f}};
 }  // namespace
 
-int swishKind(const AvatarDesc& d) {   // (PELURU LAYERED DRESS: its skirt sways as the tennis skirt does; the POODLE SKIRT its own)
+int swishKind(const AvatarDesc& d) {   // (HOPLITE: 3, 4; PELURU LAYERED DRESS: its skirt sways as the tennis skirt does; the POODLE SKIRT its own)
+    if (d.suit == kSuitHoplite) return 3;        // (its strips: over any LOWER BODY's skirt, which then keeps still)
+    if (d.suit == kSuitHopliteCloak) return 4;
     return d.suit == kSuitDress ? 0 : d.suit == kSuitPoodle ? 2 : fullDress(d.suit) ? -1 : d.lower == 5 ? 0 : d.lower == 6 ? 1 : -1;
 }
 
