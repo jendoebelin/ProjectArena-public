@@ -16,6 +16,8 @@ Usage: python -I tools/build_open_assets.py [--preview] [--skip-blender | --skip
   --audio         also rebuild the sound set (tools/gen_open_audio.py; it changes three committed sounds, see there)
   --preview       a quick, low-quality arena bake
 
+Full avatar rebuilds also need build/tools/make_lods[.exe] for the tennis skirt's reduced mesh (docs/BUILD.md).
+
 A rebuild changes only what changed: a model is written only when it is a different model (write_model; Blender
 exports the same triangles in another order on every run, which is not a change), and the sounds stay as they are
 unless --audio is given. The run ends with the list of the models it wrote; commit those only if they were meant to
@@ -1001,6 +1003,14 @@ def run_blender(script, args, factory=True):
 
 def main():
     preview = '--preview' in sys.argv
+    lod_tool = os.path.join(ROOT, 'build', 'tools', 'make_lods' + ('.exe' if os.name == 'nt' else ''))
+    if '--arena-only' not in sys.argv:
+        try:
+            # No model arguments: a read-only capability check, including older pre-UV-guard binaries.
+            subprocess.run([lod_tool, '--preserve-uv'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except (OSError, subprocess.CalledProcessError):
+            raise SystemExit('Compile the current tools/make_lods.cpp first (instructions in docs/BUILD.md); '
+                             'the tennis skirt needs --preserve-uv support: ' + lod_tool)
     os.makedirs(SRC, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
     print('textures')
@@ -1081,6 +1091,9 @@ def main():
     subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'tools', 'import_pr25.py'), pr25], check=True, stdout=subprocess.DEVNULL)
     print('PR #30 PELURU')   # (built on the base suit, the heads and the GRID HELMET's tuck map, all made by now)
     subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'tools', 'build_peluru.py')], check=True, stdout=subprocess.DEVNULL)
+    print('Tennis skirt: reduced geometry and mapped fabric')
+    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'tools', 'build_tennis_skirt.py'),
+                    '--lod-tool', lod_tool], check=True)
     # parts of the old formula-built avatars (before the MPFB bodies)
     old = ('av_head.', 'av_neck.', 'av_torso_', 'av_upper_', 'av_fore_', 'av_waist', 'av_lower_')
     for f in os.listdir(OUT):

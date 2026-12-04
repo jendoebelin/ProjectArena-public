@@ -14,6 +14,9 @@ enum ShaderKind : uint32_t { SH_LIT = 0, SH_COURTMASK = 1, SH_ADDITIVE = 2, SH_U
 // bits 8..11 avatar colour channel (1 primary, 2 secondary, 3 glow, 4 skin, 5 visor, 6 hair, 7 trim; 0 = none),
 // or a team end's light / glow / glass (8 the blue end, 9 the orange end: NATIONS recolours them, setSideColors)
 enum : uint32_t { MAT_TWOSIDED = 1, MAT_PATTERN = 16, MAT_DESIGN = 32, MAT_CLOTH = 64 };   // CLOTH: garment fabric   // DESIGN: mask texture R trim, G glow, B white
+// Tennis fabric: mask RG = tangent normal XY, B = roughness, A = micro-occlusion (linear data).
+// UV0 wraps once around the skirt and runs from waist to hem; UV1 remains its sway/clearance data.
+enum : uint32_t { MAT_CLOTH_DETAIL = 128 };
 inline uint32_t matChannel(uint32_t flags) { return (flags >> 8) & 15u; }
 // SH_LIT: emissive.a = gloss (reflections of the arena; visors, polished armour)
 
@@ -217,7 +220,7 @@ private:
     GLint uChestMotion_ = -1, uBeardMotion_ = -1;
     GLint uUVOff_ = -1, uErode_ = -1, uRefl_ = -1, uRim_ = -1, uPattern_ = -1, uPatCol_ = -1, uPatGlow_ = -1;
     GLint uSkinned_ = -1, uBones_ = -1, uBend_ = -1, uPelvis_ = -1, uTwist_ = -1, uTw_ = -1, uSwish_ = -1, uSw_ = -1, uSwC_ = -1, uSwP_ = -1, uSwF_ = -1, uDesign_ = -1, uDesCol_ = -1, uDesGlow_ = -1;
-    GLint uChar_ = -1, uCloth_ = -1, uSkin_ = -1, uHair_ = -1, uEyeball_ = -1, uLid_ = -1, uLidA_ = -1, uLidB_ = -1, uLidT_ = -1, uLidG_ = -1, uLidY_ = -1, uLidS_ = -1, uLidUV_ = -1, uEyeCol_ = -1, uCharPBR_ = -1, uTuck_ = -1, uTuckC_ = -1, uDecals_ = -1, uDecalM_ = -1;
+    GLint uChar_ = -1, uCloth_ = -1, uClothDetail_ = -1, uSkin_ = -1, uHair_ = -1, uEyeball_ = -1, uLid_ = -1, uLidA_ = -1, uLidB_ = -1, uLidT_ = -1, uLidG_ = -1, uLidY_ = -1, uLidS_ = -1, uLidUV_ = -1, uEyeCol_ = -1, uCharPBR_ = -1, uTuck_ = -1, uTuckC_ = -1, uDecals_ = -1, uDecalM_ = -1;
     bool charPBR_ = true;
     GLuint fabricTex_ = 0;   // open_fabric: the knit for MAT_CLOTH
     GLint uMVP_, uModel_, uShader_, uTint_, uEmissive_, uUV_, uHasDiffuse_, uHasMask_, uTeam0_, uTeam1_, uEye_, uLightDir_;

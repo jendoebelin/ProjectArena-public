@@ -41,3 +41,29 @@ MPFB2 add-on). `tools/export_glb.py` and `tools/import_glb.py` convert between g
 `tools/gen_catalog.py` builds the asset catalog with downloads. `tools/gen_flags.py` writes the country table
 (`app/src/nations.inc`) and the flag textures: its list is append-only (a country's position is the number sent over
 the network).
+
+### Tennis skirt
+
+`tools/build_tennis_skirt.py` rebuilds the tennis skirt for both bodies, including its tucked tuxedo variants,
+from the checked-in clothing source archive. It writes the reduced full meshes, matching distant LODs and the
+packed cloth texture. It needs Python with NumPy and the existing `tools/make_lods.cpp` utility.
+
+Compile only that utility on Linux/macOS:
+
+```sh
+mkdir -p build/tools
+c++ -std=c++17 -O2 tools/make_lods.cpp -o build/tools/make_lods
+python -I tools/build_tennis_skirt.py --lod-tool build/tools/make_lods
+```
+
+Or in a Visual Studio developer command prompt:
+
+```bat
+if not exist build\tools mkdir build\tools
+cl /nologo /std:c++17 /O2 /EHsc /D_CRT_SECURE_NO_WARNINGS /Febuild\tools\make_lods.exe /Fobuild\tools\make_lods.obj tools\make_lods.cpp
+python -I tools/build_tennis_skirt.py --lod-tool build\tools\make_lods.exe
+```
+
+Use `--out build/tennis_preview` to inspect generated files before replacing the runtime assets. Full
+`build_open_assets.py` runs include this step and check for the compiled utility before changing assets;
+`--arena-only` does not need it. Rebuilding only the texture is `python -I tools/gen_tennis_fabric.py`.

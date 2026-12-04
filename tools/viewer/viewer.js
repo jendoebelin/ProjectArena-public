@@ -10,6 +10,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 const $ = (id) => document.getElementById(id);
 const SH = { LIT: 0, COURT: 1, ADD: 2, UNLIT: 3, TRANS: 4, GLASS: 5 };
 const MAT_TWOSIDED = 1, MAT_PATTERN = 16, MAT_DESIGN = 32, MAT_CLOTH = 64;
+const MAT_CLOTH_DETAIL = 128;   // mask RG tangent normal XY, B roughness, A micro-occlusion (linear data)
 const CHANNEL = ['none', 'main colour', 'trim colour', 'glow', 'skin', 'shield tint', 'hair', 'metal trim'];
 const CHANNEL_SHOW = [[0.30, 0.30, 0.32], [0.05, 0.25, 0.95], [0.95, 0.35, 0.05], [0.10, 0.95, 0.95], [0.95, 0.55, 0.60],
   [0.55, 0.20, 0.85], [0.35, 0.18, 0.05], [0.95, 0.85, 0.15]];
@@ -227,9 +228,10 @@ in vec3 aDec0;   // (NATIONS: where the point lies in each print's box, bind spa
 in vec3 aDec1;
 in vec2 aDecN;
 uniform int uUV;
+uniform highp int uClothDetail;
 out vec3 vN;
-out vec3 vW;
-out vec2 vUV;
+out highp vec3 vW;
+out highp vec2 vUV;
 out vec4 vCol;
 out vec3 vTint;
 out vec3 vDec0;
@@ -247,6 +249,12 @@ uniform float uLidT;
 uniform float uLidG[24];
 uniform mat3 uHeadM;
 out vec3 vLidP;
+vec3 clothNormalTransform(mat3 m, vec3 n) {
+    // As render.cpp: inverse transpose up to a positive scale, including mirrored/nonuniform BUILD transforms.
+    vec3 c0 = cross(m[1], m[2]), c1 = cross(m[2], m[0]), c2 = cross(m[0], m[1]);
+    float det = dot(m[0], c0);
+    return abs(det) > 1e-8 ? mat3(c0, c1, c2) * n * sign(det) : m * n;
+}
 float lidAt(float u, int o) {   // uLidG's curve o (0: the rim, 12: the turn) at u across the eye
     float f = clamp((u + 1.0) * 5.5, 0.0, 10.999);
     int i = int(f);
@@ -329,7 +337,7 @@ void main() {
   }
   vec4 w = modelMatrix * vec4(pos, 1.0);
   vW = w.xyz;
-  vN = mat3(modelMatrix) * nrm;
+  vN = uClothDetail > 0 ? clothNormalTransform(mat3(modelMatrix), nrm) : mat3(modelMatrix) * nrm;
   vUV = uUV == 1 ? aUV1 : aUV0;
   vCol = aCol;
   vCol.r *= lidShade;   // (BLINKING: lidClose)
@@ -338,8 +346,8 @@ void main() {
 }`;
 const FS = `
 in vec3 vN;
-in vec3 vW;
-in vec2 vUV;
+in highp vec3 vW;
+in highp vec2 vUV;
 in vec4 vCol;
 in vec3 vTint;
 uniform int uShader;
@@ -362,6 +370,7 @@ uniform vec4 uDesCol;
 uniform vec4 uDesGlow;
 uniform int uChar;
 uniform int uCloth;
+uniform highp int uClothDetail;   // 0 legacy, 1 mapped tennis fabric (the viewer has no distant LOD)
 uniform highp int uSkin;
 uniform highp int uHair;
 uniform highp int uEyeball;
@@ -443,9 +452,9 @@ vec3 arenaIrr(vec3 n) {
     return vec3(0.05 + 0.10 * (0.5 + 0.5 * n.y)) + vec3(0.24, 0.253, 0.28) * horizon * sides;
 }
 // an avatar part: alb its colour, skin: light scattered under the skin, eye: the wet cornea (render.cpp charLight)
-vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int skin, int eye) {
-    float rough = charRough(gloss);
-    if (cloth == 1) rough = max(rough, 0.8);
+vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int skin, int eye, float materialRoughness) {
+    float rough = uClothDetail > 0 ? materialRoughness : charRough(gloss);
+    if (cloth == 1 && uClothDetail == 0) rough = max(rough, 0.8);
     if (skin == 1) rough = max(rough, 0.42);
     if (eye == 1) rough = 0.07;
     // specular anti-aliasing (Tokuyoshi & Kaplanyan): roughness widened where the normal changes fast across a pixel,
@@ -453,14 +462,14 @@ vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int s
     // glossy need it (rough comes from the material, so the whole draw takes the same branch)
     float r2 = rough * rough;
     float a2 = r2 * r2;
-    if (rough < 0.35) { vec3 dx = dFdx(n), dy = dFdy(n); a2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18); }
+    if (uClothDetail == 0 && rough < 0.35) { vec3 dx = dFdx(n), dy = dFdy(n); a2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18); }
     a2 = clamp(a2, 0.002, 1.0);
     vec3 l = -uLightDir;
     vec3 h = normalize(v + l);
     float nlRaw = dot(n, l), nl = max(nlRaw, 0.0), nv = max(dot(n, v), 1e-3);
     float nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
     // reflectance head on: plastic, cloth and hair 4 %, skin 2.8 %, the glossiest (visors' mirror coat, trim) up to 50 %
-    float f0 = skin == 1 ? 0.028 : eye == 1 ? 0.025 : 0.04 + 0.46 * smoothstep(0.5, 1.0, max(gloss, 0.0));
+    float f0 = uClothDetail > 0 ? 0.04 : skin == 1 ? 0.028 : eye == 1 ? 0.025 : 0.04 + 0.46 * smoothstep(0.5, 1.0, max(gloss, 0.0));
     const float KEY = 0.80;   // the key light (uLightDir): stronger than the old key, the fill it replaced was the viewer's
     // the key's highlight: GGX, Schlick's Fresnel, Smith-Schlick visibility (k = alpha / 2). 1 - nh^2 as |n x h|^2
     // (Filament): this shader is mediump, and at half precision 1 - nh * nh is lost near the peak (visors banded)
@@ -480,10 +489,24 @@ vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int s
     vec3 w = skin == 1 ? vec3(0.55, 0.32, 0.25) : vec3(0.25);
     vec3 key = clamp((vec3(nlRaw) + w) / ((1.0 + w) * (1.0 + w)), 0.0, 1.0);
     vec3 amb = arenaIrr(n) * (skin == 1 ? vec3(1.10, 0.97, 0.92) : vec3(1.0));   // skin: its shadows warm, not grey
+    if (uClothDetail > 0) amb *= ao;   // mapped cloth keeps occlusion out of its base colour and direct key
     vec3 diff = alb * (1.0 - f0) * (amb + KEY * key);
     float e1 = 1.0 - nv;
     if (cloth == 1) diff += alb * 0.30 * e1 * e1 * e1 * amb;   // fibres catching the light edge-on
     return diff + spec + env;
+}
+vec3 clothDetailNormal(vec3 n, highp vec2 uv, vec2 xy) {
+    // Cotangent frame from the deformed surface: UV1 and the packed vertex format remain unchanged.
+    // highp is needed for products of subpixel derivatives on GLES; a degenerate UV keeps the original normal.
+    highp vec3 dp1 = dFdx(vW), dp2 = dFdy(vW);
+    highp vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
+    if (abs(duv1.x * duv2.y - duv1.y * duv2.x) < 1e-12) return n;
+    highp vec3 p2 = cross(dp2, n), p1 = cross(n, dp1);
+    highp vec3 t = p2 * duv1.x + p1 * duv2.x, b = p2 * duv1.y + p1 * duv2.y;
+    highp float len2 = max(dot(t, t), dot(b, b));
+    if (len2 < 1e-20) return n;
+    highp float k = inversesqrt(len2);
+    return normalize((t * xy.x + b * xy.y) * k + n * sqrt(max(1.0 - dot(xy, xy), 0.0)));
 }
 void main() {
   vec3 n = normalize(vN);
@@ -539,7 +562,7 @@ void main() {
       alb = mix(alb, vec3(0.80), dm.b);
       glowAdd += uDesGlow.rgb * dm.g;
     }
-    alb *= vCol.r;
+    if (uClothDetail == 0) alb *= vCol.r;   // mapped cloth applies AO only to indirect lighting
     if (uPattern == 1) {
       vec4 pt = texture(uPatternTex, vUV);
       alb = mix(alb, uPatCol.rgb, pt.r);
@@ -563,8 +586,16 @@ void main() {
     float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.25 * (1.0 - matte);
     vec3 c = alb * (0.10 + 0.18 * hemi + 0.80 * ndl) + spec + uEmissive.rgb + glowAdd;
     if (uChar == 1 && uCharPBR == 1 && !(lid > 0.5 && uLidUV.w > 0.5)) {   // PHYSICALLY BASED CHARACTERS (charLight, render.cpp)
-      if (uCloth == 1) alb *= 0.82 + 0.36 * texture(uFabric, vUV * 28.0).r;
-      c = charLight(alb, n, v, vCol.r, gloss, uCloth, lid > 0.5 ? 1 : uSkin, lid > 0.5 ? 0 : uEyeball) + uEmissive.rgb + glowAdd;
+      float materialRoughness = 0.82, ao = vCol.r;
+      if (uClothDetail == 1) {   // one linear packed sample; mips average the tiny fibres away in the distance
+        highp vec2 fabricUV = vUV * vec2(48.0, 8.0);
+        vec4 detail = texture(uMask, fabricUV);
+        n = clothDetailNormal(n, fabricUV, detail.rg * 2.0 - 1.0);
+        materialRoughness = clamp(detail.b, 0.65, 0.95);
+        ao *= detail.a;
+      } else if (uClothDetail == 2) ao *= 0.98;   // same distant mean as the native shader (the viewer always uses detail 1)
+      else if (uClothDetail == 0 && uCloth == 1) alb *= 0.82 + 0.36 * texture(uFabric, vUV * 28.0).r;
+      c = charLight(alb, n, v, ao, gloss, uCloth, lid > 0.5 ? 1 : uSkin, lid > 0.5 ? 0 : uEyeball, materialRoughness) + uEmissive.rgb + glowAdd;
     } else if (uChar == 1) {   // (the 0.3.27 character lighting)
       float wrap = clamp((dot(n, -uLightDir) + 0.5) / 1.5, 0.0, 1.0);
       float fill = max(dot(n, v), 0.0);
@@ -707,7 +738,8 @@ function material(mt, ctx) {
   const rim = ctx.rim || [0, 0, 0, 0];
   const chr = rim[3] > 0 && sh === SH.LIT;
   const fabric = tex('open_fabric', false);
-  const cloth = chr && (mt.flags & MAT_CLOTH) && !!fabric;
+  const detailCloth = chr && CHARPBR.value && (mt.flags & MAT_CLOTH_DETAIL) && !!maskTex;
+  const cloth = chr && (mt.flags & MAT_CLOTH) && (!!fabric || detailCloth);
   const diffuse = tex(mt.diffuse, true);
   const eyeball = sh === SH.LIT && /eye|iris/.test(mt.diffuse || '');   // (render.h Material::eye: THE EYES)
   const v4 = (a) => new THREE.Vector4(a[0], a[1], a[2], a[3] ?? 1);
@@ -727,7 +759,8 @@ function material(mt, ctx) {
     uPatCol: { value: C ? v4([mt.tint[0] * tm[0] * C[2][0], mt.tint[1] * tm[1] * C[2][1], mt.tint[2] * tm[2] * C[2][2], 1]) : v4([1, 1, 1, 1]) },
     uPatGlow: { value: C ? v4(C[3]) : v4([0, 0, 0, 0]) }, uDesign: { value: design ? 1 : 0 },
     uDesCol: { value: C ? v4(C[2]) : v4([1, 1, 1, 1]) }, uDesGlow: { value: C ? v4(C[3]) : v4([0, 0, 0, 0]) },
-    uChar: { value: chr ? 1 : 0 }, uCloth: { value: cloth ? 1 : 0 }, uSkin: { value: chr && ch === 4 && !ownSkin ? 1 : 0 },
+    uChar: { value: chr ? 1 : 0 }, uCloth: { value: cloth ? 1 : 0 }, uClothDetail: { value: detailCloth ? 1 : 0 },
+    uSkin: { value: chr && ch === 4 && !ownSkin ? 1 : 0 },
     uHair: { value: chr && ch === 6 ? 1 : 0 }, uEyeball: { value: eyeball ? 1 : 0 }, uCharPBR: ownSkin ? { value: 0 } : CHARPBR,
     uLid: { value: lid ? new THREE.Vector4(lid.c[0], lid.c[1], lid.c[2], lid.r) : new THREE.Vector4(0, 0, 0, 0) },
     uLidA: { value: new THREE.Vector4(lid ? lid.browD : 0, ch === 6 ? 1 : 0, 0, 0) },
@@ -770,6 +803,17 @@ function mul4(A, B, out) {   // column-major 4x4: out = A * B
 
 function skin(M, rig, sw, off) {   // (off: BUILD 4 and 5's movement of each vertex, shapeOffsets; null: none)
   const nv = M.nv, P = M.pos, N = M.nrm, BI = M.bi, BW = M.bw, UV1 = M.uv1;
+  // The native shader corrects only mapped cloth normals. The viewer skins on the CPU, so mark just those vertices.
+  if (M.clothDetailVerts === undefined) {
+    M.clothDetailVerts = null;
+    for (const [first, count, mi] of M.secs) {
+      const mt = M.mats[mi];
+      if (mt.shader !== SH.LIT || !(mt.flags & MAT_CLOTH_DETAIL) || !mt.mask || !D.textures[mt.mask]) continue;
+      if (!M.clothDetailVerts) M.clothDetailVerts = new Uint8Array(nv);
+      for (let i = first; i < first + count; i++) M.clothDetailVerts[M.idx[i]] = 1;
+    }
+  }
+  const detailVerts = CHARPBR.value && M.clothDetailVerts;
   const op = new Float32Array(nv * 3), on = new Float32Array(nv * 3);
   const B = rig.skin.map((a) => Float64Array.from(a));
   const pel = rig.pelvis ? Float64Array.from(rig.pelvis) : null;
@@ -834,6 +878,18 @@ function skin(M, rig, sw, off) {   // (off: BUILD 4 and 5's movement of each ver
     }
     const x = S[0] * px + S[4] * py + S[8] * pz + S[12], y = S[1] * px + S[5] * py + S[9] * pz + S[13], z = S[2] * px + S[6] * py + S[10] * pz + S[14];
     let nx = S[0] * nx0 + S[4] * ny0 + S[8] * nz0, ny = S[1] * nx0 + S[5] * ny0 + S[9] * nz0, nz = S[2] * nx0 + S[6] * ny0 + S[10] * nz0;
+    if (detailVerts && detailVerts[v]) {   // clothNormalTransform(mat3(S), nrm), as in render.cpp
+      const c0x = S[5] * S[10] - S[6] * S[9], c0y = S[6] * S[8] - S[4] * S[10], c0z = S[4] * S[9] - S[5] * S[8];
+      const c1x = S[9] * S[2] - S[10] * S[1], c1y = S[10] * S[0] - S[8] * S[2], c1z = S[8] * S[1] - S[9] * S[0];
+      const c2x = S[1] * S[6] - S[2] * S[5], c2y = S[2] * S[4] - S[0] * S[6], c2z = S[0] * S[5] - S[1] * S[4];
+      const det = S[0] * c0x + S[1] * c0y + S[2] * c0z;
+      if (Math.abs(det) > 1e-8) {
+        const sign = Math.sign(det);
+        nx = (c0x * nx0 + c1x * ny0 + c2x * nz0) * sign;
+        ny = (c0y * nx0 + c1y * ny0 + c2y * nz0) * sign;
+        nz = (c0z * nx0 + c1z * ny0 + c2z * nz0) * sign;
+      }
+    }
     if (tw) {
       for (let i = 0; i < 4; i++) {
         if (!twG[i]) continue;
@@ -1922,7 +1978,7 @@ async function start() {
   $('surface').addEventListener('change', () => { state.surface = +$('surface').value; $('legend').hidden = state.surface !== 2; rebuild(true); });
   $('wire').addEventListener('change', () => { state.wire = $('wire').checked; rebuild(true); });
   $('ghost').addEventListener('change', () => { state.ghost = $('ghost').checked; rebuild(true); });
-  if ($('pbr')) $('pbr').addEventListener('change', () => { CHARPBR.value = $('pbr').checked ? 1 : 0; dirty = true; });
+  if ($('pbr')) $('pbr').addEventListener('change', () => { CHARPBR.value = $('pbr').checked ? 1 : 0; dirty = true; rebuild(true); });
   $('blink').addEventListener('change', () => { state.blink = $('blink').checked; if (!state.blink && BLINK_HELD === null) { BLINK.value = 0; dirty = true; } });
   $('bones').addEventListener('change', () => { state.bones = $('bones').checked; rebuild(true); });
   $('grid').addEventListener('change', () => { state.grid = $('grid').checked; grid.visible = state.grid && state.section !== 'arena'; dirty = true; });

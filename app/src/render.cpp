@@ -40,6 +40,7 @@ uniform sampler2D uTuckTex;
 uniform highp int uDecals;  // prints on the garment (DrawParams::decal): its bind-space position in each box
 uniform mat4 uDecalM[2];
 uniform int uShape;         // BUILD's own bodies (0.3.27): the rest pose moved by a 3D grid (DrawParams::shapeTex)
+uniform highp int uClothDetail;   // 0 legacy, 1 mapped tennis fabric, 2 distant fabric (no detail texture fetch)
 uniform highp sampler3D uShapeTex;
 uniform vec3 uShapeMin;
 uniform vec3 uShapeInv;
@@ -47,8 +48,8 @@ out vec3 vDec0;
 out vec3 vDec1;
 out vec2 vDecN;
 out vec3 vN;
-out vec3 vW;
-out vec2 vUV;
+out highp vec3 vW;
+out highp vec2 vUV;
 out vec4 vCol;
 out vec3 vTint;          // SKIN AND EYES: the colour's own variation (charTint), worked out per vertex, not per pixel
 // SKIN AND EYES (0.3.28): which part this is (avatar.h CH_SKIN, CH_HAIR; Material::eye). highp: ints are highp in a
@@ -70,6 +71,13 @@ uniform vec3 uLidB;
 uniform float uLidT;        // how far shut: 0 open .. 1 (DrawParams::blink)
 uniform float uLidG[24];
 out vec3 vLidP;             // (an eyeball: where this point is about the eye's centre, in its radii, x outward)
+vec3 clothNormalTransform(mat3 m, vec3 n) {
+    // Inverse transpose up to a positive scale, without a matrix inverse. BUILD scales the torso nonuniformly.
+    // Keep the determinant's sign for mirrored figures; normalisation happens in the fragment shader.
+    vec3 c0 = cross(m[1], m[2]), c1 = cross(m[2], m[0]), c2 = cross(m[0], m[1]);
+    float det = dot(m[0], c0);
+    return abs(det) > 1e-8 ? mat3(c0, c1, c2) * n * sign(det) : m * n;
+}
 float swishRadius(float y, float th) {   // the body's radius at this height and angle (his radialRadius)
     int rows = int(uSwP.z), cols = int(uSwP.w);
     float fy = clamp((y - uSwP.x) * uSwP.y, 0.0, float(rows - 1));
@@ -260,7 +268,7 @@ void main() {
         mat4 S = B[0] * aWeight.x + B[1] * aWeight.y + B[2] * aWeight.z + B[3] * aWeight.w;
         if (uTuck == 1) S = S * (1.0 - pin) + mat4(1.0) * pin;   // (hair rigs: bone 0 is the head)
         p = S * p;
-        nrm = mat3(S) * nrm;
+        nrm = uClothDetail > 0 ? clothNormalTransform(mat3(S), nrm) : mat3(S) * nrm;
         if (uTwist == 1) {
             for (int i = 0; i < 4; ++i) {
                 if (twG[i] != 0.0) {
@@ -274,7 +282,7 @@ void main() {
     }
     gl_Position = uMVP * p;
     vW = (uModel * p).xyz;
-    vN = mat3(uModel) * nrm;
+    vN = uClothDetail > 0 ? clothNormalTransform(mat3(uModel), nrm) : mat3(uModel) * nrm;
     vUV = (uUV == 1 ? aUV1 : aUV0) * uUVRect.xy + uUVRect.zw;
     vCol = aCol;
     vCol.r *= lidShade;   // (BLINKING: lidClose)
@@ -289,8 +297,8 @@ void main() {
 static const char* kFS = R"(#version 300 es
 precision mediump float;
 in vec3 vN;
-in vec3 vW;
-in vec2 vUV;
+in highp vec3 vW;
+in highp vec2 vUV;
 in vec4 vCol;
 in vec3 vTint;
 uniform int uShader;
@@ -318,6 +326,7 @@ uniform vec4 uDesCol;
 uniform vec4 uDesGlow;
 uniform int uChar;        // avatar parts: character lighting (charLight: physically based, by the palette's gloss)
 uniform int uCloth;       // garment fabric: knit texture and sheen instead of a glossy highlight
+uniform highp int uClothDetail;   // mask: normal XY / roughness / micro-AO; 2 keeps the distant mean without a fetch
 uniform highp int uSkin;    // avatar skin (channel CH_SKIN): light scattered under it, its own reflectance
 uniform highp int uHair;    // avatar hair (channel CH_HAIR): darker by the scalp (charTint)
 uniform highp int uEyeball; // an eyeball (Material::eye): wet, shaded by its lids (charTint; the lids close: lidClose)
@@ -409,9 +418,9 @@ vec3 arenaIrr(vec3 n) {
 }
 // an avatar part: alb its colour (baked occlusion ao in it already), skin: light scattered under the skin, eye: the
 // wet cornea (a tight highlight, the arena's lights in it)
-vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int skin, int eye) {
-    float rough = charRough(gloss);
-    if (cloth == 1) rough = max(rough, 0.8);
+vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int skin, int eye, float materialRoughness) {
+    float rough = uClothDetail > 0 ? materialRoughness : charRough(gloss);
+    if (cloth == 1 && uClothDetail == 0) rough = max(rough, 0.8);
     if (skin == 1) rough = max(rough, 0.42);
     if (eye == 1) rough = 0.07;
     // specular anti-aliasing (Tokuyoshi & Kaplanyan): roughness widened where the normal changes fast across a pixel,
@@ -419,14 +428,14 @@ vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int s
     // glossy need it (rough comes from the material, so the whole draw takes the same branch)
     float r2 = rough * rough;
     float a2 = r2 * r2;
-    if (rough < 0.35) { vec3 dx = dFdx(n), dy = dFdy(n); a2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18); }
+    if (uClothDetail == 0 && rough < 0.35) { vec3 dx = dFdx(n), dy = dFdy(n); a2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18); }
     a2 = clamp(a2, 0.002, 1.0);
     vec3 l = -uLightDir;
     vec3 h = normalize(v + l);
     float nlRaw = dot(n, l), nl = max(nlRaw, 0.0), nv = max(dot(n, v), 1e-3);
     float nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
     // reflectance head on: plastic, cloth and hair 4 %, skin 2.8 %, the glossiest (visors' mirror coat, trim) up to 50 %
-    float f0 = skin == 1 ? 0.028 : eye == 1 ? 0.025 : 0.04 + 0.46 * smoothstep(0.5, 1.0, max(gloss, 0.0));
+    float f0 = uClothDetail > 0 ? 0.04 : skin == 1 ? 0.028 : eye == 1 ? 0.025 : 0.04 + 0.46 * smoothstep(0.5, 1.0, max(gloss, 0.0));
     const float KEY = 0.80;   // the key light (uLightDir): stronger than the old key, the fill it replaced was the viewer's
     // the key's highlight: GGX, Schlick's Fresnel, Smith-Schlick visibility (k = alpha / 2). 1 - nh^2 as |n x h|^2
     // (Filament): this shader is mediump, and at half precision 1 - nh * nh is lost near the peak (visors banded)
@@ -446,13 +455,27 @@ vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int s
     vec3 w = skin == 1 ? vec3(0.55, 0.32, 0.25) : vec3(0.25);
     vec3 key = clamp((vec3(nlRaw) + w) / ((1.0 + w) * (1.0 + w)), 0.0, 1.0);
     vec3 amb = arenaIrr(n) * (skin == 1 ? vec3(1.10, 0.97, 0.92) : vec3(1.0));   // skin: its shadows warm, not grey
+    if (uClothDetail > 0) amb *= ao;   // mapped cloth keeps occlusion out of its base colour and direct key
     vec3 diff = alb * (1.0 - f0) * (amb + KEY * key);
     float e1 = 1.0 - nv;
     if (cloth == 1) diff += alb * 0.30 * e1 * e1 * e1 * amb;   // fibres catching the light edge-on
     return diff + spec + env;
 }
 )"   // (kFS goes on: in pieces, as MSVC takes at most 16380 characters in one literal, C2026)
-R"(void shade() {
+R"(vec3 clothDetailNormal(vec3 n, highp vec2 uv, vec2 xy) {
+    // Cotangent frame from the deformed surface: UV1 and the packed vertex format remain unchanged.
+    // highp is needed for products of subpixel derivatives on GLES; a degenerate UV keeps the original normal.
+    highp vec3 dp1 = dFdx(vW), dp2 = dFdy(vW);
+    highp vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
+    if (abs(duv1.x * duv2.y - duv1.y * duv2.x) < 1e-12) return n;
+    highp vec3 p2 = cross(dp2, n), p1 = cross(n, dp1);
+    highp vec3 t = p2 * duv1.x + p1 * duv2.x, b = p2 * duv1.y + p1 * duv2.y;
+    highp float len2 = max(dot(t, t), dot(b, b));
+    if (len2 < 1e-20) return n;
+    highp float k = inversesqrt(len2);
+    return normalize((t * xy.x + b * xy.y) * k + n * sqrt(max(1.0 - dot(xy, xy), 0.0)));
+}
+void shade() {
     vec3 n = normalize(vN);
     if (!gl_FrontFacing) n = -n;
     vec4 base = uTint;
@@ -508,7 +531,7 @@ R"(void shade() {
             alb = mix(alb, vec3(0.80), dm.b);
             glowAdd += uDesGlow.rgb * dm.g;
         }
-        alb *= vCol.r;   // baked ambient occlusion (1 on models without it)
+        if (uClothDetail == 0) alb *= vCol.r;   // legacy AO; mapped cloth applies it after all colour layers, to indirect light
         if (uPattern == 1) {   // avatar suit pattern: R = secondary colour regions, G = glowing lines
             vec4 pt = texture(uPatternTex, vUV);
             alb = mix(alb, uPatCol.rgb, pt.r);
@@ -546,8 +569,16 @@ R"(void shade() {
         float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.25 * max(1.0 - matte, 0.0);
         vec3 c = alb * (0.10 + 0.18 * hemi + 0.80 * ndl) + spec + uEmissive.rgb + glowAdd;
         if (uChar == 1 && uCharPBR == 1 && !(lid > 0.5 && uLidUV.w > 0.5)) {   // PHYSICALLY BASED CHARACTERS (charLight)
-            if (uCloth == 1) alb *= 0.82 + 0.36 * texture(uFabric, vUV * 28.0).r;
-            c = charLight(alb, n, v, vCol.r, gloss, uCloth, lid > 0.5 ? 1 : uSkin, lid > 0.5 ? 0 : uEyeball) + uEmissive.rgb + glowAdd;
+            float materialRoughness = 0.82, ao = vCol.r;
+            if (uClothDetail == 1) {   // one linear packed sample; mips average the tiny fibres away in the distance
+                highp vec2 fabricUV = vUV * vec2(48.0, 8.0);
+                vec4 detail = texture(uMask, fabricUV);
+                n = clothDetailNormal(n, fabricUV, detail.rg * 2.0 - 1.0);
+                materialRoughness = clamp(detail.b, 0.65, 0.95);
+                ao *= detail.a;
+            } else if (uClothDetail == 2) ao *= 0.98;   // mean of the packed map: no brightness step at the skirt's LOD
+            else if (uClothDetail == 0 && uCloth == 1) alb *= 0.82 + 0.36 * texture(uFabric, vUV * 28.0).r;
+            c = charLight(alb, n, v, ao, gloss, uCloth, lid > 0.5 ? 1 : uSkin, lid > 0.5 ? 0 : uEyeball, materialRoughness) + uEmissive.rgb + glowAdd;
         } else if (uChar == 1) {   // (the 0.3.27 character lighting: a wrapped key and a fill from the viewer)
             float wrap = clamp((dot(n, -uLightDir) + 0.5) / 1.5, 0.0, 1.0);
             float fill = max(dot(n, v), 0.0);
@@ -1200,6 +1231,7 @@ bool Renderer::init() {
     su1i(uTuck_, 0);
     uChar_ = glGetUniformLocation(prog_, "uChar");
     uCloth_ = glGetUniformLocation(prog_, "uCloth");
+    uClothDetail_ = glGetUniformLocation(prog_, "uClothDetail");
     uSkin_ = glGetUniformLocation(prog_, "uSkin");
     uHair_ = glGetUniformLocation(prog_, "uHair");
     uEyeball_ = glGetUniformLocation(prog_, "uEyeball");
@@ -1450,9 +1482,11 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         const bool design = dp.channels && (mt.flags & MAT_DESIGN) && mt.mask && sh == SH_LIT;
         su1i(uDesign_, design ? 1 : 0);
         const bool chr = dp.rim[3] > 0 && sh == SH_LIT;   // avatar parts (players carry the team rim light)
-        const bool cloth = chr && (mt.flags & MAT_CLOTH) && fabricTex_;
+        const bool detailCloth = chr && charPBR_ && (mt.flags & MAT_CLOTH_DETAIL) && mt.mask;
+        const bool cloth = chr && (mt.flags & MAT_CLOTH) && (fabricTex_ || detailCloth);
         su1i(uChar_, chr ? 1 : 0);
         su1i(uCloth_, cloth ? 1 : 0);
+        su1i(uClothDetail_, detailCloth ? (lodNow ? 2 : 1) : 0);
         // FACE 5 and 6 (Model::ownSkin): their skin as they were made, in the 0.3.27 lighting, untinted
         const bool ownSkin = m.ownSkin && ch == 4;
         su1i(uSkin_, chr && ch == 4 && !ownSkin ? 1 : 0);   // (avatar.h CH_SKIN)
@@ -1546,6 +1580,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     su1i(uDesign_, 0);
     su1i(uChar_, 0);
     su1i(uCloth_, 0);
+    su1i(uClothDetail_, 0);
     su1i(uSkin_, 0);
     su1i(uHair_, 0);
     su1i(uEyeball_, 0);
