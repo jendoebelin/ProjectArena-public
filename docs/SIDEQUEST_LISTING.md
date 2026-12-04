@@ -21,7 +21,7 @@ SideQuest installs the GitHub build, so its release doesn't depend on Meta's rev
   throw, curve, and punch energy balls in fast-paced competitive matches.
 - **Search tags** (unchanged): multiplayer, fitness, vr_sports, cross_platform.
 
-## Description (2026-11-08; the earlier text left out the modes added since and ended "currently in active development"; 2026-11-19, live: the SQUARE and DIAMOND lines without Basic, Advanced or EXPERIMENTAL; 2026-11-21, for 0.3.24: FIREBALL BLITZ in teams, the ball heard in flight, NEW BOT, lasting mutes, MY LOOKS, the country kit, twelve camera views, The Crowd's four players and notifications, and no crowd noise in the arena any more; 2026-11-24, for 0.3.26 (the owner: "add PICO and the 0.3.26 features to the description"): PICO beside Quest and PC VR, the livelier bots, views while waiting, JUMP IN, OR SET IT UP YOUR WAY (simple setup, custom settings, FULL EFFORT, bounces in FOUR CORNERS, save slots), the PC spectator's one scoreboard, HAND POSITION, the bots' moves in the asset catalog)
+## Description (2026-11-08; the earlier text left out the modes added since and ended "currently in active development"; 2026-11-19, live: the SQUARE and DIAMOND lines without Basic, Advanced or EXPERIMENTAL; 2026-11-21, for 0.3.24: FIREBALL BLITZ in teams, the ball heard in flight, NEW BOT, lasting mutes, MY LOOKS, the country kit, twelve camera views, The Crowd's four players and notifications, and no crowd noise in the arena any more; 2026-11-24, for 0.3.26 (the owner: "add PICO and the 0.3.26 features to the description"): PICO beside Quest and PC VR, the livelier bots, views while waiting, JUMP IN, OR SET IT UP YOUR WAY (simple setup, custom settings, FULL EFFORT, bounces in FOUR CORNERS, save slots), the PC spectator's one scoreboard, HAND POSITION, the bots' moves in the asset catalog; 2026-12-01, for 0.3.28 (the owner's OK): thirteen camera views, THROWER the fourth following the action)
 
 ```
 Project Arena is a free, open-source VR court sport for Meta Quest, PICO and PC VR built around fast reactions, physical movement, and competitive play.
@@ -95,7 +95,7 @@ Project Arena was designed not only for the people playing, but also for people 
 
 The PC version can launch without a VR headset as a dedicated spectator system. It can automatically locate a live match and provide multiple camera views, including:
 
-- Twelve camera views, three of them following the action (TRACKING, BALL CAM and UNDER FIRE)
+- Thirteen camera views, four of them following the action (TRACKING, BALL CAM, UNDER FIRE and THROWER)
 - Automatic camera switching
 - Free camera movement
 - One scoreboard, where you want it: a banner across the top, a corner, or the arena's own jumbotron

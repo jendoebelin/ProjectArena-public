@@ -72,7 +72,9 @@ inline bool parseWav(const uint8_t* f, size_t n, Wav& w) {
             uint32_t sr;
             std::memcpy(&fmt, c, 2); std::memcpy(&chs, c + 2, 2); std::memcpy(&sr, c + 4, 4); std::memcpy(&ba, c + 12, 2);
             std::memcpy(&spb, c + 18, 2);
-            if (fmt == 0x11 && chs >= 1 && chs <= 2 && ba > 4 * chs && spb > 1) {
+            // (no more samples a block than its bytes hold: (ba - 4 x ch) x 2 / ch + 1; a header saying 65535 had made
+            // the decoder ask for gigabytes; review 2026-12-03)
+            if (fmt == 0x11 && chs >= 1 && chs <= 2 && ba > 4 * chs && spb > 1 && spb <= (ba - 4 * chs) * 2 / chs + 1) {
                 w.ch = chs; w.rate = (int)sr; w.blockAlign = ba; w.spb = spb;
                 fmtOk = true;
             }

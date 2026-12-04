@@ -13,6 +13,7 @@
 #include <vector>
 #include "../src/avatar.h"
 #include "../src/net.h"
+#include "../src/record.h"
 #include "../src/voice_codec.h"
 #include <algorithm>
 #include <cstdlib>
@@ -42,6 +43,8 @@ struct Node {
     Net net;
     Game game;
     PlayerInput local;
+    bool replays = false;   // REPLAYS on (0.3.28): this node keeps its matches as a headset does (main.cpp replayStep)
+    rec::Keeper keeper;
     explicit Node(const char* name, float x) {
         net.init();
         net.setAppVersion("0.3.11");   // run_room_test.py checks the relay logs it
@@ -62,6 +65,13 @@ static void pump(std::vector<std::unique_ptr<Node>>& ns, double seconds) {
             if (!g_still) n->local.head.p.y = 1.6f + 0.04f * (float)std::sin((double)std::chrono::steady_clock::now().time_since_epoch().count() * 1.3e-9);
             PlayerInput in[kMaxPlayers];
             if (n->net.exchange(n->local, in, n->game, 1.f / 90.f)) { n->game.step(1.f / 90.f, in); n->net.sendState(n->game); }
+            if (n->replays) {   // (as main.cpp's replayStep each frame: each player as this node's game has them)
+                const int at = n->net.inRoom() ? n->net.localSlot() : -1;
+                const rec::RoomKeep k = rec::roomKeep(true, n->net.inRoom(), at, false, false, n->net.room(), n->net.name(), n->game);
+                PlayerInput drawn[kMaxPlayers];
+                for (int p = 0; p < kMaxPlayers; ++p) drawn[p] = n->game.pl[p].in;
+                n->keeper.step(n->game, k.on, k.keep, at, drawn, k.names);
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(11));
         double t = (double)std::chrono::steady_clock::now().time_since_epoch().count() * 1e-9;
@@ -120,8 +130,99 @@ struct Fan {
     ~Fan() { if (s != (SOCKET)-1) closesocket(s); }
 };
 
+static void replaysRoom(const char* server) {
+// REPLAYS (0.3.28; the owner, 2026-12-01: "can you simulate the hosted room?"): a hosted room on the relay, four
+    // headsets with REPLAYS on, each keeping as main.cpp's replayStep does: the host against the room's bot, then a
+    // match of two people with one waiting and one queued, the queue's turn after it, and leaving
+    std::printf("[REPLAYS in a hosted room (0.3.28)]\n");
+    g_still = false;   // (heads bob again, as a person's does: IDLE ROOMS above left them still)
+    std::vector<std::unique_ptr<Node>> rs;
+    const char* rn[] = {"REPLAY HOST", "REPLAY GUEST", "REPLAY WAITS", "REPLAY QUEUES"};
+    for (int i = 0; i < 4; ++i) rs.emplace_back(new Node(rn[i], -1.f + i));
+    for (auto& n : rs) { n->replays = true; n->net.goOnline(server); }
+    pump(rs, 1.0);
+    Node& H = *rs[0];
+    Node& G = *rs[1];
+    Node& W = *rs[2];
+    Node& Q = *rs[3];
+    H.game.tun.advanced = false; H.game.tun.meetTime = 0; H.game.tun.basicMatchTime = 15;
+    H.net.host();
+    pump(rs, 0.5);
+    H.net.queue(true);
+    pump(rs, 5.0);
+    CHECK(H.net.room().bot && H.net.localSlot() == 0 && !H.keeper.current() && !H.keeper.last(),
+          "the host playing the room's bot: nothing kept");
+    uint32_t hip = 0;
+    for (const LanGame& lg : G.net.games()) if (std::strcmp(lg.name, "REPLAY HOST") == 0) hip = lg.ip;
+    CHECK(hip != 0, "the room is listed");
+    G.net.join(hip, false);
+    W.net.join(hip, false);
+    Q.net.join(hip, false);
+    pump(rs, 1.0);
+    G.net.queue(true);   // (the free place: the bot's)
+    pump(rs, 1.0);
+    CHECK(H.net.room().slot[1] == G.net.session() && !H.net.room().bot, "the guest takes the bot's place");
+    double waited = 0;
+    while (waited < 20 && !(H.keeper.current() && G.keeper.current())) { pump(rs, 0.1); waited += 0.1; }
+    const bool bothKeeping = H.keeper.current() && G.keeper.current();
+    H.game.pl[0].score = 1;   // (the host a point up: the clock decides it; 0-0 at time is sudden death, and no one here throws)
+    std::printf("    the match kept on both headsets %.1f s after the guest came in\n", waited);
+    CHECK(bothKeeping, "a match of two people: both players' headsets keep it from its start");
+    CHECK(!W.keeper.current() && !Q.keeper.current(), "waiting in the room: nothing kept (REPLAYS on or not)");
+    W.net.queue(true);
+    pump(rs, 0.3);
+    Q.net.queue(true);   // (next in, after this match)
+    waited = 0;
+    while (waited < 40 && !(H.keeper.last() && G.keeper.last())) { pump(rs, 0.1); waited += 0.1; }
+    const rec::KeptMatch* hm = H.keeper.last();
+    const rec::KeptMatch* gm = G.keeper.last();
+    if (hm && gm) {
+        std::printf("    host: %.1f s, %d frames, %d events, %s;  guest: %.1f s, %d frames, %d events, %s\n", hm->seconds(),
+                    (int)hm->frames.size(), (int)hm->events.size(), hm->over ? "whole" : "cut", gm->seconds(),
+                    (int)gm->frames.size(), (int)gm->events.size(), gm->over ? "whole" : "cut");
+        std::printf("    names kept: host's \"%s\" / \"%s\", guest's \"%s\" / \"%s\"\n", hm->name[0], hm->name[1],
+                    gm->name[0], gm->name[1]);
+    }
+    CHECK(hm && gm && hm->over && gm->over, "at the match's end both have it whole");
+    CHECK(hm && gm && hm->local == 0 && gm->local == 1, "each knows which player was theirs");
+    CHECK(hm && gm && !std::strcmp(hm->name[0], "REPLAY HOST") && !std::strcmp(hm->name[1], "REPLAY GUEST") &&
+          !std::strcmp(gm->name[0], "REPLAY HOST") && !std::strcmp(gm->name[1], "REPLAY GUEST"),
+          "both players' names, as the room has them, on both headsets");
+    CHECK(hm && gm && std::fabs(hm->seconds() - gm->seconds()) < 1.5f, "the same match, start to end, on both");
+    const float hz = gm && gm->seconds() > 1 ? gm->frames.size() / gm->seconds() : 0;
+    CHECK(hz > 35 && hz < 55, "the guest kept about 45 frames a second from the host's snapshots");
+    bool guestMoved = false;   // (the guest's own head bobs; the host's copy of it moves as it arrives)
+    if (hm && hm->frames.size() > 10) {
+        float lo = 1e9f, hi = -1e9f;
+        for (const rec::KeptFrame& f : hm->frames) { lo = std::min(lo, f.pl[1].head.p.y); hi = std::max(hi, f.pl[1].head.p.y); }
+        guestMoved = hi - lo > 0.02f;
+    }
+    CHECK(guestMoved, "the host's replay has the guest moving as the guest moved (their head, through the network)");
+    CHECK(!W.keeper.last() && !Q.keeper.last(), "the two waiting kept nothing of a match they didn't play");
+    waited = 0;
+    while (waited < 20 && !(W.net.localSlot() >= 0 && Q.net.localSlot() >= 0 && W.keeper.current())) { pump(rs, 0.1); waited += 0.1; }
+    CHECK(W.net.localSlot() >= 0 && Q.net.localSlot() >= 0 && H.net.localWaiting() && G.net.localWaiting(),
+          "the queue's turn: the two who played wait outside");
+    CHECK(W.keeper.current() && Q.keeper.current(), "the two now playing keep their own match");
+    CHECK(H.keeper.last() && G.keeper.last() && H.keeper.last()->over && G.keeper.last()->over,
+          "the two who played, waiting outside now, still have their match to watch (the next match isn't theirs)");
+    G.net.leave();
+    pump(rs, 0.5);
+    CHECK(!G.keeper.last() && !G.keeper.current(), "leaving the room: the guest's replay is erased");
+    CHECK(H.keeper.last() != nullptr, "the host's stays (still in the room)");
+    H.replays = false;   // (REPLAYS turned off: replayStep's on is false)
+    H.keeper.step(H.game, false, false, -1, nullptr, nullptr);
+    CHECK(!H.keeper.last(), "REPLAYS turned off: erased at once");
+    for (auto& n : rs) { if (n->net.online()) n->net.goOffline(); n->net.shutdown(); }
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (const char* only = std::getenv("PA_ROOM_ONLY")) {
+        if (!std::strcmp(only, "replays")) replaysRoom("127.0.0.1:47781");
+        std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
     {   // STEADY UPDATES WHILE WAITING (0.3.26): the waiting area's and spectators' snapshots, 30 a second at any frame rate
         std::printf("[steady updates while waiting]\n");
         for (int fps : {72, 90, 120}) {
@@ -237,26 +338,31 @@ int main() {
         H.net.reportMatch(0, st, score);
         ns[1]->net.confirmMatch(0, score);   // the other player's game agrees (the host's result alone counts for nobody)
         pump(ns, 0.4);
+        // (the server's answers: asked for again until they come, up to 4 s; a fixed half second missed them on a busy
+        // PC, with PICO's emulator running: the PICO session, 2026-12-01)
+        auto askUntil = [&](auto ask, auto ok) {
+            for (int tries = 0; tries < 8; ++tries) {
+                ask();
+                for (int i = 0; i < 5; ++i) { pump(ns, 0.1); if (ok()) return; }
+            }
+        };
         Node& W = *ns[7];
         const uint32_t hv = H.net.roomHostVip();
-        W.net.requestStats(hv);
-        pump(ns, 0.5);
         Net::CareerStats c[2];
+        askUntil([&] { W.net.requestStats(hv); }, [&] { return W.net.statsFor(hv, c) && c[0].matches == 1 && c[1].matches == 1; });
         const bool got = W.net.statsFor(hv, c);
         CHECK(got && c[0].known && c[0].matches == 1 && c[0].wins == 1 && c[0].throws == 10 && c[0].onTarget == 6 &&
               c[1].matches == 1 && c[1].wins == 0 && c[1].hits == 2, "a reported match reaches the players' careers, and anyone can read them");
         CHECK(got && std::fabs(c[0].topSpeed - 22.5f) < 0.02f && !std::strcmp(c[0].name, "HOST") && !std::strcmp(c[1].name, "ONE"),
               "with the top speed and the names");
         CHECK(ns[1]->net.roomHostVip() == hv, "a player in the room asks for the same host's players");
-        ns[1]->net.requestMyStats();   // MENU > MY STATS
-        pump(ns, 0.4);
-        Net::CareerStats me[2];
+        Net::CareerStats me[2];   // MENU > MY STATS
+        askUntil([&] { ns[1]->net.requestMyStats(); }, [&] { return ns[1]->net.statsFor(Net::kMyStats, me) && me[0].matches == 1; });
         CHECK(ns[1]->net.statsFor(Net::kMyStats, me) && me[0].matches == 1 && me[0].hits == 2 && !std::strcmp(me[0].name, "ONE"),
               "a player reads their own career (MY STATS)");
         ns[1]->net.deleteMyStats();
         pump(ns, 0.7);
-        ns[1]->net.requestMyStats();
-        pump(ns, 0.4);
+        askUntil([&] { ns[1]->net.requestMyStats(); }, [&] { return ns[1]->net.statsFor(Net::kMyStats, me) && me[0].matches == 0; });
         CHECK(ns[1]->net.statsFor(Net::kMyStats, me) && me[0].matches == 0, "DELETE MY STATS erases them on the server");
     }
     std::printf("[fist bump over the network]\n");
@@ -1229,6 +1335,7 @@ int main() {
               "a headset asleep between its hello and the relay's welcome: online again within 3 s of waking, no SERVER NOT RESPONDING");
         for (auto& n : zs) { if (n->net.online()) n->net.goOffline(); n->net.shutdown(); }
     }
+    replaysRoom(server);
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

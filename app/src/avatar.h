@@ -15,11 +15,13 @@
 
 namespace avatar {
 
-enum Channel { CH_NONE = 0, CH_PRIMARY, CH_SECONDARY, CH_GLOW, CH_SKIN, CH_VISOR, CH_HAIR, CH_TRIM, CH_COUNT };
+// (CH_EYE: no material uses it; the eyes' colour for the renderer, a 1 when one is chosen: EYE COLOR)
+enum Channel { CH_NONE = 0, CH_PRIMARY, CH_SECONDARY, CH_GLOW, CH_SKIN, CH_VISOR, CH_HAIR, CH_TRIM, CH_EYE, CH_COUNT };
 
 // builder rows, in display order
 enum Field { F_SUIT, F_BUILD, F_PATTERN, F_PRIMARY, F_SECONDARY, F_GLOW, F_HAIR, F_HAIRCOLOR, F_HEADGEAR, F_VISOR,
-             F_VISORTINT, F_MASK, F_SKIN, F_LOWER, F_BODY, F_GAUNTLET, F_FACE, F_NATION, F_FACIALHAIR, F_SIDECOLOR, F_COUNT };
+             F_VISORTINT, F_MASK, F_SKIN, F_LOWER, F_BODY, F_GAUNTLET, F_FACE, F_NATION, F_FACIALHAIR, F_SIDECOLOR,
+             F_EYECOLOR, F_COUNT };
 // FACE shares AvatarDesc::body (sent raw, no spare byte): bit 0 = the body type, bits 1-2 = the face. Older builds wrap
 // body % 2, so they still see the right body type (with its first face).
 // FACE 5 and 6 (0.3.27, the owner, 2026-11-26: "add them properly"; four more characters, as variations like any
@@ -35,6 +37,14 @@ constexpr uint8_t kFaceHighBit = 0x80;
 constexpr uint8_t kTintBits = 0x07, kFacialHairBits = 0x38;
 constexpr int kFacialHairShift = 3;
 inline int facialHairOf(const AvatarDesc& d) { return (d.visorTint & kFacialHairBits) >> kFacialHairShift; }
+// EYE COLOR (0.3.28, the owner, 2026-11-29: "eye color options to the avatar menu especially now that they blink"):
+// STANDARD (the face's own eyes), natural shades and fantasy ones, the iris recoloured as it is drawn (render.cpp kFS).
+// It rides in MASK's bits 3-7 (kEyeBits; masks use bits 0-2). Older builds read a mask out of range and wear none: only a mask,
+// only with a chosen eye colour; they show the face's own eyes
+constexpr uint8_t kMaskBits = 0x07, kEyeBits = 0xF8;   // (EYE COLOR: bits 3-7, up to 32)
+constexpr int kEyeShift = 3;
+inline int maskOf(const AvatarDesc& d) { return d.mask & kMaskBits; }
+inline int eyeColorOf(const AvatarDesc& d) { return (d.mask & kEyeBits) >> kEyeShift; }
 inline int bodyType(const AvatarDesc& d) { return d.body & 1; }
 inline int faceOf(const AvatarDesc& d) {
     return (((d.body >> 1) & 3) | ((d.visorTint & kFaceHighBit) ? 4 : 0)) % kFaces;
@@ -59,6 +69,11 @@ const Nation* nation(int n);                   // nullptr for 0 (none) or out of
 // arena and your ball in a colour you choose, without a country. It rides where the country does (the same 8 bits, from
 // kSideBase up), so the two can't both be on; older versions read a country out of their range: none, blue and orange
 constexpr int kSideBase = 241;
+// TEAM LOGO (0.3.28; astrobleem's 30 teams; the owner, 2026-12-01: "a separate preset just like country flag, team
+// logos, replace all flag placements with these team logos"): the teams are countries in every way the game has one
+// (their logo where a flag goes, their kit, their end's glow), numbered from here; the builder lists them apart
+constexpr int kFirstTeam = 206;
+inline bool isTeam(int n) { return n >= kFirstTeam && n < kSideBase; }
 inline int rawNationOf(const AvatarDesc& d) { return ((d.body >> 3) & 31) | ((d.gauntlet >> 5) << 5); }
 inline int nationOf(const AvatarDesc& d) { const int n = rawNationOf(d); return n < kSideBase ? n : 0; }   // (a country)
 inline int sideColorOf(const AvatarDesc& d) { const int n = rawNationOf(d); return n >= kSideBase ? n - kSideBase + 1 : 0; }
@@ -68,6 +83,18 @@ inline int gauntletOf(const AvatarDesc& d) { return d.gauntlet & 31; }
 constexpr int kGauntletStyles = 7;
 inline bool plateGauntlet(int k) { return k != 3 && k >= 0 && k < kGauntletStyles; }
 inline bool grappleGauntlet(int k) { return k >= 4 && k < kGauntletStyles; }
+// THE CONTROLLER IN YOUR HAND: where the forearm ends in that glove, in hand h's own grip frame (main sets it once the
+// headset's controller model for that hand is in: the glove sits round the real controller; until then the lancer's
+// wrist ring)
+void setControllerWrist(int h, const Vec3& p);
+// THE LIVE HAND (astrobleem's): where your own hand's wrist is (the forearm's end, in hand h's own grip frame) while the
+// headset poses your hands (main.cpp); the arm reaches it in place of the CONTROLLER hand's. Only for the hand whose
+// frame is exactly `grip` (yours: anyone else's keeps the CONTROLLER hand's wrist)
+void setLiveWrist(int h, bool ok, const Vec3& inGrip, const Pose& grip);
+// EVERY GAUNTLET ROUND THE CONTROLLER (0.3.28): the plate and grapple styles (a bit each) drawn round the controller in
+// hand h, and where the forearm ends in that hand (its own grip frame); the arm reaches it in place of the cuff's, and
+// your own hand's live wrist (setLiveWrist) when the headset poses it
+void setRoundWrist(int h, uint32_t styles, const Vec3& inGrip);
 // SUIT 18 PELURU LAYERED DRESS (PR #30): its skirt takes the LOWER BODY's place, and it has hoop earrings (av_top_18e)
 constexpr int kSuitDress = 18;
 // SUIT 19 DRAGON SILK QIPAO, 20 CHERRY POODLE SKIRT (0.3.27, the owner's outfit kits, 2026-11-27): dresses as the PELURU
@@ -76,10 +103,43 @@ constexpr int kSuitDress = 18;
 // (av_top_19c_* / av_top_20c_*, tools/build_country_kits.py). Older versions see GRID RUNNER
 constexpr int kSuitQipao = 19, kSuitPoodle = 20;
 inline bool fullDress(int suit) { return suit == kSuitDress || suit == kSuitQipao || suit == kSuitPoodle; }
+// The machines (0.3.28, the owner, 2026-11-29; tools/build_sentinel.py): SCARAB, SUIT 21 and HEADGEAR 11 (a gunmetal
+// android with wiggling antennae, av_gear_11a: they swing as hair does), and the SENTINEL suit, SUIT 22 (a machine's
+// ribbed frame: astrobleem's idea, our model; worn with any head; its skull helmet taken out, the owner, 2026-11-30).
+// SCARAB's head is a whole head: no hair, beard, face shield or mask is drawn under it (their rows greyed in the
+// builder). Older versions: GRID RUNNER and no headgear. Bots: one in eight is a machine, SCARAB's head over either suit
+constexpr int kSuitScarab = 21, kGearScarab = 11, kSuitSentinel = 22;
+// SUIT 23, 24 HOPLITE CUIRASS and HOPLITE CLOAK, HEADGEAR 12 HOPLITE HELM (ProjectArena-public PR #32, astrobleem;
+// contrib/outfit/hoplite-cuirass, contrib/headgear/hoplite-helm; tools/import_hoplite.py): leather strips that sway
+// (swishKind 3), the cloak's version its cloak too (4). The pull request asked for 21, 22 and 11, which 0.3.28's
+// machines had taken. Older versions: GRID RUNNER and no headgear
+constexpr int kSuitHoplite = 23, kSuitHopliteCloak = 24, kGearHoplite = 12;
+// LOWER BODY 7 HOPLITE SKIRT: the cuirass's leather strips as a lower body of their own, worn with any suit (the owner,
+// 2026-11-30: "The skirt of the outfit should go in the lower body items separate of the suit"); they sway (swishKind 3).
+// The HOPLITE CLOAK's cloak sways on its own (capeKind 4: a second swing, so cloak and skirt each move their own way),
+// and the helm's horsehair, av_gear_12a, swings as hair does (the brush in three sections, the tassel hanging)
+constexpr int kLowerHoplite = 7;
+inline bool machineHead(const AvatarDesc& d) { return d.headgear == kGearScarab; }
+// HIGH PIGTAILS under a helmet that closes round the sides of the head (GRID, RACER, HOOD, CREST, HORNED, VECTOR,
+// HOPLITE): their tails, tied high where the helmet is, aren't drawn (the owner, 2026-11-30: "might make sense to hide
+// them when certain helmets are selected"; pulled inside, they hung loose from under the helmet's back edge). Open
+// headgear keeps them: HEADPHONES, CAP, the KABUTO and the SOMBRERO (they hang below its brim)
+constexpr int kHairHighPigtails = 9, kHairDreadlocks = 10;
+inline bool closedHelmet(int headgear) {
+    return headgear == 1 || headgear == 2 || headgear == 3 || headgear == 4 || headgear == 7 || headgear == 8 || headgear == 12;
+}
+// DREADLOCKS under the same helmets: none of it drawn (the owner's screenshot, 2026-11-30, the HOPLITE HELM: "the hair
+// is clipping into the back"). Those helmets reach down to the nape, so the locs were nearly all kept inside, held still
+// with the head, while their free ends swung out over the back: broken pieces of locs on the shoulders. Nothing of them
+// showed in front either. Open headgear keeps them, hanging as ever
+inline bool hiddenUnder(const AvatarDesc& d) { return d.hair == kHairDreadlocks && closedHelmet(d.headgear); }
 // SUIT 17 PELURU TUXEDO: its coat skirt goes right round the hips (the tails at the back), so every LOWER BODY under it
 // is its own, kept inside the coat and out from under its hem (av_sbottom_17_<1-6>_*, tools/tuck_under_tuxedo.py; the
-// owner, 2026-11-28: "this tuxedo overlaps some lower body outfits and clips into the jacket")
+// owner, 2026-11-28: "this tuxedo overlaps some lower body outfits and clips into the jacket"). With the HOPLITE SKIRT
+// the coat has no skirt (av_top_17s_*, the jacket to the waist) and the skirt is as ever (the owner, 2026-11-30: "The
+// tuxedo outer part just looks odd when we add other lower bottoms, can we maybe remove it with the hoplite skirt?")
 constexpr int kSuitTuxedo = 17;
+inline bool coatWithoutSkirt(int suit, int lower) { return suit == kSuitTuxedo && lower == kLowerHoplite; }
 // VECTOR and NIGHTFORGE's own shorts (LOWER BODY 1-4), the TUXEDO's own lower bodies (1-6): av_sbottom_<suit>_<lower>_*
 inline bool ownLower(int suit, int lower) {
     return lower >= 1 && ((lower <= 4 && (suit == 14 || suit == 15)) || (lower <= 6 && suit == kSuitTuxedo));
@@ -90,7 +150,8 @@ void setNation(AvatarDesc& d, int n);
 // chosen, the most often first (equal counts A-Z), then the rest A-Z by name, a leading "THE " left out (THE GALAXY
 // under G). picks[n] is how often country n was chosen (n = 1..nationCount(); picks[0] unused); every country number
 // comes back once. Nothing chosen yet: all of them A-Z. The country numbers themselves stay as they are (append-only)
-std::vector<int> nationOrder(const int* picks);
+std::vector<int> nationOrder(const int* picks, bool teams = false);   // (teams: TEAM LOGO's list, the teams only;
+                                                                       //  else the countries only)
 // COUNTRY KIT (0.3.22; the owner, 2026-11-18): with a country, TEAM JERSEY (as before, and the default) wears the team
 // kit below; MY OUTFIT keeps your own suit, pattern and lower body and puts the country on them: its colours and its
 // two prints. It rides in PATTERN's top bit, only with a country (sanitize clears it without one). Builds before 0.3.22
@@ -121,6 +182,9 @@ const float* sideColorRGB(int i);           // SIDE COLOR i's colour (linear, br
 int fieldCount(Field f);                       // number of options
 const char* fieldName(Field f);
 const char* optionName(Field f, int i);
+// the next option in the builder's order (dir +1 / -1): HAIR COLOR and SKIN list their natural shades dark to light,
+// then the fantasy ones (0.3.28; the numbers saved and sent stay as they were, new ones appended)
+int stepOption(Field f, int cur, int dir);
 uint8_t get(const AvatarDesc& d, Field f);
 void set(AvatarDesc& d, Field f, int v);       // wraps into range
 bool isColor(Field f);
@@ -203,8 +267,12 @@ struct Swish {
     float fvx = 0, fvz = 0, fturn = 0;   // their speed (m/s) and turn (rad/s), filtered
     float x = 0, z = 0, twist = 0;       // the swing, in the garment's frame (m, rad)
     float vx = 0, vz = 0, vt = 0;
+    float flow = 0;                      // (the HOPLITE CLOAK: the ripple's phase, rad; faster as you move)
 };
-int swishKind(const AvatarDesc& d);      // the skirt worn: 0 tennis, 1 kilt, 2 poodle (a circle skirt), -1 none
+int swishKind(const AvatarDesc& d);      // the skirt worn: 0 tennis, 1 kilt, 2 poodle (a circle skirt), 3 the HOPLITE
+                                         // SKIRT's strips, -1 none
+int capeKind(const AvatarDesc& d);       // a cloak worn: 4 the HOPLITE CLOAK's, -1 none
+float flowAmount(const Swish& s);        // the cloak's ripple now (m at its hem): a little at rest, more on the move
 void stepSwish(Swish& s, int kind, float px, float pz, float yaw, double now);
 
 // THE REACH (PR #25; ARM SIZING): one avatar's rig across frames, its own (never shared): the torso's
@@ -239,6 +307,7 @@ struct RigState {
     Vec3 lastW[2];                // (each wrist last frame: a jump faster than a hand is tracking, not a reach)
     bool handSeen[2] = {false, false};
     Swish swish;                  // TENNIS SKIRT / KILT
+    Swish cape;                   // HOPLITE CLOAK: its cloak, apart from any skirt
     ChestMotion chest;
     BeardMotion beard;            // FACIAL HAIR
     Vec3 elbowDir[2];             // ELBOW SWING: each elbow's way out from its shoulder-to-wrist line (torso space)

@@ -18,6 +18,15 @@ Third-party components shipped in the application:
    Used under the Meta Platform Technologies SDK License Agreement: https://developer.oculus.com/licenses/oculussdk/
    (the store's ownership check; not part of this repository or the GitHub / SideQuest builds)
 
+4. stb_image (app/src/third_party/stb_image.h, v2.34), the picture decoder of THE CONTROLLER IN YOUR HAND's models
+   By Sean Barrett and contributors. Public domain (www.unlicense.org) or, if you prefer, the MIT License
+   (Copyright (c) 2017 Sean Barrett): https://github.com/nothings/stb
+
+5. WebXR Input Profiles assets: the generic-hand, from which astrobleem made the hands of THE CONTROLLER IN YOUR HAND
+   (app/assets_open/hand_quest3.mdl, hand_live_left.mdl / .skw, hand_live_right.mdl / .skw)
+   Copyright (c) 2019 Amazon. Licensed under the MIT License (contrib/props/controllers/LICENSE-webxr-input-profiles.md)
+   Source: https://github.com/immersive-web/webxr-input-profiles (packages/assets)
+
 Licensed sounds shipped in the application (not part of this repository, not under its CC BY 4.0 asset licence):
 
 - The arena crowd cheer: made with Suno (suno.com) on CrossGenGaming's paid plan, used under Suno's terms.

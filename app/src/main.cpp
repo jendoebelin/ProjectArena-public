@@ -57,9 +57,16 @@ bool xrLoaderInit();   // pc/xr_loader.cpp
 #include "motion_log.h"
 #include "log.h"
 #include "render.h"
+#include "model_pack.h"   // (0.3.28: slim models expanded as they load)
 #include "audio.h"
 #include "net.h"
 #include "record.h"
+#include "clip.h"
+#include "png_write.h"
+#include "icons.h"   // the menu's small pictures (REPLAYS, MY REPLAYS)
+#include "gltf_model.h"   // a controller's model (.glb), THE CONTROLLER IN YOUR HAND
+#include "live_hand.h"    // THE LIVE HAND: your own hands as the headset poses them round its controllers
+#include <condition_variable>
 #include "training.h"
 #include "sound_studio.h"
 #include "entitlement.h"   // the Meta store's ownership check (store builds only)
@@ -198,6 +205,53 @@ static void frameSize(Frame& f, int w, int h) {
 static constexpr int kCtlStep = 5, kCtlMax = 30;   // CONTROLLER ANGLE: degrees a step, and how far each way
 static constexpr int kCtlPosMax = 8;               // HAND POSITION: centimetres each way, a centimetre a step
 
+// CLIPS (0.3.28, REPLAYS' step 3; clip.h): the clip being made. Its frames (the moments watched), its own copy of the
+// match and its room (the replay on the screen may change, or the match just played be erased, meanwhile), a frame
+// drawn every other headset frame into its framebuffer and read back through two pixel buffers (the GPU not waited on),
+// and a worker thread handing each picture to the encoder (the CPU's conversion off the frame)
+struct ClipJob {
+    bool on = false, tall = false;
+    std::vector<clip::Seen> frames;
+    size_t drawn = 0, read = 0;
+    rec::KeptMatch m;
+    Game base;
+    int w = 0, h = 0, tick = 0;
+    GLuint fbo = 0, tex = 0, depth = 0, pbo[2] = {0, 0};
+    MsBuffers ms;
+    std::string name, where, path;   // (path: the video's on a PC)
+    double startedAt = 0;
+    std::thread worker;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::vector<uint8_t>> queue;
+    std::vector<std::vector<uint8_t>> spare;
+    bool last = false, finished = false, ok = false, failed = false;
+    int encoded = 0;
+    clip::Encoder enc;
+    clip::SoundPlan sound;   // CLIP SOUND: planned with the clip (clipSoundPlan), mixed and encoded by the worker first
+    bool withSound = false;
+    std::string soundNote;   // (for the log: how it went)
+#ifdef __ANDROID__
+    int fd = -1;
+    jobject uri = nullptr;   // (its place in the gallery: MediaStore, a global reference)
+#endif
+    ~ClipJob() {   // (the game closing while one is made: the worker told to finish, and waited for)
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            last = true;
+            queue.clear();
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+#ifdef __ANDROID__
+        if (fd >= 0) ::close(fd);   // (its gallery entry, still pending, is the system's to clear: no Java while closing)
+#endif
+    }
+};
+
+// OVER THE SHOULDER's eased action, camera and aim (critically damped springs: dcSpring), the replay screen's and an AUTO
+// clip's own
+struct ShoulderSprings { Vec3 act, actV, camP, camV, aim, aimV; };
 struct App {
     // ARENA GLASS (owner, 2026-11-14: players hard to see through the walls from the stream's cameras): the court's glass,
     // its glowing lines and the strike-zone rings this strong in the PC spectator's picture (1 NORMAL); nothing else changes
@@ -209,6 +263,7 @@ struct App {
     int dcScore = 0;
     int dcScoreArg = -1;            // (--scoreboard: this start's, whatever is saved)
     bool dcBoardSeen = false;       // (JUMBOTRON: this camera has the arena's board whole in the picture; else the banner)
+    int dcPip = 0;                  // PLAYER CAMS (the PC spectator, THE THROWER below): 0 off, 1 the thrower's, 2 both. Saved
     bool shotDesk = false;          // pictures: a match as the PC spectator draws it (--dcshot: its SCOREBOARD choice)
     bool shotGlass = false;
     bool dcCut = false;   // THE CUTAWAY: the PC window's main view is from a preset camera (drawWorld: cagePlanes)
@@ -233,7 +288,8 @@ struct App {
     // DESKTOP SPECTATOR (PC without a headset, or --spectate): a window, mouse and keyboard cameras, for streamers
     bool desktop = false;
     int dcView = 1;                 // 1 side, 2 high, 3 blue end, 4 orange end, 5 top, 6 / 7 blue's / orange's eyes, 8 corner,
-                                    // 9 courtside, 10 tracking, 11 ball cam, 12 under fire, 0 free, kDcMine (20) MY CAMERA
+                                    // 9 courtside, 10 tracking, 11 ball cam, 12 under fire, 13 thrower, 0 free, kDcMine (20)
+                                    // MY CAMERA
     Pose dcEye;                     // the eyes camera, smoothed (a headset's every twitch is not for an audience)
     bool dcEyeSet = false;
     // THE FOLLOW VIEWS (10-12; the owner, 2026-11-21: "custom camera angles where the camera follows actions"): the
@@ -243,6 +299,21 @@ struct App {
     bool dcActSet = false, dcCamSet = false;
     int dcFire = -1, dcFireWant = -1, dcActBall = -1;   // (dcActBall: whose ball the action is, kept while it flies)
     double dcFireAt = 0, dcFireWantAt = 0;
+    // THE THROWER (the owner, 2026-12-01: "a view that looks directly at the player throwing also without obscuring the
+    // gameplay, maybe a picture in picture when it is looking at each player"; of the three ways, "i like all three"):
+    // who is throwing (dcThrowerStep: dcThr shown, dcThrNow this moment's, -1 nobody; dcThrAt), whom at (dcThrAtWho),
+    // view 13 THROWER on the thrower or on UNDER FIRE's (dcThrPhase, since dcThrPhaseAt), each player's ball hand's
+    // speed and the side they throw from, and PLAYER CAMS (dcPip: 0 off, 1 the thrower's, 2 both players'; saved on
+    // this PC, dcpip) with each player's camera, eased
+    int dcThr = -1, dcThrWant = -1, dcThrNow = -1, dcThrAtWho = -1, dcThrShown = -1;
+    double dcThrAt = 0, dcThrWantAt = 0, dcThrPhaseAt = 0;
+    bool dcThrPhase = false;
+    float dcHandSpd[kMaxPlayers] = {};
+    Vec3 dcHandPrev[kMaxPlayers][2];
+    bool dcHandSeen[kMaxPlayers] = {};
+    int dcThrowSide[kMaxPlayers] = {1, 1, 1, 1};   // (1: the right hand, -1: the left)
+    Vec3 dcPipCam[kMaxPlayers], dcPipCamV[kMaxPlayers], dcPipAim[kMaxPlayers], dcPipAimV[kMaxPlayers];
+    bool dcPipSet[kMaxPlayers] = {};
     // MY CAMERAS (owner, 2026-11-02): the views you save (the headset's director list, warps.cfg), which one is showing,
     // AUTO's turn through them, a move between two of them (a fade glides, 0.8 s), a follow camera's place along the court
     int dcMy = -1;
@@ -379,9 +450,103 @@ struct App {
              buttonB = XR_NULL_HANDLE, buttonY = XR_NULL_HANDLE, buttonX = XR_NULL_HANDLE, thumbClick = XR_NULL_HANDLE, menu = XR_NULL_HANDLE, haptic = XR_NULL_HANDLE;
     bool prevY = false, prevMenu = false;
     bool onlinePref = true;         // the community server by default (owner); ONLINE: OFF = home Wi-Fi only
-    // RECORD MY MATCHES (record.h; MENU > MY STATS; settings.cfg record): off unless the player turns it on
+    // RECORD MY MATCHES (record.h; MENU > MY STATS; settings.cfg record): off unless turned on. Developer mode only
+    // (0.3.28; the owner, 2026-11-30: players can't use the files, so "hide the record button"): its button shows and it
+    // records only with dev_mode; a player who had turned it on before records no more (their setting kept, unused)
     bool recordOn = false;
     rec::Recorder recorder;
+    // REPLAYS (0.3.28; record.h rec::Keeper; docs/PLAN_AFTER_LAUNCH.md item 16): settings.cfg replays (off by default:
+    // whether this headset keeps replays of its hosted-room matches). (A clipname line from a test build of 0.3.28, MY NAME
+    // IN CLIPS, taken out before it shipped, is passed over)
+    bool replaysOn = false;
+    // RECORD MY BOT PLAY (settings.cfg replaybots, off by default; SPEKKIOCT, through the owner, 2026-12-01: "he would
+    // want his bot match recorded also for replay ... an extra button when you say to record replay"): with REPLAYS on,
+    // matches with bots kept too (practice, and a room's bot); never TRAINING. rpInRoom: in a room last frame (leaving
+    // one erases what was kept, as before)
+    bool replaysBots = false, rpInRoom = false;
+    // MY REPLAYS (0.3.28, the plan's step 2; the owner, 2026-12-01: "go ahead with MY REPLAYS"): its page (within
+    // REPLAYS), the saved matches (newest first) and what the list shows of each, the list's page, the one picked, DELETE
+    // armed until, and which match just played has been saved (Keeper::endedAt)
+    bool myReplaysOpen = false;
+    // MY CLIPS (the owner, 2026-12-01: clips "right there in the same viewer that you review the match ... for easier
+    // deleting"): MY REPLAYS' second tab, the clips made on this headset (their recipes, newest first), the one picked
+    bool myClipsTab = false;
+    // GET CLIPS OFF HEADSET (the owner, 2026-12-02: yes to "a short help text on getting clips off the headset"): MY
+    // CLIPS' page of how (Meta's gallery sync to the phone app or meta.com/gallery, or a USB cable); on a PC, where they are
+    bool clipHelpOpen = false;
+    bool shotClipsOnHeadset = false;   // (pictures, --menu cliphelp: the headset's page drawn on a PC)
+    std::vector<std::string> clipFiles;
+    std::vector<clip::ClipInfo> clipInfos;
+    int clipSel = -1;
+    double clipDeleteArmed = 0;
+    std::vector<std::string> myFiles;
+    std::vector<rec::SavedInfo> myInfo;
+    int myPage = 0, mySel = -1;
+    double myDeleteArmed = 0;
+    float savedLastEnd = -1;
+    Game rpBase;   // the replay's room: the match's own arena and rules, whatever the room is now (replayBegin)
+    std::string rpLabels[kMaxPlayers];   // the names the replay's arena shows (its screen): the match's, never the room's now
+    // CLIPS (0.3.28): the replay as watched (AS YOU WATCHED IT), the clip's shape (settings.cfg cliptall: WIDE 1920 x 1080,
+    // TALL 1080 x 1920), the clip being made, and (the picture tool) where clips go instead of the player's own folder
+    clip::Timeline clipSeen;
+    bool clipTall = false;
+    bool clipAuto = false;   // CLIPS' cameras: AS SEEN (as watched), AUTO (cut by the game: clipAutoFrames); saved, clipauto
+    ClipJob clipJob;
+    std::string clipDirOverride;
+    double clipClock = -1;   // (the picture tool's watching time; else the real one)
+    // SCORE CARD (0.3.28; the owner, 2026-12-01: "a screenshot of final scores for people who need to report scores for
+    // their league or tournament play. Should be a screen grab of the player's names, score(s), date/time stamp: always
+    // displaying localized time of the screengrabber and allow them to save ... to headset gallery"): the last match's
+    // result as it ended here (whatever REPLAYS is), and its picture once saved (shown on the replay screen a moment)
+    struct ScoreCard {
+        bool have = false, advanced = false;
+        time_t at = 0;   // (this headset's clock: drawn in its own time zone)
+        int np = 2, winner = -1;
+        std::string room, rules, by;
+        std::string name[kMaxPlayers];
+        int score[kMaxPlayers] = {}, rounds[kMaxPlayers] = {}, team[kMaxPlayers] = {};
+        float rgb[kMaxPlayers][3] = {};
+        float seconds = 0;
+        // (the owner, 2026-12-01: "more information on the card, round info number of balls thrown, stats most relevant
+        // to the game in case the tournament is counting values ... Later we can build a report scores button that will
+        // send to a platform these available values": each player's counts as the statistics keep them, fouls, each
+        // round's points, and whether it went to sudden death)
+        MatchTally stats[kMaxPlayers];
+        int fouls[kMaxPlayers] = {};
+        std::vector<std::array<int, kMaxPlayers>> roundPoints;
+        bool suddenDeath = false;
+    } card;
+    double cardStartedAt = 0, cardShowUntil = 0;
+    time_t cardSavedAt = 0;   // (the card saved: its match's end; SAVE SCORE CARD once a card)
+    StatCounter cardCount;   // (this match so far: its counts, fouls, rounds)
+    int cardFouls[kMaxPlayers] = {};
+    std::vector<std::array<int, kMaxPlayers>> cardRounds;
+    bool cardSudden = false;
+    GLuint cardTex = 0, cardFbo = 0;
+    GLuint iconTex = 0;   // the menu's icons (icons.h), made at first use
+    std::string cardDirOverride;   // (the picture tool's folder)
+    rec::Keeper keeper;
+    bool replaysOpen = false;   // the room's REPLAYS page (MULTIPLAYER > REPLAYS, in a room)
+    // the replay on the screen beside the menu: a copy of the kept match (the keeper goes on keeping), the stretch
+    // shown [from, to), where it is, and the camera (rcam: kReplayCams)
+    struct ReplayView {
+        rec::KeptMatch m;
+        size_t from = 0, to = 0, frame = 0;
+        float t = 0, endWait = 0;
+        bool on = false;
+        bool saved = false;    // one of MY REPLAYS (not erased with the match just played)
+        std::vector<clip::Seen> clipPath;   // (a clip from MY CLIPS: its frames' replay times and cameras; empty: a match)
+        std::string title;     // what the screen calls it: YOUR LAST MATCH, or SAVED and when
+        int cam = 0;
+        bool paused = false;   // PAUSE / PLAY
+        int speed = 0;         // SPEED: 0 normal, 1 half, 2 a quarter (kReplaySpeeds)
+        // OVER THE SHOULDER's (replayShoulder): whose shoulder (-1: none yet), whom the play wants and since when (the
+        // replay's times), the last picture's replay time (-1: start afresh), the eased action, camera and aim
+        int over = -1, overWant = -1;
+        float overAt = 0, overWantAt = 0, camT = -1;
+        ShoulderSprings sp;
+        double renderedAt = 0;
+    } rv;
     int clockTick = 0;            // the last second the round-end tick sounded for (its last 10 seconds)
     bool botFill = true;       // settings.cfg botfill: the bot plays a lone host   // settings.cfg online=1: go online at start-up
     XrPath handPath[2] = {};
@@ -403,17 +568,84 @@ struct App {
     // VIEWS WHILE WAITING (0.3.26): where a player in a room's waiting area watches from (0 their spot; READY's button
     // cycles them), and what is needed to say YOU'RE NEXT and YOUR TURN once
     int waitView = 0, waitQueueWas = -1;
+    // THE DUGOUT'S VIEWS (0.3.28; the owner, 2026-12-01: "when you are in the dugout after losing in match, you don't get
+    // those same options to view from a different angle, please add them ... make them visible just like the join button
+    // is before game"): FIREBALL BLITZ knocked out, VIEWS WHILE WAITING's views, READY's button or the dugout's CHANGE VIEW
+    int outView = 0, outViewWas = 0, dugoutHover = -1;
+    bool prevOutReady = false, prevDugoutTrig = true, prevDugoutPoke = false;
     bool prevWaitReady = false, waitedAway = false;
 
     Renderer gfx;
     Model arena, environment, projectile, shell, spawner, shield, lancer, knuckle, head, torso, strikezone;
     Model gauntlets[3];   // GAUNTLET styles 0..2 (STRIKER, TITAN, PHANTOM); 3 = CONTROLLER (the lancer)
+    // THE CONTROLLER IN YOUR HAND (0.3.28; the owner, 2026-12-01: the CONTROLLER gauntlet's controller "is some old
+    // primitives and there should be some built in controllers for each headset"): a real controller's model in the
+    // glove in place of the lancer's own; left and right. On PC, for pictures: --ctlglb PREFIX (PREFIX_left.glb and
+    // PREFIX_right.glb, a stand-in); in a headset, the headset's own model (headsetControllers: XR_FB_render_model,
+    // Quest)
+    Model ctlModel[2];
+    bool hasRenderModel = false;   // (XR_FB_render_model enabled)
+    int ctlAsks = 0;               // (how many times the headset has been asked for them; at most 40)
+    double ctlNextAsk = 0;
+    XrSession ctlPathsSession = XR_NULL_HANDLE; // (the session the headset's model paths were listed in: XR_FB_render_model
+                                               // wants them listed in each session before a model is asked for)
+    PFN_xrEnumerateRenderModelPathsFB ctlPaths = nullptr;   // (its functions, found for that session's instance)
+    PFN_xrGetRenderModelPropertiesFB ctlProps = nullptr;
+    PFN_xrLoadRenderModelFB ctlLoad = nullptr;
+    GltfRig ctlRig[2];   // (its trigger and grip button, which move with the player's: gltf_model.h)
+    Mat4 ctlFix[2] = {Mat4::identity(), Mat4::identity()};   // (the model into the frame the glove was fitted in: ctlFit)
+    Model ctlHand;   // its glove (tools/blender/make_props.py ctlhand()): a hand round the real controller, under the lancer's armour
+    // the glove's fingers (ctlhand_f0..f4: index, middle, ring, little, thumb), each bent at its three joints by
+    // drawGauntlet (ctlFingerBones), its joints and bend axis from ctlhand.rig (the glove's model space)
+    Model ctlFinger[5];
+    struct CtlFinger { Vec3 joint[4]; Vec3 axis{0, 0, 1}; };
+    CtlFinger ctlFingerRig[5];
+    bool ctlFingersOk = false;
+    // astrobleem's hand (his controllers package, 2026-12-01; the owner, 2026-12-02: "chad said he sent hands in the
+    // package that he sent"): the WebXR Input Profiles' generic-hand (MIT licence) closed round the controller, every
+    // vertex clear of it (contrib's grip_hand.py), the right hand in the WebXR model's grip frame, the left drawn
+    // mirrored. The Touch Plus's (hand_quest3), set on the headset's model by ctlFit: everyone's CONTROLLER is drawn in
+    // it in place of the glove, and your own too when the headset doesn't pose your hands (THE LIVE HAND). Since
+    // 2026-12-02 (the owner: yes to "a posed hand from the owner's own LIVEHAND line"): the same generic-hand posed as
+    // MOJO posed hers on its Touch Plus (astrobleem's hand_from_log.py on her LIVEHAND line), in the stand-in's frame
+    Model ctlPosedHand;
+    Model ctlShield;   // THE KNUCKLE SHIELD: the CONTROLLER's knuckle glass, curved round the front of the fist (made at run time)
+    Model plateShield;   // and the plate and grapple gauntlets' (their fists: made at run time too)
+    const char* ctlKey = "generic";   // (its key in his tables and the LIVEHAND log line: hand_from_log.py)
+    // THE LIVE HAND (astrobleem's): your own hands round the controllers as the headset itself poses them
+    // (XR_EXT_hand_tracking with XR_EXT_hand_tracking_data_source's CONTROLLER source, and
+    // XR_EXT_hand_joints_motion_range's CONFORMING_TO_CONTROLLER where it is there: Meta's Capsense), the thumb lifting
+    // off the stick and the index off the trigger when yours do. The generic-hand (hand_live_<side>.mdl and .skw)
+    // skinned on the CPU from the 26 joints each frame (live_hand.h). [0] left, [1] right
+    bool hasHandTracking = false, hasMotionRange = false;
+    XrHandTrackerEXT handTracker[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    PFN_xrCreateHandTrackerEXT xrCreateHandTrackerEXT_ = nullptr;
+    PFN_xrDestroyHandTrackerEXT xrDestroyHandTrackerEXT_ = nullptr;
+    PFN_xrLocateHandJointsEXT xrLocateHandJointsEXT_ = nullptr;
+    Pose liveJoint[2][livehand::kJoints];   // (each joint in the controller's grip frame)
+    bool liveOk[2] = {false, false};
+    uint32_t liveFrame = 0, liveDrawn[2] = {~0u, ~0u};   // (posed once a frame, at its first draw)
+    bool liveTried[2] = {false, false};
+    livehand::Skin liveSkin[2];
+    Model liveHand[2];
+    std::vector<uint8_t> liveVerts;
+    XrTime liveSince[2] = {0, 0};
+    bool liveLogged[2] = {false, false}, liveWas[2] = {false, false};
+    int liveChanges[2] = {0, 0};   // (its comings and goings logged, the first few)
     // the plate styles (0-2, 4-6) split at the wrist (the cuff can be moved: TUNING)
     Model gauntletHand[avatar::kGauntletStyles], gauntletCuff[avatar::kGauntletStyles];
     // the grapple gauntlets (4-6): their fingers (and the thumb), each turned open about its hinge by the trigger
     // (<gauntlet_K>.hinge, in the grip frame the fist is drawn in), the plasma emitter, and the tether's models
     struct GrappleRig { bool ok = false; Vec3 piv[5], rest[5], open[5]; Vec3 emit{0, 0, 0}; };
     Model gauntletFinger[avatar::kGauntletStyles][5];
+    // EVERY GAUNTLET ROUND THE CONTROLLER (0.3.28 item 21): the plate and grapple styles' armour made on THE LIVE
+    // HAND's hand (gauntlet_K_live_<side>_<a|b>, tools/build_open_assets.py write_live_armour), each piece on one of
+    // its joints (a: the wrist, the thumb, the index and the back of the hand; b: the other three fingers: 9 bones a
+    // draw at most), drawn on a glove (that hand in the glove's colour) round the headset's controller
+    Model liveArmour[avatar::kGauntletStyles][2][2];
+    struct GloveSlot { Model model; std::vector<Material> skin; Pose joints[livehand::kJoints]; uint32_t used = 0; };
+    GloveSlot gloves[2][12];   // (each side's last few poses, posed on the CPU: every hand is drawn per eye and pass)
+    uint32_t gloveTick = 0;
     GrappleRig grapple[avatar::kGauntletStyles];
     Model grappleBeam, grappleFlare;
     Model guitar;   // AIR GUITAR's hologram (0.3.26; Game::botGuitar)
@@ -431,6 +663,7 @@ struct App {
     bool noApart = false;
     bool noTwist = false;   // pictures, --notwist: FOREARM TWIST off
     bool shotHitboxes = false;   // pictures, --hitboxes: the knuckle guards' and shields' hit boxes drawn over them
+    bool shotKnuckles = false;   // pictures, --knuckles: the knuckle glass on every hand, outside a match too
     float shotArmScale = -1.f;   // (pictures, --armscale: every avatar's arms sized this; THE REACH)
     // the last few hands moved apart (the same hands are drawn for each eye and pass of a frame: worked out once)
     struct ApartMemo { Pose grip[2]; int style = -1; Vec3 shift{0, 0, 0}; };
@@ -621,7 +854,7 @@ struct App {
     int menuHover = -1;
     int tipKey = -1;                // HOVER TEXT: the option under the pointer (its MenuAct and ip), since when
     double tipSince = 0;
-    bool bestsHover = false;        // MY BESTS' TRAINING button under the pointer
+    int bestsHover = 0;             // MY BESTS' button under the pointer: 1 TRAINING, 2 MULTIPLAYER
     Vec3 menuHit;
     bool menuHitValid = false;
     // spectating: hub of miniature live arenas, or one match watched full size from a floating gallery seat
@@ -637,20 +870,23 @@ struct App {
     // hair that moves (av_hair_*.swing, tools/build_open_assets.py): per model its spring chains in head space (bone 0 =
     // the head, each chain's segments the next bones), and their state per drawn avatar (players, waiting players,
     // the menu showcase), stepped as they are drawn
-    struct SwingChain { float k = 110, c = 7, follow = 0.35f, limitCos = 0.26f; int n = 0, bone0 = 1; Vec3 R[7]; float rmin[7] = {}; };
+    // (reach: how far the chain's hair hangs past its last point, a multiple of the last segment; tools/hair_reach.py)
+    struct SwingChain { float k = 110, c = 7, follow = 0.35f, limitCos = 0.26f, reach = 1.f; int n = 0, bone0 = 1; Vec3 R[7]; float rmin[7] = {}; };
     struct SwingRig { int id = 0; bool exits = false; Vec3 centre{0, 0, 0}; std::vector<SwingChain> chains; };
-    struct SwingState { bool init = false; double t = 0; Vec3 X[6][7], V[6][7]; };
+    struct SwingState { bool init = false; double t = 0; Pose head; Vec3 X[6][7], V[6][7]; };   // (head: at the last step)
     std::map<std::string, SwingRig> swingRigs;
     std::map<std::string, SwishShape> swishShapes;   // TENNIS SKIRT / KILT: each skirt's sway shape (<model>.swish)
     float shotSwish[3] = {0, 0, 0};   // (pictures, --swish X Z TWIST: every skirt swung this much)
     bool shotSwishOn = false;
+    bool shotEyesOpen = false;   // (pictures: nobody caught blinking)
+    float shotBlink = -1.f;      // (pictures, --blink V: every avatar's lids held that far shut, 0 open .. 1 shut)
     std::map<int64_t, SwingState> swings;   // drawn avatar * 1024 + rig id
     // THE REACH: each drawn avatar's rig across frames (the torso's lean, the shoulders, ARM SIZING), by the same key as
     // its hair (drawAvatarBody's swingKey, else its team): stepped by its first draw of a frame, read by the rest
     std::map<int, avatar::RigState> rigStates;
     // hair under headgear (av_gear_* / av_visor_*.tuck): per body the maps, and a texture per body, gear and face shield
     struct Tuck { bool ok = false; int w = 0, h = 0; float c[3] = {0, 0, 0}; std::vector<uint8_t> v; };
-    static constexpr int kGearMaps = 11;   // (headgear 1-10: RONIN KABUTO, 9, and the SOMBRERO, 10, from 0.3.22)
+    static constexpr int kGearMaps = 13;   // (headgear 1-12: RONIN KABUTO, 9, and the SOMBRERO, 10, from 0.3.22; SCARAB, 11, and the HOPLITE HELM, 12, 0.3.28)
     Tuck tuckGear[2][kGearMaps], tuckVisor[2][8];
     std::map<int, GLuint> tuckTex;
     GLuint patternTex[2][8] = {};   // per body: each body's own UV layout (tex/open_pat_<name>_<m|f>)
@@ -670,6 +906,9 @@ struct App {
     // avatar builder: a mirror 0.85 m ahead (the reflection copies you) and a pointer-driven panel beside it
     bool builderOpen = false, prevBuilderTrig = true;
     bool mirrorBack = false;   // (the builder's SEE BACK, 0.3.27: in the mirror's place, you from behind)
+    bool figureFar = false;    // (drawAvatarBody: this figure's lower body in its lighter triangles: the mirror's)
+    int shotMirrorDetail = -1; // (pictures, --mirrorlight / --mirrorfull: the mirror's figure light or full anywhere)
+    int shotShowcaseDetail = -1;  // (pictures, --showcaselight / --showcasefull: the title's figure light or full)
     bool replaceBuilder = false;   // (a recenter while the builder is open: its mirror and panel placed again)
     float mirrorArmsLogged = 0;    // (the mirror's ARM SIZING as last written to the log)
     AvatarDesc builderStart;   // the look when the builder opened (CANCEL puts it back)
@@ -682,6 +921,8 @@ struct App {
     // then A-Z) and MY LOOKS, three saved looks in the builder's left panel
     int nationPicks[256] = {};
     std::vector<int> nationOrder;   // (worked out when the builder opens)
+    std::vector<int> teamOrder;     // (TEAM LOGO's: the same, the teams)
+    int lastTeam = 0;               // PRESET > TEAM LOGO: the team it picks first (the last one chosen)
     AvatarDesc myLooks[3];
     bool myLookSaved[3] = {};
     int lookConfirm = -1;           // MY LOOKS: the SAVE or CLEAR (its hit code) asking SURE? (a second press does it)
@@ -704,6 +945,7 @@ struct App {
     // FOVEATION 0 OFF, 1 LOW, 2 MEDIUM, 3 HIGH; SMOOTH EDGES 0 OFF, 1 2X, 2 4X; COLOR GRADING and BLOOM
     // 0 OFF, 1 SPECTATING (only while you watch), 2 ON. Players start with them off but foveation, spectators on
     // (CONTACT SHADOWS, then CONTACT RINGS, taken out 2026-11-26: the owner, "Take contact rings out")
+    bool gfxMsaaChosen = false;   // (SMOOTH EDGES set in the menu: kept; never set: the headset's default, defaultMsaa)
     int gfxFoveation = 3, gfxMsaa = 0, gfxGrade = 1, gfxBloom = 1;   // (FOVEATION HIGH: measured 11-19, 1.2 ms back; the owner saw no blur)
     // FLOOR REFLECTIONS (the owner, 2026-11-19, after the GPU PROFILE: the glossy floor's mirrored court about 1.1 ms
     // a frame, the see-through floor over it 1.7: "do we need the mirrored reflection court?"): OFF / SPECTATING / ON
@@ -718,6 +960,10 @@ struct App {
     int gfxGuard = 0;
     int profSkip = 0;   // GPU PROFILE (developer): the part of the arena left out now (PROF_*; 0 none)
     bool profiling = false;   // (a GPU PROFILE running: the frame-rate guard stands back)
+    // GPU PROFILE's word in the headset (the owner, 2026-12-03: "i cannot tell when they are done"): HOLD STILL and the
+    // seconds left while it runs, DONE after it, where you were looking when each came up; empty: nothing shown
+    std::string profNote;
+    Pose profNoteAt;
     int shotGfx = -1;   // --gfx (pictures): the effects in the picture (GFX_* bits); -1: as the settings say
     // BALL MARKS (0.3.17, a community idea): where a ball bounces off the floor, a wall or the glass, a mark that
     // fades. Style 0: a glowing ring in the thrower's colour; 1: a scorch (a hot glow that cools, a burnt patch)
@@ -961,6 +1207,19 @@ struct App {
     int infoKind = -1;             // option shown in the info panel: 0 hold, 1 cut, 2 cross-fade, 3 timer, 4 action, 5 follow
     double infoStart = 0;
     GLuint rttTex[2] = {}, rttFbo[2] = {}, rttDepth = 0;
+    // REPLAYS' screen's own picture (the owner, 2026-12-01: "the quality was pretty bad"; it was the 640 x 360 one
+    // above, no smooth edges, 30 a second): 1280 x 720, 4 samples a pixel, its smaller copies for the distance
+    GLuint rpTex = 0, rpFbo = 0, rpDepth = 0;
+    MsBuffers rpMs;
+    bool rpPass = false;   // (drawing the replay's picture: the live game's own things left out, drawWorld)
+    bool rpStadium = false;   // (... with the stadium: a clip's frames, made while you wait; the replay screen goes without)
+    int rpW = 0, rpH = 0;   // (its size now)
+    // REPLAY GUARD (the owner's look, 2026-12-01, the game's perf line: 1280 x 720 at 45 a second with 4 samples took a
+    // Quest 3 from 90 frames a second to 80-85): the picture's step (kRpTiers; one lighter each time frames drop while
+    // it plays, for the rest of the session), the display's rate, and the frames counted
+    int rpTier = 0, rpGuardFrames = 0, rpGuardSlow = 0;
+    float rpHz = 0;
+    double rpGuardAt = 0, rpStartedAt = 0;
     int dirRequest = -1;           // camera the director wants next (set by game events)
     std::string team;              // team name for shared cameras (settings.cfg team=...)          // <files>/dev_mode exists: tuning sticks, readouts and diagnostic logs
     App() = default;
@@ -1219,7 +1478,27 @@ static bool initInstance(App& a) {
         if (!strcmp(e.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) { a.hasRefreshRate = true; enable.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME); }
         if (!strcmp(e.extensionName, XR_FB_PASSTHROUGH_EXTENSION_NAME)) { a.hasPassthrough = true; enable.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME); }
         if (!strcmp(e.extensionName, XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME)) { a.hasDepth = true; enable.push_back(XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME); }
+        if (!strcmp(e.extensionName, XR_FB_RENDER_MODEL_EXTENSION_NAME)) { a.hasRenderModel = true; enable.push_back(XR_FB_RENDER_MODEL_EXTENSION_NAME); }
     }
+#ifdef XR_EXT_hand_tracking_data_source
+    {   // THE LIVE HAND: hand tracking only with the controller data source (without it the joints would be the
+        // cameras' view of a hand that is holding a controller, or nothing)
+        bool ht = false, ds = false, mr = false;
+        for (auto& e : exts) {
+            ht |= !strcmp(e.extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+            ds |= !strcmp(e.extensionName, XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME);
+            mr |= !strcmp(e.extensionName, XR_EXT_HAND_JOINTS_MOTION_RANGE_EXTENSION_NAME);
+        }
+        if (ht && ds) {
+            a.hasHandTracking = true;
+            enable.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+            enable.push_back(XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME);
+            if (mr) { a.hasMotionRange = true; enable.push_back(XR_EXT_HAND_JOINTS_MOTION_RANGE_EXTENSION_NAME); }
+        }
+        LOGI("live hands: hand tracking %s, controller data source %s, conforming to the controller %s", ht ? "yes" : "no",
+             ds ? "yes" : "no", mr ? "yes" : "no");
+    }
+#endif
 #ifdef __ANDROID__
     {   // FOVEATION (GRAPHICS): all three, or none (on a PC the graphics card has the room; not asked for there)
         int got = 0;
@@ -1259,6 +1538,17 @@ static bool initInstance(App& a) {
     XR_CHECK(sr);
     if (a.hasRefreshRate)
         xrGetInstanceProcAddr(a.instance, "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction*)&a.xrRequestDisplayRefreshRateFB);
+    if (a.hasHandTracking) {   // (THE LIVE HAND: the headset says whether it can, and the three functions)
+        XrSystemHandTrackingPropertiesEXT htp{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+        XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+        sp.next = &htp;
+        xrGetSystemProperties(a.instance, a.system, &sp);
+        xrGetInstanceProcAddr(a.instance, "xrCreateHandTrackerEXT", (PFN_xrVoidFunction*)&a.xrCreateHandTrackerEXT_);
+        xrGetInstanceProcAddr(a.instance, "xrDestroyHandTrackerEXT", (PFN_xrVoidFunction*)&a.xrDestroyHandTrackerEXT_);
+        xrGetInstanceProcAddr(a.instance, "xrLocateHandJointsEXT", (PFN_xrVoidFunction*)&a.xrLocateHandJointsEXT_);
+        a.hasHandTracking = htp.supportsHandTracking && a.xrCreateHandTrackerEXT_ && a.xrDestroyHandTrackerEXT_ && a.xrLocateHandJointsEXT_;
+        LOGI("live hands: the headset %s", a.hasHandTracking ? "can" : "can't (no hand tracking)");
+    }
     if (a.hasFoveation) {
         xrGetInstanceProcAddr(a.instance, "xrCreateFoveationProfileFB", (PFN_xrVoidFunction*)&a.xrCreateFoveationProfileFB_);
         xrGetInstanceProcAddr(a.instance, "xrDestroyFoveationProfileFB", (PFN_xrVoidFunction*)&a.xrDestroyFoveationProfileFB_);
@@ -1617,6 +1907,21 @@ static bool initSession(App& a) {
         ac.action = a.aimPose;
         XR_CHECK(xrCreateActionSpace(a.session, &ac, &a.aimSpace[h]));
     }
+#ifdef XR_EXT_hand_tracking_data_source
+    for (int h = 0; h < 2 && a.hasHandTracking; ++h) {   // THE LIVE HAND: a tracker per hand, fed by the controller only
+        XrHandTrackingDataSourceEXT src = XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT;
+        XrHandTrackingDataSourceInfoEXT dsi{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT};
+        dsi.requestedDataSourceCount = 1;
+        dsi.requestedDataSources = &src;
+        XrHandTrackerCreateInfoEXT hc{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+        hc.next = &dsi;
+        hc.hand = h == 0 ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
+        hc.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+        const XrResult r = a.xrCreateHandTrackerEXT_(a.session, &hc, &a.handTracker[h]);
+        if (XR_FAILED(r)) a.handTracker[h] = XR_NULL_HANDLE;
+        LOGI("live hand (%s): %s (%d)", h ? "right" : "left", a.handTracker[h] != XR_NULL_HANDLE ? "tracker made" : "no tracker", (int)r);
+    }
+#endif
     XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     at.countActionSets = 1;
     at.actionSets = &a.actionSet;
@@ -1687,6 +1992,222 @@ static std::vector<CollisionTri> loadCollision() {
 static Mat4 ueLocalToGrip(Vec3 locCm, Vec3 pyrDeg, Vec3 scale) { return avatar::ueLocalToGrip(locCm, pyrDeg, scale); }
 
 static Mat4 g_lancerLocal, g_shieldLocal, g_knuckleLocal, g_plateLocal;
+static std::string g_ctlGlb;   // --ctlglb PREFIX: a controller's models for pictures (PREFIX_left.glb, PREFIX_right.glb)
+static float g_ctlPose[2] = {-1.f, -1.f};   // --ctlpose TRIGGER GRIP (0..1): every CONTROLLER glove's, for pictures
+
+// THE CONTROLLER IN YOUR HAND: a headset's controller model (by its name) in the frame the glove was fitted in, the WebXR
+// stand-in's (its grip frame is the controller's in the hand). The Quest's Touch Plus (XR_FB_render_model) is the
+// stand-in turned 13.4 degrees about x and 2.8 cm off (each model fitted to the other's vertices, to 0.1 mm; the owner,
+// 2026-12-02: "they aren't lined up with the trigger but my hand is"). Others as they come: unmoved
+static Mat4 ctlFit(const std::string& name, int h) {
+    if (name.find("Touch Plus Controller") == std::string::npos) return Mat4::identity();
+    return h ? Mat4::fromPose({Quat{0.11667f, 0.f, 0.f, 0.99317f}, {0.00284f, 0.00909f, 0.02627f}})
+             : Mat4::fromPose({Quat{0.11667f, 0.00207f, -0.00024f, 0.99317f}, {-0.00264f, 0.00909f, 0.02628f}});
+}
+// ...and where the headset says the controller is (the owner, 2026-12-02, in passthrough: "they weren't quite lined
+// up"; she had to set TILT -30, UP +1, AHEAD -3 and OUT -2 to bring it close, and with her hands together the drawn
+// ones stood apart). XR_FB_render_model's controllers are made in the grip pose's space (OpenXR: their origin is the
+// grip pose's); the hand's frame gm is the aim's turn at the grip with the standard angle and position on (TUNING:
+// pitch 27, yaw -16, roll -1 degrees, then 0.6, 1.4 and 0.4 cm) and the model had been set in it where the lancer's
+// handle was, 43 degrees off the real controller. ctlInHand: the controller's grip frame in gm (the left: gm mirrored),
+// the standard angle and the aim's turn undone (60 degrees about x on the Quest: the log's "aim vs grip"). Each
+// player's own CONTROLLER ANGLE and HAND POSITION stay on, as they are in the hands everyone is sent: at their
+// DEFAULTS it is the real controller's place
+static Mat4 ctlInHand(const App& a, int h) {
+    const Mat4 tune = Mat4::fromPose({gripEuler({a.tunePitchDeg, a.tuneYawDeg, a.tuneRollDeg}, false), {0, 0, 0}}) *
+                      Mat4::fromPose({Quat{}, {a.tuneX, a.tuneUp, -a.tuneFwd}});
+    Mat4 m = avatar::affineInverse(tune);
+    if (a.toolFrame == 1) m = m * Mat4::fromPose({Quat::axisAngle({1, 0, 0}, deg2rad(60.f)), {0, 0, 0}});
+    if (h == 0) {
+        Mat4 mx = Mat4::identity();
+        mx.m[0] = -1;
+        m = m * mx;
+    }
+    return m;
+}
+// the glove's frame in gm, round the controller as it was fitted: the stand-in's grip frame was the handle's axis 60
+// degrees up from gm's pointing, 4 cm up the handle and 0.8 cm toward the fingers (as the lancer's handle was), the
+// headset's model in it by ctlFit
+static Mat4 ctlGloveIn(const App& a, int h) {
+    Mat4 fit = Mat4::fromPose({Quat::axisAngle({1, 0, 0}, deg2rad(60.f)), {0, 0, 0}}) *
+               Mat4::fromPose({Quat{}, {0.f, -0.008f, -0.040f}});
+    if (h == 0) {
+        Mat4 mx = Mat4::identity();
+        mx.m[0] = -1;
+        fit = fit * mx;
+    }
+    return ctlInHand(a, h) * avatar::affineInverse(fit * a.ctlFix[h & 1]);
+}
+static Vec3 mulPoint(const Mat4& g, const Vec3& w) {
+    return {g.m[0] * w.x + g.m[4] * w.y + g.m[8] * w.z + g.m[12], g.m[1] * w.x + g.m[5] * w.y + g.m[9] * w.z + g.m[13],
+            g.m[2] * w.x + g.m[6] * w.y + g.m[10] * w.z + g.m[14]};
+}
+// a point in the controller's grip frame -> in hand h's own frame (its grip, unmirrored: what the arms are given)
+static Vec3 ctlToHand(const App& a, int h, const Vec3& p) {
+    const Vec3 q = mulPoint(ctlInHand(a, h), p);
+    return {h == 0 ? -q.x : q.x, q.y, q.z};
+}
+// astrobleem's hand in gm: the right hand made in the WebXR model's grip frame, set on the headset's model (ctlFit
+// undone), the left one mirrored
+static Mat4 ctlPosedIn(const App& a, int h) {
+    Mat4 m = ctlInHand(a, h) * avatar::affineInverse(a.ctlFix[h & 1]);
+    if (h == 0) {
+        Mat4 mx = Mat4::identity();
+        mx.m[0] = -1;
+        m = m * mx;
+    }
+    return m;
+}
+// the forearm's end in hand h's own grip frame: in the posed hand, 2 cm on from its wrist joint along the forearm, as
+// THE LIVE HAND's (the owner's LIVEHAND line, 2026-12-02 14:19 on MOJO, moved into the stand-in's frame by ctlFit); in
+// our glove, the lancer's wrist ring moved with it
+static Vec3 ctlWrist(const App& a, int h) {
+    Vec3 p;
+    if (a.ctlPosedHand.valid()) {
+        p = mulPoint(ctlPosedIn(a, h), {0.0286f, 0.0738f, 0.0881f});
+    } else {
+        p = mulPoint(ctlGloveIn(a, h), {0.004f, -0.042f, 0.105f});
+    }
+    return {h == 0 ? -p.x : p.x, p.y, p.z};
+}
+// astrobleem's hand for a headset's controller (its model's name): the Touch Plus's, the one fitted (ctlFit)
+static void ctlPosedHandFor(App& a, const std::string& name) {
+    if (a.ctlPosedHand.valid() || name.find("Touch Plus Controller") == std::string::npos) return;
+    a.ctlKey = "quest3";
+    if (a.gfx.loadModel("hand_quest3", a.ctlPosedHand)) LOGI("controller hand: hand_quest3 (the owner's grip)");
+    else LOGW("controller hand: hand_quest3 missing (the glove)");
+}
+
+// THE KNUCKLE SHIELD (the owner, 2026-12-02: "the visual placement of the guard is in the middle of my hand. It feels
+// right but looks wrong, can you visually place a knuckle shield curved along the front while maintaining that same hit
+// box?"): the CONTROLLER gauntlet's knuckle glass, a curved glass plate 7 mm clear of the closed fingers' front, in the
+// controller's grip frame (the right hand's; the left drawn mirrored), in place of the glass that showed the bumper's
+// box round the middle of the hand. Drawn only: the bumper (Tunables::knuckleOffset, knuckleHalf) is where it was.
+// Its frame from the headset's own pose of a hand on the Touch Plus (LIVEHAND: the owner's, on MOJO and astrobleem's,
+// the palm and middle finger the same on both): d along the punch, from the wrist to the middle knuckle; a1 along the
+// knuckles toward the index; a2 = d x a1, across them, toward the knuckles from the middle joints. The fingers'
+// front-most skin (astrobleem's posed hand, which lies within 3-8 mm of her joints) is 8.3 cm along d from the grip.
+// EVERY GAUNTLET'S (the owner, 2026-12-02, of the CONTROLLER's: "Especially the visual knuckle guard locations compared
+// to the hit box, that needs to be a fix for all the gauntlets also"): the plate and grapple gauntlets' the same glass
+// over the front of their fists (makeKnuckleShields)
+struct ShieldShape {
+    Vec3 d, a1;           // along the punch (its outside faces this way); along the knuckles (a2 = d x a1: across them)
+    float inner;          // its inside along d at its middle
+    float u0, v0;         // its middle: along the knuckles, across them
+    float U, V;           // half its length and width
+    float Ru, Rv;         // how it curves back round the fist, along and across
+};
+static void makeShield(App& a, Model& out, const ShieldShape& s, const char* name) {
+    const Vec3 d = normalize(s.d), a1 = normalize(s.a1), a2 = cross(d, a1);
+    const float inner = s.inner, th = 0.003f;           // (its thickness)
+    const float u0 = s.u0, v0 = s.v0;
+    const float U = s.U, V = s.V, rc = 0.018f;          // (its corners' radius)
+    const float Ru = s.Ru, Rv = s.Rv;
+    struct Vx { float p[3], n[3], uv[4]; uint8_t c[4]; };
+    static_assert(sizeof(Vx) == 44, "the model's vertex");
+    auto sag = [&](float u, float v, float& su, float& sv) {   // how far back from its middle, and its slopes
+        const float du = u - u0, dv = v - v0, qu = std::sqrt(Ru * Ru - du * du), qv = std::sqrt(Rv * Rv - dv * dv);
+        su = du / qu;
+        sv = dv / qv;
+        return (Ru - qu) + (Rv - qv);
+    };
+    std::vector<Vx> vs;
+    std::vector<uint32_t> ix;
+    auto put = [&](const Vec3& p, const Vec3& nn) {
+        Vx x{};
+        x.p[0] = p.x; x.p[1] = p.y; x.p[2] = p.z;
+        x.n[0] = nn.x; x.n[1] = nn.y; x.n[2] = nn.z;
+        x.c[0] = x.c[1] = x.c[2] = x.c[3] = 255;
+        vs.push_back(x);
+        return (uint32_t)vs.size() - 1;
+    };
+    auto tri = [&](uint32_t i0, uint32_t i1, uint32_t i2) {   // (wound to face along its vertices' normals)
+        const Vec3 p0{vs[i0].p[0], vs[i0].p[1], vs[i0].p[2]}, p1{vs[i1].p[0], vs[i1].p[1], vs[i1].p[2]},
+            p2{vs[i2].p[0], vs[i2].p[1], vs[i2].p[2]};
+        const Vec3 nn{vs[i0].n[0] + vs[i1].n[0] + vs[i2].n[0], vs[i0].n[1] + vs[i1].n[1] + vs[i2].n[1],
+                      vs[i0].n[2] + vs[i1].n[2] + vs[i2].n[2]};
+        if (dot(cross(p1 - p0, p2 - p0), nn) >= 0.f) ix.insert(ix.end(), {i0, i1, i2});
+        else ix.insert(ix.end(), {i0, i2, i1});
+    };
+    // its outline: a rounded rectangle about its middle (u, v), each corner's quarter circle and each side in steps
+    std::vector<float> ou, ov;
+    const int arcN = 8, sideN = 4;
+    const float cxs[4] = {1, -1, -1, 1}, cys[4] = {1, 1, -1, -1};
+    for (int k = 0; k < 4; ++k) {
+        const float ccx = cxs[k] * (U - rc), ccy = cys[k] * (V - rc);
+        for (int i = 0; i < arcN; ++i) {
+            const float t = (k + float(i) / arcN) * kPi * 0.5f;
+            ou.push_back(ccx + rc * std::cos(t));
+            ov.push_back(ccy + rc * std::sin(t));
+        }
+        const int k2 = (k + 1) & 3;   // (the side on to the next corner's arc)
+        const float t2 = (k + 1) * kPi * 0.5f;
+        const float su0 = ccx + rc * std::cos(t2), sv0 = ccy + rc * std::sin(t2);
+        const float eu = cxs[k2] * (U - rc) + rc * std::cos(t2), ev = cys[k2] * (V - rc) + rc * std::sin(t2);
+        for (int i = 0; i < sideN; ++i) {
+            ou.push_back(su0 + (eu - su0) * float(i) / sideN);
+            ov.push_back(sv0 + (ev - sv0) * float(i) / sideN);
+        }
+    }
+    const int M = (int)ou.size(), K = 8;
+    auto at = [&](float u, float v, float off, Vec3& nn) {
+        float su, sv;
+        const float h = inner + off - sag(u, v, su, sv);
+        nn = normalize(d + a1 * su + a2 * sv);
+        return a1 * u + a2 * v + d * h;
+    };
+    for (int side = 0; side < 2; ++side) {   // its outside (along d), then its inside
+        const float off = side ? 0.f : th, sg = side ? -1.f : 1.f;
+        Vec3 nn;
+        const Vec3 pc = at(u0, v0, off, nn);
+        const uint32_t c0 = put(pc, nn * sg);
+        std::vector<uint32_t> prev(M, c0), cur(M);
+        for (int r = 1; r <= K; ++r) {
+            const float f = float(r) / K;
+            for (int i = 0; i < M; ++i) {
+                const Vec3 p = at(u0 + f * ou[i], v0 + f * ov[i], off, nn);
+                cur[i] = put(p, nn * sg);
+            }
+            for (int i = 0; i < M; ++i) {
+                const int j = (i + 1) % M;
+                if (r == 1) tri(c0, cur[i], cur[j]);
+                else { tri(prev[i], cur[i], cur[j]); tri(prev[i], cur[j], prev[j]); }
+            }
+            prev = cur;
+        }
+    }
+    for (int i = 0; i < M; ++i) {   // its edge, all round
+        const int j = (i + 1) % M;
+        Vec3 n0, n1;
+        const Vec3 o0 = normalize(a1 * ou[i] + a2 * ov[i]), o1 = normalize(a1 * ou[j] + a2 * ov[j]);
+        const uint32_t q0 = put(at(u0 + ou[i], v0 + ov[i], th, n0), o0), q1 = put(at(u0 + ou[j], v0 + ov[j], th, n1), o1);
+        const uint32_t q2 = put(at(u0 + ou[j], v0 + ov[j], 0.f, n1), o1), q3 = put(at(u0 + ou[i], v0 + ov[i], 0.f, n0), o0);
+        tri(q0, q1, q2);
+        tri(q0, q2, q3);
+    }
+    std::vector<Material> mats = {a.knuckle.mats[0]};
+    mats[0].flags &= ~MAT_TWOSIDED;   // (a closed plate: its inside is its own)
+    const std::vector<Section> secs = {Section{0, (uint32_t)ix.size(), 0}};
+    a.gfx.createModel(out, vs.data(), (uint32_t)vs.size(), false, ix.data(), (uint32_t)ix.size(), secs, mats, name);
+}
+// the plate and grapple gauntlets' knuckle shield: their six fists (gauntlet_K_hand, and K_fist for the grapples, as
+// drawGauntlet draws them at fistPose) share one front, their knuckles 3.4 to 3.7 cm out from the grip along -Z, on the
+// bumper's front face (KNUCKLES ON THE FIST, 2026-11-17), the knuckles' row along grip Y (the index's end up) and
+// across them along X. The glass over it, in the right hand's grip frame (the left drawn mirrored): fitted to the six
+// meshes, its inside 3 mm clear of the nearest armour (GRAPPLER's and TITAN's knuckle spikes, at the little finger's
+// end), 6 to 9 mm in front of the knuckles; as wide as the CONTROLLER's, a little less tall, curving back a little less
+constexpr float kPlateShieldInner = 0.0425f;
+// THE LANCER (the CONTROLLER drawn without the headset's controller model: on the PC, or a headset that gives none): its
+// fingers' front 7.25 cm along the CONTROLLER shield's d, so that shield drawn 1.05 cm back, 7 mm clear of them
+constexpr float kLancerShieldBack = 0.0105f;
+static const Vec3 kCtlShieldD{0.226f, -0.884f, -0.410f};
+static void makeKnuckleShields(App& a) {
+    if (!a.knuckle.valid() || a.knuckle.mats.empty()) return;
+    makeShield(a, a.ctlShield, {kCtlShieldD, {-0.170f, 0.378f, -0.910f}, 0.083f + 0.007f, 0.000f, 0.008f, 0.046f, 0.044f, 0.075f, 0.050f},
+               "knuckle shield");
+    makeShield(a, a.plateShield, {{0, 0, -1}, {0, 1, 0}, kPlateShieldInner, -0.006f, 0.000f, 0.046f, 0.042f, 0.085f, 0.065f},
+               "plate knuckle shield");
+}
 // SHIELD SIZE: the plate grown in its own width and height (shield space: x and z), as it plays
 static Mat4 shieldSizeM(const Game& g) { const float s = g.tun.shieldScale(); return Mat4::fromPose({Quat{}, {0, 0, 0}}, {s, 1.f, s}); }
 constexpr float kStrikeRingModel = 0.75f;   // strikezone.mdl: a disc of this radius (m), drawn scaled to the strike's own
@@ -1712,6 +2233,8 @@ static void loadSwing(App& a, const char* model) {
             if (rig.chains.size() >= 6) { LOGW("%s.swing: too many chains", model); return; }
             App::SwingChain c;
             c.k = x; c.c = y; c.follow = z; c.limitCos = std::cos(deg2rad(w)); c.bone0 = next;
+            float r = 1.f;   // (a fifth number: its hair's reach past the chain's end, kept out of the body too)
+            if (std::sscanf(ln.c_str(), "chain %*f %*f %*f %*f %f", &r) == 1) c.reach = std::max(1.f, std::min(3.f, r));
             rig.chains.push_back(c);
         } else if (std::sscanf(ln.c_str(), "%f %f %f", &x, &y, &z) == 3 && !rig.chains.empty()) {
             App::SwingChain& c = rig.chains.back();
@@ -1732,6 +2255,36 @@ static void loadSwing(App& a, const char* model) {
 // <gauntlet_K>.hinge (tools/build_open_assets.py write_hinge): 'finger k  pivot  rest  open' (the hinge point, a
 // direction off it at rest and opened all the way, the grip frame the fist is drawn in) for the four fingers and
 // the thumb, then 'emit  point  forward' (the plasma emitter). All five fingers and the emitter, or none of it
+// THE CONTROLLER IN YOUR HAND: the glove's fingers and their joints (ctlhand.rig: tools/build_open_assets.py)
+static void loadCtlFingers(App& a) {
+    int got = 0;
+    for (int f = 0; f < 5; ++f) {
+        char gn[16];
+        std::snprintf(gn, sizeof gn, "ctlhand_f%d", f);
+        if (a.gfx.loadModel(gn, a.ctlFinger[f]) && a.ctlFinger[f].skinned) got |= 1 << f;
+    }
+    std::vector<uint8_t> raw;
+    if (got != 31 || !assetRead("ctlhand.rig", raw)) { LOGW("ctlhand: its fingers or ctlhand.rig missing"); return; }
+    const std::string txt(raw.begin(), raw.end());
+    int rig = 0;
+    for (size_t i = 0; i < txt.size();) {
+        size_t e = txt.find('\n', i);
+        if (e == std::string::npos) e = txt.size();
+        const std::string ln = txt.substr(i, e - i);
+        i = e + 1;
+        int f;
+        float v[15];
+        if (std::sscanf(ln.c_str(), "finger %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f", &f, v, v + 1, v + 2, v + 3, v + 4,
+                        v + 5, v + 6, v + 7, v + 8, v + 9, v + 10, v + 11, v + 12, v + 13, v + 14) == 16 && f >= 0 && f < 5) {
+            for (int k = 0; k < 4; ++k) a.ctlFingerRig[f].joint[k] = {v[k * 3], v[k * 3 + 1], v[k * 3 + 2]};
+            a.ctlFingerRig[f].axis = normalize(Vec3{v[12], v[13], v[14]});
+            rig |= 1 << f;
+        }
+    }
+    a.ctlFingersOk = rig == 31;
+    if (!a.ctlFingersOk) LOGW("ctlhand.rig: incomplete, the glove's fingers are not drawn");
+}
+
 static void loadHinge(App& a, int k) {
     std::vector<uint8_t> raw;
     char name[32];
@@ -1801,6 +2354,8 @@ static void loadSwish(App& a, const char* model) {
     a.swishShapes[model] = s;
 }
 
+static bool liveSkinReady(App& a, int h);
+static void setRoundWrist(App& a, int h);
 static bool initContent(App& a) {
     const double loadStart = nowSeconds();   // (the log says how long loading took: compressed assets, 2026-10-18)
     if (!a.gfx.init()) return false;
@@ -1811,16 +2366,48 @@ static bool initContent(App& a) {
     a.gfx.loadModel("spawner", a.spawner);
     a.gfx.loadModel("shield", a.shield);
     a.gfx.loadModel("lancer", a.lancer);
+    a.gfx.loadModel("ctlhand", a.ctlHand);
+    loadCtlFingers(a);
+    for (int h = 0; h < 2 && !g_ctlGlb.empty(); ++h) {   // (THE CONTROLLER IN YOUR HAND: a stand-in, for pictures)
+        const std::string path = g_ctlGlb + (h ? "_right.glb" : "_left.glb");
+        std::vector<uint8_t> glb;
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            uint8_t buf[65536];
+            for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) glb.insert(glb.end(), buf, buf + n);
+            fclose(f);
+        }
+        std::string err;
+        if (glb.empty() ||
+            !gltfToModel(a.gfx, glb.data(), glb.size(), a.ctlModel[h], h ? "controller right" : "controller left", &err, &a.ctlRig[h]))
+            LOGW("controller model %s: not loaded (%s)", path.c_str(), glb.empty() ? "no file" : err.c_str());
+        else {
+            a.ctlFix[h] = ctlFit(g_ctlGlb, h);   // (a copy of the headset's: named as it is, e.g. "...Touch Plus Controller")
+            ctlPosedHandFor(a, g_ctlGlb);
+            avatar::setControllerWrist(h, ctlWrist(a, h));
+        }
+    }
     a.gfx.loadModel("knuckleguard", a.knuckle);
+    makeKnuckleShields(a);
     for (int k = 0; k < 3; ++k) { char gn[16]; snprintf(gn, sizeof gn, "gauntlet_%d", k); a.gfx.loadModel(gn, a.gauntlets[k]); }
     for (int k = 0; k < avatar::kGauntletStyles; ++k) {   // optional (the open asset set has them)
         if (!avatar::plateGauntlet(k)) continue;
         char gn[24];
         snprintf(gn, sizeof gn, "gauntlet_%d_hand", k); a.gfx.loadModel(gn, a.gauntletHand[k]);
         snprintf(gn, sizeof gn, "gauntlet_%d_cuff", k); a.gfx.loadModel(gn, a.gauntletCuff[k]);
+        for (int s = 0; s < 4; ++s) {   // (round the controller: where the asset set has them)
+            char ln[40];
+            snprintf(ln, sizeof ln, "gauntlet_%d_live_%s_%c", k, s & 2 ? "right" : "left", s & 1 ? 'b' : 'a');
+            if (assetExists(std::string(ln) + ".mdl")) a.gfx.loadModel(ln, a.liveArmour[k][s >> 1][s & 1]);
+        }
         if (!avatar::grappleGauntlet(k)) continue;
         for (int f = 0; f < 5; ++f) { snprintf(gn, sizeof gn, "gauntlet_%d_f%d", k, f); a.gfx.loadModel(gn, a.gauntletFinger[k][f]); }
         loadHinge(a, k);
+    }
+    for (int h = 0; h < 2; ++h) {   // (round the controller: the hand they are made on, and where the arm meets it)
+        bool any = false;
+        for (int k = 0; k < avatar::kGauntletStyles; ++k) any |= a.liveArmour[k][h][0].valid();
+        if (any) liveSkinReady(a, h);
+        setRoundWrist(a, h);
     }
     a.gfx.loadModel("grapple_beam", a.grappleBeam);
     a.gfx.loadModel("grapple_flare", a.grappleFlare);
@@ -1856,14 +2443,15 @@ static bool initContent(App& a) {
                 snprintf(n, sizeof n, "av_top_%d_%c", k, bk); part(n); loadSwish(a, n);
             }
             snprintf(n, sizeof n, "av_top_%de_%c", avatar::kSuitDress, bk); part(n); loadSwing(a, n);   // (its earrings)
-            for (int s : {avatar::kSuitQipao, avatar::kSuitPoodle}) {   // (their country versions: build_country_kits.py)
+            snprintf(n, sizeof n, "av_top_%ds_%c", avatar::kSuitTuxedo, bk); part(n);   // (the TUXEDO without its coat skirt)
+            for (int s : {avatar::kSuitQipao, avatar::kSuitPoodle, avatar::kSuitHoplite, avatar::kSuitHopliteCloak}) {   // (their country versions: build_country_kits.py, import_hoplite.py)
                 snprintf(n, sizeof n, "av_top_%dc_%c", s, bk); part(n); loadSwish(a, n);
             }
             for (int s : {14, 15, avatar::kSuitTuxedo})   // VECTOR and NIGHTFORGE: their own LOWER BODY 1-4; the TUXEDO: 1-6
                 for (int k = 1; k <= 6; ++k)
                     if (avatar::ownLower(s, k)) { snprintf(n, sizeof n, "av_sbottom_%d_%d_%c", s, k, bk); part(n); if (k >= 5) loadSwish(a, n); }
             for (int k = 10; k < 14; ++k) { snprintf(n, sizeof n, "av_tpulse_%d_%c", k, bk); part(n); }   // the moving pulses
-            for (int k = 1; k <= 6; ++k) { snprintf(n, sizeof n, "av_bottom_%d_%c", k, bk); part(n); if (k >= 5) loadSwish(a, n); }
+            for (int k = 1; k < avatar::fieldCount(avatar::F_LOWER); ++k) { snprintf(n, sizeof n, "av_bottom_%d_%c", k, bk); part(n); loadSwish(a, n); }
             // head parts fitted to this body's head (tools/blender/make_avatar.py --head)
             const int bi = bk == 'f' ? 1 : 0;
             for (int k = 1; k < avatar::fieldCount(avatar::F_HAIR); ++k) { snprintf(n, sizeof n, "av_hair_%d_%c", k, bk); part(n); loadSwing(a, n); }
@@ -1872,6 +2460,11 @@ static bool initContent(App& a) {
             for (int k = 1; k < avatar::fieldCount(avatar::F_HEADGEAR) && k < App::kGearMaps; ++k) {
                 snprintf(n, sizeof n, "av_gear_%d_%c", k, bk); part(n); loadTuck(n, a.tuckGear[bi][k]);
             }
+            snprintf(n, sizeof n, "av_gear_%da_%c", avatar::kGearScarab, bk); part(n); loadSwing(a, n);   // (SCARAB's antennae)
+            snprintf(n, sizeof n, "av_gear_%da_%c", avatar::kGearHoplite, bk); part(n); loadSwing(a, n);  // (the HOPLITE HELM's horsehair)
+            snprintf(n, sizeof n, "av_gear_%dc_%c", avatar::kGearHoplite, bk); part(n);                     // (and with a country: the helm,
+            snprintf(n, sizeof n, "av_gear_%dac_%c", avatar::kGearHoplite, bk); part(n); loadSwing(a, n); // its horsehair)
+            snprintf(n, sizeof n, "av_bottom_%dc_%c", avatar::kLowerHoplite, bk); part(n); loadSwish(a, n);  // (the HOPLITE SKIRT's)
             for (int k = 1; k < avatar::fieldCount(avatar::F_MASK); ++k) {
                 snprintf(n, sizeof n, "av_mask_%d_%c", k, bk); part(n); if (k == 4) loadSwing(a, n);
             }
@@ -1921,7 +2514,7 @@ static bool initContent(App& a) {
         auto jobs = std::make_shared<std::vector<Job>>();
         auto add = [&](const std::string& name, int k, int part, int sides) {
             std::vector<uint8_t> d;
-            if (assetRead(name + ".mdl", d)) jobs->push_back({std::move(d), k, part, sides});
+            if (assetRead(name + ".mdl", d) && unpackModel(d)) jobs->push_back({std::move(d), k, part, sides});   // (a slim one expanded)
         };
         for (int k = 0; k < avatar::kGauntletStyles; ++k) {
             if (!avatar::plateGauntlet(k)) continue;
@@ -1973,7 +2566,7 @@ static void updateBuilder(App& a, PlayerInput& in);
 
 // ------------------------------------------------------------------ bug reports
 static const char* kBugCats[6] = {"GAMEPLAY", "MULTIPLAYER", "AVATAR / OUTFIT", "MENUS / TEXT", "GRAPHICS", "OTHER"};
-static const char* kAppVersion = "0.3.27";   // (0.3.20: the Meta competition build)
+static const char* kAppVersion = "0.3.28";   // (0.3.20: the Meta competition build)
 // A scrolling texture's offset, kept in [0, 1) (the textures repeat, so it looks the same). The headset's fragment
 // shader works at medium precision (16-bit floats): an offset that grows with the time played lost its fractions after
 // some minutes, and the ball's and fireballs' plasma broke into big square blocks (a tester's report, 2026-11-02).
@@ -2076,20 +2669,35 @@ static void logGraphics(const App& a) {
 // (VrApi App=, over ADB) tells what it cost. Started by a file gpu_profile in the game's files folder (adb push; players
 // have none): 4 s of everything, then 6 s without the next part, round them all once; the log says each (gpuprof:);
 // the file is renamed gpu_profile.done (push it again for another round). (2026-11-21, the start screen: 70 fps at the
-// title menu on astrobleem's Quest 3; the menu panel and the title's avatar are parts of their own)
+// title menu on astrobleem's Quest 3; the menu panel and the title's avatar are parts of their own.) A file saying
+// "builder" waits for the avatar builder to open, and stops if it closes (2026-12-02: the builder open in a match ran
+// 65-70 a second on MOJO, as in 0.3.22); each step's own frame rate in the log, from its second second on, so the
+// profile needs no cable (the headset keeps only ~15 s of its own log)
 enum { PROF_NONE, PROF_REFLECT, PROF_ACCENTS, PROF_FLOOR, PROF_ENV, PROF_ARENA, PROF_GLOWS, PROF_CROWD, PROF_JUMBO, PROF_PLAYERS,
        PROF_BALLS, PROF_FX, PROF_REST, PROF_MENU, PROF_SHOWCASE,
        PROF_REFL_PLAYERS, PROF_ZONES, PROF_BACKHEX,   // (0.3.27: the players in the floor, the frosted strike zones, the back walls' hex)
        PROF_MIRROR, PROF_BPANELS,   // (0.3.27: the avatar builder's mirror, your reflection in it, and its two panels)
+       PROF_CHARLIGHT,              // (0.3.28: the players lit as in 0.3.27, not by charLight: what the new lighting costs)
+       PROF_MIRRORFULL,             // (0.3.28: the builder's mirror's figure at full detail, as in 0.3.27, where it is light)
+       PROF_SHOWCASEFULL,           // (0.3.28: the title's figure's lower body at full detail, as before: what the lighter one saves)
        PROF_COUNT };
 static const char* const kProfName[PROF_COUNT] = {"", "floor reflections", "team accents", "floor", "stadium", "arena glass",
                                                    "glow layers", "crowd", "jumbotron", "players", "balls", "effects",
                                                    "lobby and training", "menu", "title avatar", "players in the floor",
-                                                   "frosted strike zones", "back walls' hex", "builder's mirror", "builder's panels"};
+                                                   "frosted strike zones", "back walls' hex", "builder's mirror", "builder's panels",
+                                                   "character lighting (as 0.3.27)", "mirror's figure light (as 0.3.27: full)",
+                                                   "title avatar's lower body light (as before: full)"};
+// (in front of where you look now, a little low: it stays there, so it is read without chasing your head)
+static void profNoteHere(App& a, const char* s) {
+    a.profNote = s;
+    a.profNoteAt = {a.viewHead.q, a.viewHead.p + a.viewHead.q.rotate({0, -0.22f, -1.4f})};
+}
 static void gpuProfile(App& a, double t) {
     const char* const* kName = kProfName;
-    static double checkAt = 0, stepAt = 0;
-    static int step = -1;
+    static double checkAt = 0, stepAt = 0, doneAt = 0;
+    static int step = -1, frames = 0;
+    static bool builderOnly = false;
+    if (doneAt > 0 && t - doneAt > 12.0) { a.profNote.clear(); doneAt = 0; }   // (DONE shown 12 s)
     if (step < 0) {
         if (t < checkAt) return;
         checkAt = t + 2.0;
@@ -2098,23 +2706,62 @@ static void gpuProfile(App& a, double t) {
         const std::string f = std::string(dir) + "/gpu_profile";
         FILE* fp = fopen(f.c_str(), "rb");
         if (!fp) return;
+        char want[16] = {};
+        const size_t got = fread(want, 1, sizeof want - 1, fp);
         fclose(fp);
-        std::remove((f + ".done").c_str());
-        std::rename(f.c_str(), (f + ".done").c_str());
+        builderOnly = got >= 7 && std::strncmp(want, "builder", 7) == 0;
+        if (builderOnly && !a.builderOpen) return;   // (kept until the builder opens)
+        // (the builder's kept until its profile is done: opened a moment at the title and closed again, it had been
+        // used up before the builder was opened in the match, 2026-12-02)
+        if (!builderOnly) {
+            std::remove((f + ".done").c_str());
+            std::rename(f.c_str(), (f + ".done").c_str());
+        }
         step = 0;
         stepAt = t;
+        frames = 0;
+        doneAt = 0;
         a.profiling = true;
-        LOGI("gpuprof: start, all drawn");
+        profNoteHere(a, "GPU PROFILE: HOLD STILL");
+        a.audio.play("oa_RoundStart", 0.7f);
+        LOGI("gpuprof: start%s, all drawn", builderOnly ? " (the avatar builder open)" : "");
     }
+    if (builderOnly && !a.builderOpen) {
+        a.profSkip = 0;
+        step = -1;
+        a.profiling = false;
+        profNoteHere(a, "GPU PROFILE STOPPED: THE BUILDER CLOSED");
+        doneAt = t;
+        LOGI("gpuprof: stopped (the avatar builder closed; again from the start when it opens)");
+        return;
+    }
+    {   // the seconds left: each part 4 s with everything, then 6 s without it
+        const double left = (PROF_COUNT - 1) * 10.0 - (step / 2) * 10.0 - ((step & 1) ? 4.0 : 0.0) - (t - stepAt);
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "GPU PROFILE: HOLD STILL - %d S LEFT", std::max(1, (int)std::ceil(left)));
+        a.profNote = buf;
+    }
+    if (t - stepAt >= 1.0) ++frames;   // (the step's own frames, from its second second: the part's change settled)
     const bool without = (step & 1) != 0;   // (even steps: everything; odd: part step / 2 + 1 left out)
     if (t - stepAt >= (without ? 6.0 : 4.0)) {
+        LOGI("gpuprof:   %.1f fps", frames / std::max(0.5, t - stepAt - 1.0));
         ++step;
         stepAt = t;
+        frames = 0;
         const int part = step / 2 + 1;
         if (part >= PROF_COUNT) {
             a.profSkip = 0;
             step = -1;
             a.profiling = false;
+            if (builderOnly)
+                if (const char* dir = dataDir(a)) {
+                    const std::string f = std::string(dir) + "/gpu_profile";
+                    std::remove((f + ".done").c_str());
+                    std::rename(f.c_str(), (f + ".done").c_str());
+                }
+            profNoteHere(a, "GPU PROFILE DONE - THANK YOU");
+            a.audio.play("oa_MatchEndWin", 0.8f);
+            doneAt = t;
             LOGI("gpuprof: done");
             return;
         }
@@ -2352,7 +2999,7 @@ static std::string bugReportText(App& a, const char* title = "Project Arena bug 
     r += b;
     const AvatarDesc& d = a.myAvatar;
     snprintf(b, sizeof b, "avatar: body %d suit %d build %d lower %d hair %d gear %d visor %d mask %d facial hair %d gauntlet %d kit %d\n",
-             d.body, d.suit, d.build, d.lower, d.hair, d.headgear, d.visor, d.mask, avatar::facialHairOf(d), d.gauntlet,
+             d.body, d.suit, d.build, d.lower, d.hair, d.headgear, d.visor, avatar::maskOf(d), avatar::facialHairOf(d), d.gauntlet,
              avatar::ownKit(d) ? 1 : 0);
     r += b;
     snprintf(b, sizeof b, "settings: volume %d, pointer %s, voice %d, fx %d, bot fill %d\n", a.volume, a.pointerHand ? "right" : "left",
@@ -2513,6 +3160,9 @@ static float getFloat(App& a, XrAction act, XrPath sub) {
 static const float kLobbyFloor = 2.5f;
 static const Vec3 kLobbySpot = {0, kLobbyFloor, 5.2f};
 static bool inLobby(const App& a) { return a.lobby && !a.spectating && a.net.mode() == Net::Mode::Offline; }
+// IN A ROOM (0.3.28, the owner, 2026-11-29: a name changed in someone's room never reached its scoreboard, which
+// learns it once, as you join): CHANGE NAME and CUSTOMIZE AVATAR wait until you leave the room (hosting it too)
+static bool inRoomNow(const App& a) { return a.net.mode() == Net::Mode::Host || a.net.mode() == Net::Mode::Client; }
 static float floorHere(const App& a) { return inLobby(a) ? kLobbyFloor : 0.f; }
 // TRAINING's own pages beside the court (a lesson's card and its result): no side menu, the court and the coach in view
 static float trainColX(int track) { return -0.325f + 0.325f * track; }   // the lessons page: a column a track
@@ -2534,7 +3184,7 @@ static bool studioVoteLit(const App& a, uint32_t ip) {   // UP (ip bit 8) or DOW
 }
 static bool otherPage(const App& a) {   // a page other than TRAINING's is open
     return a.titleOpen || a.settingsOpen || a.statsOpen || a.helpOpen || a.bugOpen || a.reportOpen || a.rulesOpen || a.xpOpen ||
-           a.statsNoticeOpen || a.movePlayersOpen || a.updateOpen || a.ownFail;
+           a.statsNoticeOpen || a.movePlayersOpen || a.updateOpen || a.ownFail || a.replaysOpen;
 }
 static bool trainSide(const App& a) {
     using training::Phase;
@@ -2602,11 +3252,29 @@ static Pose waitStand(const App& a, int spot) {
     if (a.waitView > 0 && (a.net.localWaiting() || a.shotQueue >= 0)) return waitViewFloor(a, a.waitView);
     return {yawToward(holdingFwd(a, spot)), holdingPose(a, spot).p};
 }
-// what the room is sent while you watch from a view: your head and hands moved from the view to your spot
+// FIREBALL BLITZ, knocked out: in the dugout (or watching from one of its views) until the next match
+static bool inDugout(const App& a) {
+    const Game& g = a.game;
+    const int L = a.net.localIndex();
+    return g.octagon() && !a.spectating && !a.viewing && !a.net.localWaiting() && L >= 0 && L < kMaxPlayers && !g.alive(L) &&
+           ((g.startMask >> L) & 1) && g.match != MatchState::WaitingForPlayers;
+}
+static Pose dugoutSpot(const App& a) {   // your place in the dugout: its floor point and the way it faces
+    const Pose d = holdingPose(a, 4 + (a.net.localIndex() & 3));
+    return {yawToward(d.q.rotate({0, 0, -1})), d.p};
+}
+static Pose dugoutStand(const App& a) { return a.outView > 0 ? waitViewFloor(a, a.outView) : dugoutSpot(a); }
+// what the room is sent while you watch from a view: your head and hands moved from the view to your spot (the dugout's
+// views: to your place in the dugout, so everyone sees you there, as before)
 static PlayerInput waitSent(const App& a, const PlayerInput& in) {
-    if (a.waitView <= 0 || !a.net.localWaiting()) return in;
-    const Pose from = waitViewFloor(a, a.waitView);
-    const Pose to{yawToward(holdingFwd(a, a.net.localSpot())), holdingPose(a, a.net.localSpot()).p};
+    Pose from, to;
+    if (a.waitView > 0 && a.net.localWaiting()) {
+        from = waitViewFloor(a, a.waitView);
+        to = {yawToward(holdingFwd(a, a.net.localSpot())), holdingPose(a, a.net.localSpot()).p};
+    } else if (a.outView > 0 && inDugout(a)) {
+        from = waitViewFloor(a, a.outView);
+        to = dugoutSpot(a);
+    } else return in;
     const Quat turn = to.q * from.q.conj();
     auto move = [&](Pose& x) { x = {turn * x.q, to.p + turn.rotate(x.p - from.p)}; };
     PlayerInput out = in;
@@ -2723,7 +3391,7 @@ static void viewTarget(const App& a, int local, Vec3& pos, Vec3& fwd) {
         fwd = local == 0 ? Vec3{1, 0, 0} : Vec3{-1, 0, 0};
     } else if (a.game.octagon() && !a.game.alive(local) && ((a.game.startMask >> local) & 1) &&
                a.game.match != MatchState::WaitingForPlayers) {   // FIREBALL BLITZ, knocked out: the dugout (owner, 2026-11-02)
-        const Pose d = holdingPose(a, 4 + (local & 3));
+        const Pose d = local == a.net.localIndex() ? dugoutStand(a) : Pose{holdingPose(a, 4 + (local & 3))};   // (or its view)
         pos = d.p;
         fwd = d.q.rotate({0, 0, -1});
     } else {
@@ -2733,6 +3401,12 @@ static void viewTarget(const App& a, int local, Vec3& pos, Vec3& fwd) {
 }
 
 static void saveWarps(App& a);
+
+static void cycleOutView(App& a) {   // THE DUGOUT'S VIEWS: the next one (YOUR SPOT, the two sides, HIGH ABOVE)
+    a.outView = (a.outView + 1) % kWaitViews;
+    a.net.noticeLocal((std::string("VIEW: ") + (a.outView ? waitViewName(a, a.outView) : "THE DUGOUT")).c_str());
+    LOGI("dugout: view %d (%s)", a.outView, a.outView ? waitViewName(a, a.outView) : "THE DUGOUT");
+}
 
 // Place the viewer's head at `target` (arena space, facing target's forward) by moving the tracking origin.
 static void placeHead(App& a, const Pose& headTrack, const Pose& target) {
@@ -2927,6 +3601,7 @@ static void ownershipFailed(App& a, const PlayerInput& in) {
     if (a.tuneOpen) closeTuning(a);
     a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.xpOpen = a.bugOpen = a.reportOpen = a.rulesOpen =
         a.helpOpen = a.movePlayersOpen = a.updateOpen = a.statsOpen = a.statsNoticeOpen = a.nameEdit = a.startTitle = false;
+    a.replaysOpen = a.myReplaysOpen = false;
     a.ownFail = true;
     a.ownFailAt = nowSeconds();
     a.quitArmed = true;   // (QUIT GAME: one press)
@@ -3028,6 +3703,13 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
             a.waitedAway = false;
         }
     }
+    {   // THE DUGOUT'S VIEWS: READY's button too, while the match plays
+        const bool out = inDugout(a);
+        const bool rd = out && controls::held(bm, controls::J_READY, a.ctlKind, a.btnDown);
+        if (rd && !a.prevOutReady && !a.menuOpen && a.game.match == MatchState::InProgress) cycleOutView(a);
+        a.prevOutReady = rd;
+        if (!out) a.outView = 0;
+    }
     if (local != g_lastLocal) { a.recentered = false; g_lastLocal = local; }
     {   // moving between playing / the hub / watching a match re-places the viewer
         uint32_t key = a.spectating ? (a.watchIp ? a.watchIp : 1u) : a.net.localWaiting() ? 10u + (uint32_t)a.net.localSpot() + 100u * (uint32_t)a.waitView
@@ -3123,6 +3805,7 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         a.replaceBuilder = false;
         if (a.builderOpen) { placeBuilder(a, in.head); LOGI("avatar builder: placed again (recentered)"); }
     }
+    ++a.liveFrame;   // (THE LIVE HAND: posed again at this frame's first draw)
     for (int h = 0; h < 2; ++h) {
         XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
         XrSpaceVelocity vel{XR_TYPE_SPACE_VELOCITY};
@@ -3130,6 +3813,7 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         xrLocateSpace(a.handSpace[h], a.appSpace, t, &loc);
         in.hand[h].tracked = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
         in.hand[h].grip = a.trackToWorld * fromXr(loc.pose);
+        const Pose trueGrip = in.hand[h].grip;   // (where the controller really is: THE LIVE HAND's joints are in it)
         // The original attaches the gauntlet to the legacy Oculus Touch controller pose, whose forward axis is the
         // controller's pointing (aim) direction, not the OpenXR grip (handle) axis. Use the aim orientation at the
         // grip position as the tool frame.
@@ -3154,6 +3838,56 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
             in.hand[h].grip = {tq, in.hand[h].grip.p + tq.rotate({(h == 0 ? -1.f : 1.f) * (a.tuneX + 0.01f * a.ctlOut),
                                                                   a.tuneUp + 0.01f * a.ctlUp, -(a.tuneFwd + 0.01f * a.ctlFwd)})};
         }
+        a.liveOk[h] = false;
+#ifdef XR_EXT_hand_tracking_data_source
+        if (in.hand[h].tracked && a.handTracker[h] != XR_NULL_HANDLE) {   // THE LIVE HAND: the joints, in the grip frame
+            XrHandJointLocationEXT jl[livehand::kJoints];
+            XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+            locs.jointCount = livehand::kJoints;
+            locs.jointLocations = jl;
+            XrHandTrackingDataSourceStateEXT st{XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT};
+            locs.next = &st;
+            XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+            li.baseSpace = a.appSpace;
+            li.time = t;
+            XrHandJointsMotionRangeInfoEXT mr{XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT};
+            mr.handJointsMotionRange = XR_HAND_JOINTS_MOTION_RANGE_CONFORMING_TO_CONTROLLER_EXT;   // (round the controller)
+            if (a.hasMotionRange) li.next = &mr;
+            bool ok = XR_SUCCEEDED(a.xrLocateHandJointsEXT_(a.handTracker[h], &li, &locs)) && locs.isActive &&
+                      st.isActive && st.dataSource == XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT;
+            const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            for (int j = 0; ok && j < livehand::kJoints; ++j) {
+                ok = (jl[j].locationFlags & need) == need;
+                const Pose w = a.trackToWorld * fromXr(jl[j].pose);
+                a.liveJoint[h][j] = {trueGrip.q.conj() * w.q, trueGrip.q.conj().rotate(w.p - trueGrip.p)};
+            }
+            a.liveOk[h] = ok && livehand::plausible(a.liveJoint[h]);
+            // (once a run, 3 s after it starts: the hand as the headset poses it, in the grip frame, for the log; a
+            // hand everyone else sees can be made from it: astrobleem's hand_from_log.py. Developer mode only (the
+            // dev_mode file): the log goes with a bug report, and the hand tracking never leaves the headset; review
+            // 2026-12-03, PRIVACY.md)
+            if (!a.liveOk[h]) a.liveSince[h] = 0;
+            else if (!a.liveSince[h]) a.liveSince[h] = t;
+            else if (!a.liveLogged[h] && a.devMode && t - a.liveSince[h] > 3000000000LL) {
+                a.liveLogged[h] = true;
+                std::string line;
+                char b[96];
+                for (int j = 0; j < livehand::kJoints; ++j) {
+                    const Pose& g = a.liveJoint[h][j];
+                    std::snprintf(b, sizeof b, " %.5f %.5f %.5f %.5f %.5f %.5f %.5f", g.q.x, g.q.y, g.q.z, g.q.w, g.p.x, g.p.y, g.p.z);
+                    line += b;
+                }
+                LOGI("LIVEHAND %s %s%s", a.ctlKey, h ? "right" : "left", line.c_str());
+            }
+        }
+#endif
+        if (a.liveOk[h] != a.liveWas[h] && a.liveChanges[h] < 8) {   // (the log: when it comes and goes, the first few)
+            ++a.liveChanges[h];
+            LOGI("live hand (%s): %s", h ? "right" : "left", a.liveOk[h] ? "the headset's" : "off (the posed hand)");
+        }
+        a.liveWas[h] = a.liveOk[h];
+        // (the forearm meets the live hand's wrist: 2 cm on from it along the forearm, its +Z)
+        avatar::setLiveWrist(h, a.liveOk[h], ctlToHand(a, h, a.liveJoint[h][1].transform({0, 0, 0.02f})), in.hand[h].grip);
         if (vel.velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT)
             in.hand[h].angVel = a.trackToWorld.q.rotate({vel.angularVelocity.x, vel.angularVelocity.y, vel.angularVelocity.z});
         in.hand[h].trigger = getFloat(a, a.trigger, a.handPath[h]);
@@ -3222,6 +3956,39 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
 }
 
 // ------------------------------------------------------------------ lobby menu
+// REPLAYS (0.3.28): the replay screen's cameras (OVER THE SHOULDER, and courtCamera's HIGH SIDE and the ends); the
+// replay itself below
+static const int kReplayCamCount = 4;
+static const char* const kReplayCams[kReplayCamCount] = {"OVER THE SHOULDER", "HIGH SIDE", "BLUE END", "ORANGE END"};
+// SLOW MOTION (the plan's step 1): the replay at its own speed, half or a quarter
+static const float kReplaySpeeds[3] = {1.f, 0.5f, 0.25f};
+static const char* const kReplaySpeedNames[3] = {"SPEED 1X", "SPEED 1/2", "SPEED 1/4"};
+static void replayStart(App& a);
+static void replaySeek(App& a, float t);
+// (GET CLIPS OFF HEADSET: on a headset the clips are in its gallery; on a PC, in its Videos folder)
+static bool clipsOnHeadset(const App& a) {
+#ifdef __ANDROID__
+    (void)a;
+    return true;
+#else
+    return a.shotClipsOnHeadset;
+#endif
+}
+static constexpr int kMyRows = 6, kMyKeep = 5;   // MY REPLAYS: rows a page; how many in all (starred ones among them;
+                                                  // the owner, 2026-12-01: "2", of 20 or 5 or none: the headset's storage)
+static void mySave(App& a);
+static void myRefresh(App& a);
+static void myWatch(App& a, int i);
+static void myStar(App& a);
+static void clipStart(App& a);
+static void scoreCardSave(App& a);
+static void clipRefresh(App& a);
+static void clipWatch(App& a, int i);
+static void clipDelete(App& a);
+static std::string clipRowLabel(const App& a, int i);
+static void myDelete(App& a);
+static std::string myRowLabel(const App& a, int i);
+
 enum class MenuAct { None, MainMenu, Nav, Quit, Bug, BugCat, BugNote, BugSend, BugCancel, RulesPick, RulesBack, Report, ReportWho, ReportWhy, ReportNote, ReportMute, ReportKick, StatsNoticeOk,
                      ReportSend, ReportBack, Forfeit, Experimental, XpBack, XpServer, XpConnect, Host, Leave, Rules, Close, Join, Spectate, Watch, Hub, Avatar, Name, Key, KeyDel, KeyDone, Help, HelpDone, Play, Multi, Settings, Back, VolDown, VolUp, Hand, Fx, Online, Server, ServerDefault, DeleteStats, ClearWarps, Queue, HideOutside, VoicePage, VoiceMode, MuteSpec, MutePlayers, MuteAll, Director, JoinRoom, BotFill, Tuning, Passthrough, PtMode, PtAdjust, PtMono, PtEdges, PtPreset, PtReveal, PtPeek, Crowd, BallSound, Turn, OptShields, OptKnuckle, OptTime, OptGo, OptBack, OptStrike, OptFoul, ReportHostKick, OptBot, Record, OptMeet, NewBot, BotEveryMatch, GfxPage, FovDown, FovUp, OptRoom, OptTeams,
                      Train, TrainPick, TrainStart, TrainRetry, TrainNext, TrainList, TrainLeave, TrainBoard, TrainKind, TrainBoardBack, TrainShow, TrainVideo,
@@ -3230,6 +3997,7 @@ enum class MenuAct { None, MainMenu, Nav, Quit, Bug, BugCat, BugNote, BugSend, B
                      LookAhead, Studio, StudioSection, StudioPrev, StudioNext, StudioPlay, StudioVote, StudioMoment, StudioLeave, StudioDelete,
                      Credits, CreditsBack, UpdateStoreGet, UpdateStoreInstall, Defaults, CtlPage, CtlAdj,
                      BallPage, BallCore, BallTrue, BallSpin, BallWeight, BallBack, BtnPage, BtnSlot, BtnSticks, BtnPreset,
+                     ReplaysOpen, ReplaysBack, ReplaysToggle, ReplaysBots, ReplayMatch, ReplayStop, ReplayCam, ReplayPause, ReplayBack5, ReplaySpeed, ReplaySave, MyReplays, MyWatch, MyStar, MyDelete, MyPrev, MyNext, MyBack, ClipSave, ClipShape, ClipCams, ScoreSave, MyTabMatches, MyTabClips, ClipWatch, ClipDelete, ClipHelp, ClipHelpBack,
                      RoomPick, OptAim, OptZone, OptGrowth, OptRounds, RoundsPad, PadKey, PadDel, PadOk, PadCancel, OptBotPlay, OptShieldSize,
                      BouncePage, BounceWalls, BounceGrip, BounceAssist, BounceBack, FeelThrow, FeelPunch, BounceGutter, BounceCurve, BounceAimWalls,
                      SimpleMatch, SimplePower, SimpleStandard, SetupCustom, SetupSimple, SavesPage, SaveLoad, SaveStore, SavesBack,
@@ -3245,9 +4013,10 @@ static const CreditRow kCredits[] = {
     {CR_NAME, "CROSSGENGAMING"},
     {CR_HEAD, "MADE WITH"},
     {CR_NAME, "CLAUDE"},
+    // (COMMUNITY: the contributors' list on GitHub, CONTRIBUTORS.md, so this page never falls out of date; credit is for
+    // work contributed through GitHub; the owner, 2026-11-29)
     {CR_HEAD, "COMMUNITY"},
-    {CR_NAME, "ASTROBLEEM    R0GUEICE    THEINSANIAC"},
-    {CR_NAME, "SPEKKIOCT    SKANDI"},
+    {CR_NAME, "SEE CONTRIBUTORS ON GITHUB"},
     {CR_HEAD, "THANK YOU"},
     {CR_NAME, "EVERY ALPHA TESTER"},
 #ifdef PA_STORE
@@ -3272,6 +4041,7 @@ static void haptic(App& a, int hand, float amp, float seconds);
 // DEFAULTS (0.3.19): each settings page back as a fresh install has it, that page only. Never: a person muted by
 // name, the name, the avatar, the stats, the server (its own USE DEFAULT); MATCH OPTIONS keeps the bot's level, MATCH MY
 // LEVEL and FIST BUMP FIRST (yours, not the rules') and which rules and room you picked
+static int defaultMsaa();   // (SMOOTH EDGES' default for this headset: by loadSettings)
 enum { DEF_SETTINGS, DEF_GRAPHICS, DEF_VOICE, DEF_PASSTHROUGH, DEF_MATCH, DEF_CONTROLLERS, DEF_BALL, DEF_BUTTONS, DEF_BOUNCES,
        DEF_MYOPTS };
 static const char* defaultsLabel(const App& a, int page) {
@@ -3331,7 +4101,7 @@ static void applyDefaults(App& a, int page) {
     case DEF_GRAPHICS:
         a.roomFeel = 0;
         a.fxLevel = 0;
-        a.gfxFoveation = 3; a.gfxMsaa = 0; a.gfxGrade = a.gfxBloom = a.gfxReflect = 1;   // (GRAPHICS: as App has them)
+        a.gfxFoveation = 3; a.gfxMsaa = defaultMsaa(); a.gfxMsaaChosen = false; a.gfxGrade = a.gfxBloom = a.gfxReflect = 1;   // (GRAPHICS: the defaults)
         a.net.setLookAhead(true);   // (BALL LOOK-AHEAD: on, from 0.3.21)
         a.discordOn = true;
         break;
@@ -3731,7 +4501,9 @@ static const float kNavX = -0.67f, kNavTop = 0.30f, kNavStep = 0.0745f;
 static const float kBestsW = 0.44f, kBestsH = 0.94f, kBestsY = -0.09f;   // (as tall as the menu, level with it: the owner)
 static const float kBestsFold = 35.f;                      // degrees it is folded toward you
 static const float kBestsHinge = kNavX - 0.15f - 0.015f;   // its right edge: the side menu's left edge, and a gap
-static const float kBestsBtnY = -kBestsH * 0.5f + 0.07f, kBestsBtnW = kBestsW - 0.08f, kBestsBtnH = 0.075f;   // TRAINING
+// (its buttons: TRAINING under the training scores, MULTIPLAYER under MY STATS at its foot; the owner, 2026-12-01: "the
+// training button should be below training scores and multiplayer should be under the online stats")
+static const float kBestsTrainY = -0.035f, kBestsMultiY = -kBestsH * 0.5f + 0.07f, kBestsBtnW = kBestsW - 0.08f, kBestsBtnH = 0.07f;
 static Pose bestsPose(const App& a) {   // its centre, facing you (+Z)
     const float t = deg2rad(kBestsFold), h = kBestsW * 0.5f;
     return a.menuPose * Pose{Quat::axisAngle({0, 1, 0}, t), {kBestsHinge - h * std::cos(t), kBestsY, h * std::sin(t)}};
@@ -3801,8 +4573,9 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         optionsInto(a, t);
         t.experimental = false; t.advanced = false;   // (a lesson is the SQUARE's, Basic)
         int n = 0;
-        auto put = [&](const std::string& label, MenuAct act) {   // (six rows since 0.3.25: a little closer)
-            v.push_back({label, n % 2 ? 0.19f : -0.19f, 0.135f - 0.066f * (n / 2), 0.36f, 0.056f, act, 0, true});
+        // (seven rows since 0.3.27, AIM OFF WALLS the thirteenth, alone in the middle: closer, clear of the notes under them)
+        auto put = [&](const std::string& label, MenuAct act) {
+            v.push_back({label, n == 12 ? 0.f : n % 2 ? 0.19f : -0.19f, 0.165f - 0.06f * (n / 2), 0.36f, 0.052f, act, 0, true});
             ++n;
         };
         put(std::string("AIM ASSIST: ") + kAimName[t.aimAssistNow()], MenuAct::OptAim);
@@ -3888,11 +4661,105 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         }
         return v;
     }
+    if (a.replaysOpen && a.myReplaysOpen && a.myClipsTab && a.clipHelpOpen && !a.nameEdit) {   // GET CLIPS OFF HEADSET
+        v.push_back({"BACK", 0.f, -0.30f, 0.46f, 0.07f, MenuAct::ClipHelpBack, 0, true});
+        return v;
+    }
+    if (a.replaysOpen && a.myReplaysOpen && !a.nameEdit) {   // MY REPLAYS: the saved matches (or MY CLIPS), a page at a time
+        {
+            char t1[40], t2[40];
+            std::snprintf(t1, sizeof t1, "MATCHES: %d OF %d", (int)a.myFiles.size(), kMyKeep);
+            std::snprintf(t2, sizeof t2, "CLIPS: %d", (int)a.clipFiles.size());
+            v.push_back({t1, -0.33f, 0.222f, 0.23f, 0.055f, MenuAct::MyTabMatches, 0, true});
+            v.push_back({t2, -0.09f, 0.222f, 0.23f, 0.055f, MenuAct::MyTabClips, 0, true});
+        }
+        if (a.myClipsTab) {   // (a page at a time too: clips have no cap)
+            const int n = (int)a.clipFiles.size(), first = a.myPage * kMyRows;
+            for (int k = 0; k < kMyRows && first + k < n; ++k)
+                v.push_back({clipRowLabel(a, first + k), -0.21f, 0.155f - 0.072f * k, 0.46f, 0.062f, MenuAct::ClipWatch, (uint32_t)(first + k), true});
+            const bool sel = a.clipSel >= 0 && a.clipSel < n;
+            v.push_back({clipsOnHeadset(a) ? "GET CLIPS OFF HEADSET" : "WHERE CLIPS ARE SAVED", 0.255f, 0.12f, 0.41f, 0.07f,
+                         MenuAct::ClipHelp, 0, true});
+            v.push_back({nowSeconds() < a.clipDeleteArmed ? "PRESS AGAIN TO DELETE" : "DELETE", 0.255f, 0.03f, 0.41f, 0.07f, MenuAct::ClipDelete, 0, sel});
+            if (n > kMyRows) {
+                v.push_back({"PREV", -0.33f, -0.285f, 0.22f, 0.065f, MenuAct::MyPrev, 0, a.myPage > 0});
+                v.push_back({"NEXT", -0.09f, -0.285f, 0.22f, 0.065f, MenuAct::MyNext, 0, first + kMyRows < n});
+            }
+        }
+        const int n = a.myClipsTab ? 0 : (int)a.myFiles.size(), first = a.myPage * kMyRows;
+        for (int k = 0; k < kMyRows && first + k < n; ++k)
+            v.push_back({myRowLabel(a, first + k), -0.21f, 0.155f - 0.072f * k, 0.46f, 0.062f, MenuAct::MyWatch, (uint32_t)(first + k), true});
+        const bool sel = !a.myClipsTab && a.mySel >= 0 && a.mySel < n;
+        const bool star = sel && a.myFiles[a.mySel].find("_star") != std::string::npos;
+        if (!a.myClipsTab) {
+            v.push_back({star ? "STARRED: KEPT" : "STAR: KEEP IT", 0.255f, 0.12f, 0.41f, 0.07f, MenuAct::MyStar, 0, sel});
+            v.push_back({nowSeconds() < a.myDeleteArmed ? "PRESS AGAIN TO DELETE" : "DELETE", 0.255f, 0.03f, 0.41f, 0.07f, MenuAct::MyDelete, 0, sel});
+        }
+        if (n > kMyRows) {   // (five at most: one page; more only if a later version keeps more)
+            v.push_back({"PREV", -0.33f, -0.285f, 0.22f, 0.065f, MenuAct::MyPrev, 0, a.myPage > 0});
+            v.push_back({"NEXT", -0.09f, -0.285f, 0.22f, 0.065f, MenuAct::MyNext, 0, first + kMyRows < n});
+        }
+        v.push_back({a.rv.on ? "STOP REPLAY" : "BACK", -0.21f, -0.36f, 0.46f, 0.07f, a.rv.on ? MenuAct::ReplayStop : MenuAct::MyBack, 0, true});
+        // (CLIPS: the last 30 s watched, as watched; WIDE or TALL)
+        {
+            char cl[40];
+            const ClipJob& cj = a.clipJob;
+            if (cj.on) std::snprintf(cl, sizeof cl, "MAKING %d%%", cj.frames.empty() ? 0 : (int)(100 * cj.read / cj.frames.size()));
+            else std::snprintf(cl, sizeof cl, "SAVE CLIP TO HEADSET");
+            // (SAVE CLIP / TO HEADSET on two lines, its picture beside it, on both pages; the shape over SPEED)
+            v.push_back({cl, 0.185f, -0.175f, 0.27f, 0.065f, MenuAct::ClipSave, 0, a.rv.on && !cj.on && a.rv.clipPath.empty()});
+            v.push_back({a.clipTall ? "TALL" : "WIDE", 0.395f, -0.175f, 0.13f, 0.065f, MenuAct::ClipShape, 0, !cj.on});
+        }
+        v.push_back({a.rv.clipPath.empty() ? std::string(kReplayCams[a.rv.cam]) : std::string("THE CLIP'S CAMERAS"), 0.185f, -0.255f, 0.27f, 0.065f,
+                     MenuAct::ReplayCam, 0, a.rv.clipPath.empty()});
+        v.push_back({a.clipAuto ? "AUTO" : "AS SEEN", 0.395f, -0.255f, 0.13f, 0.065f, MenuAct::ClipCams, 0, !a.clipJob.on});
+        v.push_back({"BACK 5 S", 0.115f, -0.345f, 0.13f, 0.085f, MenuAct::ReplayBack5, 0, a.rv.on});
+        v.push_back({a.rv.paused ? "PLAY" : "PAUSE", 0.255f, -0.345f, 0.13f, 0.085f, MenuAct::ReplayPause, 0, a.rv.on});
+        v.push_back({kReplaySpeedNames[a.rv.speed], 0.395f, -0.345f, 0.13f, 0.085f, MenuAct::ReplaySpeed, 0, a.rv.on});
+        return v;
+    }
+    if (a.replaysOpen && !a.nameEdit) {   // REPLAYS (0.3.28): the settings, the replay, the screen beside the menu
+        // (seven rows, REPLAYS: ON at the top and BACK at the foot where they were: MY NAME IN CLIPS taken out between)
+        const float lx = -0.25f, bw = 0.42f;
+        auto row = [](int k) { return 0.13f - (float)k * (0.49f / 6.f); };
+        v.push_back({a.replaysOn ? "REPLAYS: ON" : "REPLAYS: OFF", lx, row(0), bw, 0.058f, MenuAct::ReplaysToggle, 0, true});
+        v.push_back({a.replaysBots ? "RECORD MY BOT PLAY: ON" : "RECORD MY BOT PLAY: OFF", lx, row(1), bw, 0.058f, MenuAct::ReplaysBots, 0, a.replaysOn});
+        // (the match you just played, after it: the owner, 2026-12-01: "they would only watch after they played")
+        v.push_back({"REPLAY MY LAST MATCH", lx, row(2), bw, 0.058f, MenuAct::ReplayMatch, 0, a.keeper.last() != nullptr});
+        // (MY REPLAYS, the plan's step 2: the match just played kept on this headset, once; and the ones kept)
+        const bool savedIt = a.keeper.last() && a.savedLastEnd == a.keeper.endedAt();
+        v.push_back({savedIt ? "SAVED IN MY REPLAYS" : "SAVE THIS MATCH", lx, row(3), bw, 0.058f, MenuAct::ReplaySave, 0, a.keeper.last() && !savedIt});
+        v.push_back({"MY REPLAYS", lx, row(4), bw, 0.058f, MenuAct::MyReplays, 0, true});
+        // (SCORE CARD: the last match's result, for leagues; any match that ended here, REPLAYS or not)
+        // (once a card: saved, it says so; the owner pressed it twice, 2026-12-01, two copies in the gallery)
+        const bool cardSaved = a.card.have && a.cardSavedAt == a.card.at;
+        v.push_back({cardSaved ? "SCORE CARD SAVED" : "SAVE SCORE CARD", lx, row(5), bw, 0.058f, MenuAct::ScoreSave, 0,
+                     a.card.have && !cardSaved && !a.clipJob.on});
+        v.push_back({a.rv.on ? "STOP REPLAY" : "BACK", lx, -0.36f, bw, 0.058f, a.rv.on ? MenuAct::ReplayStop : MenuAct::ReplaysBack, 0, true});
+        // (CLIPS: the last 30 s watched, as watched; WIDE or TALL)
+        {
+            char cl[40];
+            const ClipJob& cj = a.clipJob;
+            if (cj.on) std::snprintf(cl, sizeof cl, "MAKING %d%%", cj.frames.empty() ? 0 : (int)(100 * cj.read / cj.frames.size()));
+            else std::snprintf(cl, sizeof cl, "SAVE CLIP TO HEADSET");
+            // (SAVE CLIP / TO HEADSET on two lines, its picture beside it, on both pages; the shape over SPEED)
+            v.push_back({cl, 0.185f, -0.175f, 0.27f, 0.065f, MenuAct::ClipSave, 0, a.rv.on && !cj.on && a.rv.clipPath.empty()});
+            v.push_back({a.clipTall ? "TALL" : "WIDE", 0.395f, -0.175f, 0.13f, 0.065f, MenuAct::ClipShape, 0, !cj.on});
+        }
+        v.push_back({kReplayCams[a.rv.cam], 0.185f, -0.255f, 0.27f, 0.065f, MenuAct::ReplayCam, 0, true});
+        v.push_back({a.clipAuto ? "AUTO" : "AS SEEN", 0.395f, -0.255f, 0.13f, 0.065f, MenuAct::ClipCams, 0, !a.clipJob.on});
+        // (the plan's step 1: pause, back 5 s and slow motion, while it plays)
+        v.push_back({"BACK 5 S", 0.115f, -0.345f, 0.13f, 0.085f, MenuAct::ReplayBack5, 0, a.rv.on});
+        v.push_back({a.rv.paused ? "PLAY" : "PAUSE", 0.255f, -0.345f, 0.13f, 0.085f, MenuAct::ReplayPause, 0, a.rv.on});
+        v.push_back({kReplaySpeedNames[a.rv.speed], 0.395f, -0.345f, 0.13f, 0.085f, MenuAct::ReplaySpeed, 0, a.rv.on});
+        return v;
+    }
     if (a.statsOpen && !a.nameEdit) {   // MY STATS: the dashboard is drawn by drawStats; here its one button
         const bool armed = nowSeconds() < a.deleteArmedUntil;
         v.push_back({armed ? "PRESS AGAIN TO DELETE" : "DELETE MY STATS", 0.24f, -0.495f, 0.40f, 0.055f, MenuAct::DeleteStats, 0,
                      a.net.onlineReady() && a.myCareerOk && a.myCareer.known});
-        v.push_back({a.recordOn ? "RECORD MY MATCHES: ON" : "RECORD MY MATCHES: OFF", 0.24f, -0.41f, 0.40f, 0.05f, MenuAct::Record, 0, true});
+        if (a.devMode)   // (RECORD MY MATCHES: developer mode only, 0.3.28)
+            v.push_back({a.recordOn ? "RECORD MY MATCHES: ON" : "RECORD MY MATCHES: OFF", 0.24f, -0.41f, 0.40f, 0.05f, MenuAct::Record, 0, true});
         return v;
     }
     if (a.bugOpen && !a.nameEdit) {
@@ -4287,17 +5154,17 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         static const char* kFov[4] = {"OFF", "LOW", "MEDIUM", "HIGH"}, *kMs[3] = {"OFF", "2X", "4X"}, *kOn[3] = {"OFF", "OFF", "ON"};   // (0.3.27: OFF or ON; OFF is on while you watch)
         const float cx = 0.205f, cw = 0.39f, rh = 0.062f;
         v.push_back({a.hasFoveation ? std::string("FOVEATION: ") + kFov[a.gfxFoveation & 3] : std::string("FOVEATION: NOT ON THIS HEADSET"),
-                     -cx, 0.215f, cw, rh, MenuAct::GfxFoveation, 0, a.hasFoveation});
-        v.push_back({std::string("SMOOTH EDGES: ") + kMs[a.gfxMsaa % 3], cx, 0.215f, cw, rh, MenuAct::GfxMsaa, 0, true});
-        v.push_back({std::string("BLOOM: ") + kOn[a.gfxBloom % 3], -cx, 0.145f, cw, rh, MenuAct::GfxBloom, 0, true});
-        v.push_back({std::string("FLOOR REFLECTIONS: ") + kOn[a.gfxReflect % 3], cx, 0.145f, cw, rh, MenuAct::GfxReflect, 0, true});
-        v.push_back({std::string("COLOR GRADING: ") + kOn[a.gfxGrade % 3], 0, 0.075f, cw, rh, MenuAct::GfxGrade, 0, true});   // (CONTACT RINGS out, 11-26)
+                     -cx, 0.205f, cw, rh, MenuAct::GfxFoveation, 0, a.hasFoveation});
+        v.push_back({std::string("SMOOTH EDGES: ") + kMs[a.gfxMsaa % 3], cx, 0.205f, cw, rh, MenuAct::GfxMsaa, 0, true});
+        v.push_back({std::string("BLOOM: ") + kOn[a.gfxBloom % 3], -cx, 0.137f, cw, rh, MenuAct::GfxBloom, 0, true});
+        v.push_back({std::string("FLOOR REFLECTIONS: ") + kOn[a.gfxReflect % 3], cx, 0.137f, cw, rh, MenuAct::GfxReflect, 0, true});
+        v.push_back({std::string("COLOR GRADING: ") + kOn[a.gfxGrade % 3], 0, 0.069f, cw, rh, MenuAct::GfxGrade, 0, true});   // (CONTACT RINGS out, 11-26)
         static const char* fx[3] = {"HIT EFFECTS: FULL", "HIT EFFECTS: SOFT", "HIT EFFECTS: LOW"};
         char b[48];
         snprintf(b, sizeof b, a.roomFeel == 0 ? "NORMAL" : "%+d%%", a.roomFeel * 10);   // (10% a step, +-50%: owner 2026-10-30)
-        v.push_back({b, 0, -0.105f, 0.20f, 0.075f, MenuAct::None, 0, true});
-        v.push_back({"-", -0.17f, -0.105f, 0.09f, 0.075f, MenuAct::FovDown, 0, a.roomFeel > -5});
-        v.push_back({"+", 0.17f, -0.105f, 0.09f, 0.075f, MenuAct::FovUp, 0, a.roomFeel < 5});
+        v.push_back({b, 0, -0.114f, 0.20f, 0.07f, MenuAct::None, 0, true});
+        v.push_back({"-", -0.17f, -0.114f, 0.09f, 0.07f, MenuAct::FovDown, 0, a.roomFeel > -5});
+        v.push_back({"+", 0.17f, -0.114f, 0.09f, 0.07f, MenuAct::FovUp, 0, a.roomFeel < 5});
         // BALL LOOK-AHEAD (0.3.15): playing in someone else's room, the balls where the host will have them
         // (two-player rooms, and from 0.3.24 FOUR CORNERS and FIREBALL BLITZ with a host on 0.3.24 or later; in an older
         // host's four-player room it stands down, Game::lookAhead)
@@ -4425,11 +5292,12 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({"PLAY PRACTICE", -0.145f, 0.08f, 0.27f, 0.085f, MenuAct::Play, 0, true});
         v.push_back({"TRAINING", 0.145f, 0.08f, 0.27f, 0.085f, MenuAct::Train, 0, a.net.mode() == Net::Mode::Offline});
         v.push_back({"MULTIPLAYER", 0, -0.02f, 0.56f, 0.085f, MenuAct::Multi, 0, true});
-        v.push_back({"CUSTOMIZE AVATAR", -0.145f, -0.12f, 0.27f, 0.085f, MenuAct::Avatar, 0, !a.avModels.empty()});
+        v.push_back({"CUSTOMIZE AVATAR", -0.145f, -0.12f, 0.27f, 0.085f, MenuAct::Avatar, 0, !a.avModels.empty() && !inRoomNow(a)});
         v.push_back({"SOUND STUDIO", 0.145f, -0.12f, 0.27f, 0.085f, MenuAct::Studio, 0, a.net.mode() == Net::Mode::Offline});
         v.push_back({"SETTINGS", -0.145f, -0.22f, 0.27f, 0.07f, MenuAct::Settings, 0, true});
         v.push_back({"HOW TO PLAY", 0.145f, -0.22f, 0.27f, 0.07f, MenuAct::Help, 0, true});
-        v.push_back({"CHANGE NAME", 0, -0.31f, 0.56f, 0.07f, MenuAct::Name, 0, true});
+        v.push_back({inRoomNow(a) ? "LEAVE THE ROOM TO CHANGE NAME OR AVATAR" : "CHANGE NAME", 0, -0.31f, 0.56f, 0.07f, MenuAct::Name, 0,
+                     !inRoomNow(a)});
         v.push_back({"REPORT A BUG", 0, -0.385f, 0.56f, 0.045f, MenuAct::Bug, 0, true});
         if (updateAvailable(a)) v.push_back({"UPDATE NOW", 0.215f, 0.145f, 0.16f, 0.04f, MenuAct::UpdateOpen, 0, true});
         return v;
@@ -4441,7 +5309,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
     if (spec) {
         // spectators: their own column (no hosting, avatar or spectate entries)
         v.push_back({"STOP SPECTATING", lx, 0.12f, bw, 0.08f, MenuAct::Leave, 0, true});
-        v.push_back({a.headSelfie ? "SELFIE: ON" : "SELFIE: OFF", rx, 0.175f, bw, 0.06f, MenuAct::HeadSelfie, 0, true});
+        v.push_back({a.headSelfie ? "SELFIE: ON" : "SELFIE: OFF", 0.37f, 0.29f, 0.20f, 0.05f, MenuAct::HeadSelfie, 0, true});   // (the corner)
         v.push_back({"BACK TO HUB", lx, 0.02f, bw, 0.08f, MenuAct::Hub, 0, a.watchIp != 0});
         v.push_back({"DIRECTOR TOOLS", lx, -0.08f, bw, 0.08f, MenuAct::Director, 0, a.watchIp != 0});
         // (0.3.26: a room of your own from here, in SETTINGS' place: SETTINGS has its tab)
@@ -4460,12 +5328,17 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
             v.push_back({"FORFEIT MATCH", lx, 0.12f, bw, 0.08f, MenuAct::Forfeit, 0, true});
         else
             v.push_back({m == Net::Mode::Host ? "HOSTING" : "HOST A ROOM", lx, 0.12f, bw, 0.08f, MenuAct::Host, 0, m != Net::Mode::Host});
-        v.push_back({inGame ? "LEAVE GAME" : "PRACTICE VS BOT", lx, 0.02f, bw, 0.08f, MenuAct::Leave, 0, inGame});
+        // (out of a room: REPLAYS, for RECORD MY BOT PLAY's practice matches, where a greyed PRACTICE VS BOT stood)
+        if (inGame) v.push_back({"LEAVE GAME", lx, 0.02f, bw, 0.08f, MenuAct::Leave, 0, true});
+        else v.push_back({"REPLAYS", lx, 0.02f, bw, 0.08f, MenuAct::ReplaysOpen, 0, true});
         // (0.3.26, the owner: changing your room's rules was "super hard to find and should be on the main page as soon
         // as you hit menu": hosting, CHANGE ROOM in SETTINGS' place, which has its tab)
         if (m == Net::Mode::Host) v.push_back({"CHANGE ROOM", lx, -0.08f, bw, 0.08f, MenuAct::Rules, 0, true});
         else v.push_back({"SETTINGS", lx, -0.08f, bw, 0.08f, MenuAct::Settings, 0, true});
-        v.push_back({"SPECTATE GAMES", lx, -0.17f, bw, 0.08f, MenuAct::Spectate, 0, !inGame});
+        // (REPLAYS, 0.3.28: in a room, in SPECTATE GAMES' place, which is closed there; the owner, 2026-12-01: "accessible
+        // from the room so they don't have to leave just to check it out")
+        if (inGame) v.push_back({"REPLAYS", lx, -0.17f, bw, 0.08f, MenuAct::ReplaysOpen, 0, true});
+        else v.push_back({"SPECTATE GAMES", lx, -0.17f, bw, 0.08f, MenuAct::Spectate, 0, true});
         if (m == Net::Mode::Host) {   // HOST HANDOFF (0.3.13): someone else hosts the room from now on. In CUSTOMIZE AVATAR's place
             // (never open while hosting): over the games list it covered GAMES ONLINE (owner's report, 2026-11-02)
             bool anyone = false;
@@ -4476,7 +5349,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
                          !a.avModels.empty() && (m == Net::Mode::Offline || m == Net::Mode::Searching)});
         }
         v.push_back({"CLOSE MENU", lx, -0.35f, bw, 0.06f, MenuAct::Close, 0, true});
-        v.push_back({"CHANGE NAME", rx, -0.35f, bw, 0.06f, MenuAct::Name, 0, true});
+        v.push_back({inGame ? "LEAVE ROOM TO RENAME" : "CHANGE NAME", rx, -0.35f, bw, 0.06f, MenuAct::Name, 0, !inGame});
         v.push_back({a.net.online() ? "ONLINE: ON" : "ONLINE: OFF (LAN)", rx, -0.26f, bw, 0.06f, MenuAct::Online, 0, !inGame});
     }
     std::vector<LanGame> games = a.net.games();
@@ -4739,6 +5612,8 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::Nav: {
         a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.xpOpen = a.bugOpen = a.reportOpen = a.rulesOpen = a.helpOpen = a.movePlayersOpen = a.updateOpen = false;
         a.statsOpen = false;
+        a.replaysOpen = a.myReplaysOpen = false;
+        a.rv.on = false;
         a.trainOpen = false;
         a.trainBoard = -2;
         a.nameEdit = false;
@@ -4987,13 +5862,63 @@ static void menuActivate(App& a, const MenuItem& it) {
         break;
     case MenuAct::Close: a.menuOpen = false; a.nameEdit = false; a.helpOpen = false; a.settingsOpen = false; a.titleOpen = false; a.xpOpen = false; a.rulesOpen = false; a.movePlayersOpen = false; a.updateOpen = false; break;
     case MenuAct::Spectate: a.net.spectate(); a.watchIp = 0; a.menuOpen = false; break;
+    case MenuAct::ReplaysOpen: a.replaysOpen = true; break;
+    case MenuAct::ReplaysBack: a.replaysOpen = a.myReplaysOpen = false; a.rv.on = false; break;
+    case MenuAct::ReplaysToggle:   // (on: kept from the next match's start; off: what was kept goes at once)
+        a.replaysOn = !a.replaysOn;
+        if (!a.replaysOn) { a.keeper.clear(); a.rv.on = false; a.rv.m = rec::KeptMatch{}; }
+        a.net.noticeLocal(a.replaysOn ? "REPLAYS ON - KEPT FROM THE NEXT MATCH, ON THIS HEADSET" : "REPLAYS OFF - NOTHING KEPT");
+        LOGI("replays: %s", a.replaysOn ? "on" : "off");
+        saveSettings(a);
+        break;
+    case MenuAct::ReplaysBots:   // (off: a kept match with a bot in it goes at once)
+        a.replaysBots = !a.replaysBots;
+        if (!a.replaysBots && ((a.keeper.current() && a.keeper.current()->withBots) || (a.keeper.last() && a.keeper.last()->withBots))) {
+            a.keeper.clear(); a.rv.on = false; a.rv.m = rec::KeptMatch{};   // (being kept or kept: either way it goes)
+        }
+        a.net.noticeLocal(a.replaysBots ? "RECORD MY BOT PLAY ON - BOT MATCHES KEPT TOO" : "RECORD MY BOT PLAY OFF");
+        LOGI("replays: bot play %s", a.replaysBots ? "on" : "off");
+        saveSettings(a);
+        break;
+    case MenuAct::ReplayMatch: replayStart(a); break;
+    case MenuAct::ReplayStop: a.rv.on = false; break;
+    case MenuAct::ReplayCam: a.rv.cam = (a.rv.cam + 1) % kReplayCamCount; a.rv.camT = -1; break;
+    case MenuAct::ReplayPause: a.rv.paused = !a.rv.paused; break;
+    case MenuAct::ReplaySave: mySave(a); break;
+    case MenuAct::MyReplays: a.myReplaysOpen = true; a.myClipsTab = a.clipHelpOpen = false; a.mySel = -1; a.myPage = 0; a.rv.on = false; myRefresh(a); break;
+    case MenuAct::MyWatch: myWatch(a, (int)it.ip); break;
+    case MenuAct::MyStar: myStar(a); break;
+    case MenuAct::MyDelete:
+        if (nowSeconds() < a.myDeleteArmed) { a.myDeleteArmed = 0; myDelete(a); }
+        else a.myDeleteArmed = nowSeconds() + 3.0;
+        break;
+    case MenuAct::MyPrev: a.myPage = std::max(0, a.myPage - 1); break;
+    case MenuAct::MyNext:
+        a.myPage = std::min(a.myPage + 1, std::max(0, ((int)(a.myClipsTab ? a.clipFiles.size() : a.myFiles.size()) - 1) / kMyRows));
+        break;
+    case MenuAct::MyBack: a.myReplaysOpen = false; a.rv.on = false; break;
+    case MenuAct::ClipSave: clipStart(a); break;
+    case MenuAct::ScoreSave: scoreCardSave(a); break;
+    case MenuAct::MyTabMatches: a.myClipsTab = a.clipHelpOpen = false; a.myPage = 0; a.rv.on = false; myRefresh(a); break;
+    case MenuAct::MyTabClips: a.myClipsTab = true; a.clipHelpOpen = false; a.myPage = 0; a.rv.on = false; clipRefresh(a); break;
+    case MenuAct::ClipHelp: a.clipHelpOpen = true; break;
+    case MenuAct::ClipHelpBack: a.clipHelpOpen = false; break;
+    case MenuAct::ClipWatch: clipWatch(a, (int)it.ip); break;
+    case MenuAct::ClipDelete:
+        if (nowSeconds() < a.clipDeleteArmed) { a.clipDeleteArmed = 0; clipDelete(a); }
+        else a.clipDeleteArmed = nowSeconds() + 3.0;
+        break;
+    case MenuAct::ClipShape: a.clipTall = !a.clipTall; saveSettings(a); break;
+    case MenuAct::ClipCams: a.clipAuto = !a.clipAuto; saveSettings(a); break;
+    case MenuAct::ReplaySpeed: a.rv.speed = (a.rv.speed + 1) % 3; break;
+    case MenuAct::ReplayBack5: replaySeek(a, a.rv.t - 5.f); break;
     case MenuAct::Watch: a.watchIp = it.ip; a.menuOpen = false; break;
     case MenuAct::Hub: a.watchIp = 0; a.autoCam = false; a.dirOpen = false; break;
     case MenuAct::Queue: a.net.queue(a.net.localQueuePos() < 0); break;
     case MenuAct::HideOutside: a.hideOutside = !a.hideOutside; saveSettings(a); break;
     case MenuAct::ClearWarps: a.warps.clear(); a.warpIdx = -1; a.autoCam = false; saveWarps(a); break;
     case MenuAct::Director: openDirector(a, a.localIn); break;
-    case MenuAct::Avatar: a.titleOpen = false; openBuilder(a, a.localIn); break;
+    case MenuAct::Avatar: if (inRoomNow(a)) break; a.titleOpen = false; openBuilder(a, a.localIn); break;   // (IN A ROOM)
     case MenuAct::Play:   // CHOOSE THE RULES first (then MATCH OPTIONS)
         stopTraining(a);
         a.titleOpen = false; a.rulesOpen = true; a.rulesForHost = false; a.rulesEdit = false; a.rulesStep = 0;
@@ -5165,14 +6090,14 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::Fx: a.fxLevel = (a.fxLevel + 1) % 3; saveSettings(a); break;
     // GRAPHICS (0.3.22): each round its values (OFF, SPECTATING, ON for the three), saved at once
     case MenuAct::GfxFoveation: a.gfxFoveation = (a.gfxFoveation + 1) % 4; saveSettings(a); logGraphics(a); break;
-    case MenuAct::GfxMsaa: a.gfxMsaa = (a.gfxMsaa + 1) % 3; saveSettings(a); logGraphics(a); break;
+    case MenuAct::GfxMsaa: a.gfxMsaa = (a.gfxMsaa + 1) % 3; a.gfxMsaaChosen = true; saveSettings(a); logGraphics(a); break;
     case MenuAct::GfxGrade: a.gfxGrade = a.gfxGrade >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::GfxBloom: a.gfxBloom = a.gfxBloom >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::GfxReflect: a.gfxReflect = a.gfxReflect >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::Crowd: a.crowdMode = a.crowdMode < 2 ? 2 : 0; saveSettings(a); break;
     case MenuAct::BallSound: a.ballSound = !a.ballSound; saveSettings(a); LOGI("menu: ball sound %s", a.ballSound ? "on" : "off"); break;
     case MenuAct::Turn: a.turnMode = (a.turnMode + 1) % 3; saveSettings(a); break;
-    case MenuAct::Name: a.nameEdit = true; a.editTarget = 0; a.nameBuf = a.net.name(); break;
+    case MenuAct::Name: if (inRoomNow(a)) break; a.nameEdit = true; a.editTarget = 0; a.nameBuf = a.net.name(); break;   // (IN A ROOM)
     case MenuAct::Server: a.nameEdit = true; a.editTarget = 1; a.nameBuf = a.serverAddr; break;
     case MenuAct::ServerDefault:
         a.serverAddr = PA_DEFAULT_SERVER;
@@ -5256,8 +6181,8 @@ static void updateMenu(App& a, PlayerInput& in) {
             }
         }
     }
-    a.bestsHover = false;
-    if (bestsShown(a) && a.aimValid[a.pointerHand]) {   // MY BESTS (its own plane): the pointer on it, its TRAINING button
+    a.bestsHover = 0;
+    if (bestsShown(a) && a.aimValid[a.pointerHand]) {   // MY BESTS (its own plane): the pointer on it, its two buttons
         const Vec3 o = a.aim[a.pointerHand].p, d = a.aim[a.pointerHand].q.rotate({0, 0, -1});
         const Pose bp = bestsPose(a);
         const Vec3 nz = bp.q.rotate({0, 0, 1});
@@ -5270,10 +6195,13 @@ static void updateMenu(App& a, PlayerInput& in) {
                 a.menuHitValid = true;
                 a.menuHover = -1;
                 const bool can = a.net.mode() == Net::Mode::Offline;   // (TRAINING is played offline, as the title's button)
-                a.bestsHover = can && std::fabs(lp.x) < kBestsBtnW * 0.5f && std::fabs(lp.y - kBestsBtnY) < kBestsBtnH * 0.5f;
-                if (a.bestsHover && trig && !a.prevMenuTrig) {
-                    const MenuItem train{"TRAINING", 0, 0, 0, 0, MenuAct::Train, 0, true};
-                    menuActivate(a, train);
+                const bool inX = std::fabs(lp.x) < kBestsBtnW * 0.5f;
+                a.bestsHover = inX && can && std::fabs(lp.y - kBestsTrainY) < kBestsBtnH * 0.5f ? 1
+                               : inX && std::fabs(lp.y - kBestsMultiY) < kBestsBtnH * 0.5f ? 2 : 0;
+                if (a.bestsHover && trig && !a.prevMenuTrig) {   // (as the title's own TRAINING and MULTIPLAYER)
+                    const MenuItem it{a.bestsHover == 1 ? "TRAINING" : "MULTIPLAYER", 0, 0, 0, 0,
+                                      a.bestsHover == 1 ? MenuAct::Train : MenuAct::Multi, 0, true};
+                    menuActivate(a, it);
                     haptic(a, a.pointerHand, 0.4f, 0.03f);
                 }
             }
@@ -5369,6 +6297,32 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::Fx: return "HIT EFFECTS: HOW BIG THE FLASHES ARE WHEN A BALL HITS|SOFT AND LOW: GENTLER, FOR PLAYERS SENSITIVE TO LIGHT";
     case MenuAct::LookAhead: return "BALL LOOK-AHEAD: ONLINE, THE BALLS SHOWN WHERE THE HOST|WILL HAVE THEM, SO A HIT LANDS WHEN YOU SEE IT";
     case MenuAct::Discord: return "DISCORD STATUS: YOUR DISCORD SHOWS YOU PLAYING PROJECT ARENA";
+    // REPLAYS (0.3.28)
+    case MenuAct::ReplaysToggle: return "REPLAYS: KEEP THE MATCH YOU JUST PLAYED IN THIS ROOM ON THIS HEADSET|TO WATCH AFTER IT - ERASED AT THE NEXT MATCH, NEVER YOUR VOICE";
+    case MenuAct::ReplaysBots: return "RECORD MY BOT PLAY: YOUR MATCHES AGAINST BOTS KEPT TOO (PRACTICE AND|A ROOM'S BOT) TO WATCH AFTER - ON THIS HEADSET, NEVER TRAINING";
+    case MenuAct::ReplayCam: return "CAMERA: WHERE THE REPLAY IS SEEN FROM|OVER THE SHOULDER: OF THE PLAYER THE BALL IS COMING AT";
+    case MenuAct::ReplayPause: return "PAUSE: HOLD THE REPLAY WHERE IT IS|PLAY: ON FROM THERE";
+    case MenuAct::ReplaySave: return "SAVE THIS MATCH: KEEP THE MATCH YOU JUST PLAYED ON THIS HEADSET,|IN MY REPLAYS (UP TO 5: THE OLDEST GOES, UNLESS STARRED)";
+    case MenuAct::MyReplays: return "MY REPLAYS: THE MATCHES YOU SAVED ON THIS HEADSET|WATCH THEM, STAR ONE TO KEEP IT, DELETE";
+    case MenuAct::MyWatch: return "WATCH IT ON THE SCREEN TO YOUR RIGHT";
+    case MenuAct::ClipSave:
+        return a.clipAuto ? "SAVE CLIP TO HEADSET: THE 30 SECONDS UP TO HERE, CUT FOR YOU (AUTO)|A VIDEO: IN MY REPLAYS - CLIPS, AND THE HEADSET'S MOVIES"
+                          : "SAVE CLIP TO HEADSET: THE LAST 30 SECONDS YOU WATCHED, AS YOU WATCHED|IT, A VIDEO: IN MY REPLAYS - CLIPS, AND THE HEADSET'S MOVIES";
+    case MenuAct::MyTabMatches: return "MATCHES: THE MATCHES YOU SAVED ON THIS HEADSET (UP TO 5)";
+    case MenuAct::MyTabClips: return "CLIPS: THE VIDEOS YOU MADE ON THIS HEADSET|WATCH ONE HERE, OR DELETE IT (FROM THE HEADSET'S MOVIES TOO)";
+    case MenuAct::ClipWatch: return "WATCH IT ON THE SCREEN TO YOUR RIGHT";
+    case MenuAct::ClipDelete: return "DELETE: THE VIDEO GONE FROM THIS HEADSET (PRESS TWICE)";
+    case MenuAct::ClipHelp:
+        return clipsOnHeadset(a) ? "GET CLIPS OFF HEADSET: HOW TO GET YOUR CLIPS TO YOUR PHONE|OR A COMPUTER (THE GALLERY'S SYNC, OR A USB CABLE)"
+                                 : "WHERE CLIPS ARE SAVED: ON THIS COMPUTER,|IN VIDEOS - PROJECT ARENA";
+    case MenuAct::ClipHelpBack: return "BACK TO MY CLIPS";
+    case MenuAct::ClipShape: return "WIDE: FOR YOUTUBE AND DISCORD|TALL: FOR REELS, TIKTOK AND SHORTS";
+    case MenuAct::ClipCams: return "AS SEEN: THE CLIP IS THE LAST 30 SECONDS YOU WATCHED, AS YOU WATCHED IT|AUTO: THE 30 SECONDS UP TO HERE, ITS CAMERAS AND SLOW MOTION CHOSEN FOR YOU";
+    case MenuAct::ScoreSave: return "SAVE SCORE CARD: THE LAST MATCH'S RESULT AS A PICTURE (NAMES, SCORES,|DATE AND TIME HERE) IN THE HEADSET'S PICTURES: FOR LEAGUES";
+    case MenuAct::MyStar: return "STAR: KEPT WHEN YOU SAVE MORE (UP TO 5 IN ALL,|STARRED ONES AMONG THEM)";
+    case MenuAct::MyDelete: return "DELETE: GONE FROM THIS HEADSET (PRESS TWICE)";
+    case MenuAct::ReplayBack5: return "BACK 5 S: THE LAST FIVE SECONDS AGAIN";
+    case MenuAct::ReplaySpeed: return "SPEED: NORMAL, HALF OR A QUARTER (SLOW MOTION)";
     // SETTINGS
     case MenuAct::MusicDown: case MenuAct::MusicUp: return "MUSIC: HOW LOUD THE BACKGROUND MUSIC IS";
     case MenuAct::SoundsDown: case MenuAct::SoundsUp: return "SOUNDS: HOW LOUD THE GAME'S SOUNDS ARE (THE BALLS, THE ARENA),|APART FROM THE MUSIC AND VOICES";
@@ -5479,6 +6433,50 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     default: return "";
     }
 }
+// ICONS (0.3.28): REPLAYS' and MY REPLAYS' buttons each with a picture (the owner, 2026-12-01: "The wording on the replay
+// page may be a little hard to understand, is there pictures to go with workding that would make more sense?")
+static int menuIcon(const App& a, const MenuItem& it) {
+    if (!a.replaysOpen || a.nameEdit) return icons::None;
+    switch (it.act) {
+    case MenuAct::ReplaysToggle: return icons::Rec;
+    case MenuAct::ReplaysBots: return icons::Bot;
+    case MenuAct::ReplayMatch: return icons::Replay;
+    case MenuAct::ReplaySave: return icons::Save;
+    case MenuAct::MyReplays: return icons::Folder;   // (MY REPLAYS' tabs: words only, small buttons)
+    case MenuAct::ScoreSave: return icons::Trophy;
+    case MenuAct::ReplayStop: return icons::Stop;
+    case MenuAct::ReplaysBack: case MenuAct::MyBack: return icons::Back;
+    case MenuAct::ClipSave: return icons::Headset;
+    case MenuAct::ClipShape: return a.clipTall ? icons::Tall : icons::Wide;
+    case MenuAct::ClipCams: return icons::Film;
+    case MenuAct::ReplayCam: return icons::Camera;
+    case MenuAct::ReplayBack5: return icons::Rewind;
+    case MenuAct::ReplayPause: return a.rv.paused ? icons::Play : icons::Pause;
+    case MenuAct::ReplaySpeed: return icons::Speed;
+    case MenuAct::MyStar: return icons::Star;
+    case MenuAct::MyDelete: case MenuAct::ClipDelete: return icons::Trash;
+    case MenuAct::MyPrev: return icons::Prev;
+    case MenuAct::MyNext: return icons::Next;
+    default: return icons::None;
+    }
+}
+
+static GLuint iconTexture(App& a) {   // (icons.h's atlas, made the first time a page has one)
+    if (!a.iconTex) {
+        const std::vector<uint8_t> px = icons::atlas();
+        glGenTextures(1, &a.iconTex);
+        glBindTexture(GL_TEXTURE_2D, a.iconTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, icons::kW, icons::kH, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    return a.iconTex;
+}
+
 static void drawMenu(App& a) {
     if (!a.menuOpen) return;
     auto at = [&](float x, float y, float z) { return a.menuPose.transform({x, y, z}); };
@@ -5696,6 +6694,119 @@ static void drawMenu(App& a) {
         text("SEE OR DELETE THEM ANY TIME IN MENU - MY STATS", 0, -0.11f, 0.021f, white);
         text("TO PLAY WITHOUT THEM: MULTIPLAYER - ONLINE: OFF", 0, -0.16f, 0.019f, grey);
         text("PRIVACY POLICY: GITHUB.COM/JENDOEBELIN/PROJECTARENA-PUBLIC", 0, -0.22f, 0.016f, grey);
+    } else if (a.replaysOpen && a.myReplaysOpen && a.myClipsTab && a.clipHelpOpen && !a.nameEdit) {   // GET CLIPS OFF HEADSET
+        // (Meta's help, 2026-12-02, "Sync media between Meta Quest, Meta Horizon mobile app and browser": the headset's
+        // Settings > Camera > Sync photos and videos, or one file: Library > Gallery > More actions > Sync; the app's
+        // Menu > Gallery > Download, or meta.com/gallery; it syncs while the headset is on, on Wi-Fi and not in use.
+        // Videos over a minute sync one at a time: a clip is 30 s at most)
+        if (clipsOnHeadset(a)) {
+        text("GET CLIPS OFF THE HEADSET", 0, 0.27f, 0.042f, cyan);
+        text("TO YOUR PHONE: THE META HORIZON APP, PAIRED WITH THIS HEADSET", 0, 0.19f, 0.019f, white);
+        text("ON THE HEADSET: SETTINGS - CAMERA - SYNC PHOTOS AND VIDEOS: ON", 0, 0.15f, 0.018f, grey);
+        text("(OR ONE CLIP: LIBRARY - GALLERY - THE CLIP - MORE ACTIONS - SYNC)", 0, 0.115f, 0.017f, grey);
+        text("IT SYNCS WHILE THE HEADSET IS ON, ON WI-FI AND NOT IN USE", 0, 0.08f, 0.017f, grey);
+        text("THEN IN THE APP: MENU - GALLERY - THE CLIP - DOWNLOAD", 0, 0.03f, 0.019f, white);
+        text("OR ON A COMPUTER: META.COM/GALLERY - THE CLIP - DOWNLOAD", 0, -0.005f, 0.018f, grey);
+        text("WITH A USB CABLE: CONNECT THE HEADSET TO A COMPUTER, ALLOW", 0, -0.065f, 0.019f, white);
+        text("ACCESS IN THE HEADSET, THEN OPEN ITS INTERNAL SHARED STORAGE -", 0, -0.10f, 0.018f, grey);
+        text("MOVIES - PROJECT ARENA", 0, -0.135f, 0.018f, grey);
+        text("SCORE CARDS THE SAME WAYS: PICTURES - PROJECT ARENA", 0, -0.195f, 0.017f, grey);
+        } else {
+        text("WHERE CLIPS ARE SAVED", 0, 0.27f, 0.042f, cyan);
+        text("ON THIS COMPUTER, IN YOUR VIDEOS FOLDER:", 0, 0.15f, 0.020f, white);
+        text("VIDEOS - PROJECT ARENA", 0, 0.105f, 0.020f, grey);
+        text("SCORE CARDS: PICTURES - PROJECT ARENA", 0, 0.02f, 0.018f, grey);
+        }
+    } else if (a.replaysOpen && a.myReplaysOpen && !a.nameEdit) {   // MY REPLAYS (0.3.28)
+        text("MY REPLAYS", 0, 0.29f, 0.055f, cyan);
+        const int n = a.myClipsTab ? 0 : (int)a.myFiles.size();
+        // (the right column's words: never wider than it, clear of the list; the owner, 2026-12-01: "There is some overlap
+        // on the my replays page")
+        auto colText = [&](const std::string& t, float y, float h, const float* c) {
+            const float w = 0.75f * h * (float)t.size(), most = 0.40f;
+            text(t, 0.255f, y, w > most ? h * most / w : h, c);
+        };
+        if (a.myClipsTab) {   // (MY CLIPS)
+            const int nc = (int)a.clipFiles.size();
+            colText("ALSO IN THE HEADSET'S FILES:", 0.232f, 0.016f, grey);
+            colText("MOVIES - PROJECT ARENA", 0.203f, 0.016f, grey);
+            if (!nc) {   // (in the list's place, two lines)
+                text("NO CLIPS YET: WHILE A REPLAY", -0.21f, 0.16f, 0.016f, grey);
+                text("PLAYS, SAVE CLIP TO HEADSET", -0.21f, 0.13f, 0.016f, grey);
+            }
+            if (a.clipSel >= 0 && a.clipSel < nc) {
+                const clip::ClipInfo& ci = a.clipInfos[a.clipSel];
+                const time_t when = (time_t)ci.savedAt;
+                char d[32];
+                strftime(d, sizeof d, "%Y-%m-%d %H:%M", localtime(&when));
+                std::snprintf(buf, sizeof buf, "SAVED %s - %d:%02d", d, (int)ci.seconds / 60, (int)ci.seconds % 60);
+                colText(buf, -0.04f, 0.017f, white);
+                std::snprintf(buf, sizeof buf, "%s - %.0f MB", ci.tall ? "TALL" : "WIDE", ci.bytes / 1e6);
+                colText(buf, -0.075f, 0.016f, grey);
+                colText("DELETE ALSO TAKES IT OUT OF MOVIES", -0.11f, 0.016f, grey);
+            }
+        } else {
+            colText("UP TO 5: A NEW ONE TAKES", 0.232f, 0.016f, grey);
+            colText("THE OLDEST UNLESS STARRED", 0.203f, 0.016f, grey);
+            if (!n) {
+                text("NOTHING SAVED YET: ON REPLAYS,", -0.21f, 0.16f, 0.016f, grey);
+                text("PICK SAVE THIS MATCH", -0.21f, 0.13f, 0.016f, grey);
+            }
+        }
+        if (a.mySel >= 0 && a.mySel < n) {
+            const rec::SavedInfo& in = a.myInfo[a.mySel];
+            const time_t when = (time_t)in.savedAt;
+            char d[32];
+            strftime(d, sizeof d, "%Y-%m-%d %H:%M", localtime(&when));
+            std::snprintf(buf, sizeof buf, "SAVED %s - %d:%02d", d, (int)in.seconds / 60, (int)in.seconds % 60);
+            colText(buf, -0.04f, 0.017f, white);
+            std::string who;
+            for (int q = 0; q < in.np; ++q) who += (q ? ", " : "") + std::string(in.name[q][0] ? in.name[q] : "PLAYER");
+            if (who.size() > 44) who = who.substr(0, 43) + ".";
+            colText(who, -0.075f, 0.016f, grey);
+            if (in.withBots) colText("WITH A BOT", -0.11f, 0.016f, grey);
+        }
+    } else if (a.replaysOpen && !a.nameEdit) {   // REPLAYS (0.3.28)
+        text("REPLAYS", 0, 0.29f, 0.055f, cyan);
+        const rec::KeptMatch* cur = a.keeper.current();
+        const rec::KeptMatch* last = a.keeper.last();
+        const RoomInfo& rm = a.net.room();
+        bool bot = false;
+        for (int p = 0; p < a.game.np && p < kMaxPlayers; ++p) bot |= rm.isBot(p) || a.game.pl[p].isBot;
+        std::string state;
+        if (!a.replaysOn) state = "OFF: NOTHING IS KEPT";
+        else if (cur) {
+            std::snprintf(buf, sizeof buf, "KEEPING YOUR MATCH: %d:%02d SO FAR", (int)cur->seconds() / 60, (int)cur->seconds() % 60);
+            state = buf;
+        } else if (last) {
+            const int left = (int)std::ceil(a.keeper.forgetIn(a.game.now) / 60.f);
+            std::snprintf(buf, sizeof buf, "YOUR LAST MATCH: ERASED IN %d MIN", std::max(1, left));
+            state = buf;
+        } else if (!a.net.inRoom() && !a.replaysBots) state = "PRACTICE: TURN ON RECORD MY BOT PLAY";
+        else if (a.net.inRoom() && a.net.localSlot() < 0) state = "KEPT FOR THE PLAYERS IN THE MATCH";
+        else if (bot && !a.replaysBots) state = "NOT KEPT: A BOT IS PLAYING";
+        else state = "KEPT FROM THE START OF YOUR NEXT MATCH";
+        text(state, 0.25f, 0.14f, 0.021f, white);
+        // (how it goes, in pictures: the owner, 2026-12-01, "is there pictures to go with workding that would make more
+        // sense?"; each the picture of the button that does it. What RECORD MY BOT PLAY does: its
+        // button says, pointed at)
+        static const struct { uint8_t icon; const char* say; } kSteps[3] = {
+            {icons::Ball, "PLAY A MATCH"}, {icons::Replay, "WATCH IT"}, {icons::Headset, "SAVE A CLIP"}};
+        for (int k = 0; k < 3; ++k) {
+            const float x = 0.11f + 0.14f * (float)k;
+            float u[4];
+            icons::uv(kSteps[k].icon, u);
+            a.gfx.drawTexturedPanel(Mat4::fromPose({a.menuPose.q, at(x, 0.074f, 0.006f)}, {0.05f, 0.05f, 1}), iconTexture(a), white, false, u);
+            text(kSteps[k].say, x, 0.027f, 0.014f, white);
+            if (k < 2) {
+                icons::uv(icons::Next, u);
+                a.gfx.drawTexturedPanel(Mat4::fromPose({a.menuPose.q, at(x + 0.07f, 0.074f, 0.006f)}, {0.022f, 0.022f, 1}), iconTexture(a),
+                                        grey, false, u);
+            }
+        }
+        static const char* kNotes[] = {"ONLY YOUR LAST MATCH, ON THIS HEADSET", "ERASED AT YOUR NEXT MATCH, AFTER 5",
+                                       "MINUTES, OR WHEN YOU LEAVE THE ROOM", "NEVER TRAINING, NEVER ANYONE'S VOICE"};
+        for (int k = 0; k < 4; ++k) text(kNotes[k], 0.25f, -0.02f - 0.03f * (float)k, 0.0155f, grey);
     } else if (a.statsOpen && !a.nameEdit) {
         drawStats(a);
     } else if (a.bugOpen && !a.nameEdit) {
@@ -5922,11 +7033,11 @@ static void drawMenu(App& a) {
                 bt(buf, 0, top - 0.125f, 0.024f, white);
                 snprintf(buf, sizeof buf, "%d OF %d LESSONS PASSED", passed, (int)Ls.size());
                 bt(buf, 0, top - 0.165f, 0.018f, grey);
-                int row = 0;   // the lessons passed, in the TRAINING page's order (the first eight)
-                for (size_t i = 0; i < Ls.size() && row < 8; ++i) {
+                int row = 0;   // the lessons passed, in the TRAINING page's order (the first six: MY STATS under them)
+                for (size_t i = 0; i < Ls.size() && row < 6; ++i) {
                     const training::Best& b = a.trainBests.b[Ls[i].id];
                     if (!b.passed) continue;
-                    const float y = top - 0.225f - 0.052f * row++;
+                    const float y = top - 0.225f - 0.044f * row++;
                     std::string name = Ls[i].name;
                     if (name.size() > 14) name.resize(14);
                     if (Ls[i].timed()) snprintf(buf, sizeof buf, "%.1f S %d%%", b.time, b.permille() / 10);
@@ -5935,10 +7046,59 @@ static void drawMenu(App& a) {
                     textR(buf, right, y, 0.019f, cyan);
                 }
             }
+            // MY STATS, your online matches' (the owner, 2026-12-01: "I would like to see my stats on the main training
+            // scores my bests"; MY STATS' numbers): asked for when online, then each minute while the page is up
+            {
+                const double now = nowSeconds();
+                if (a.net.onlineReady() && now > a.myStatsAskAt) {
+                    a.myStatsAskAt = now + (a.myCareerOk ? 60.0 : 5.0);
+                    a.net.requestMyStats();
+                }
+                Net::CareerStats mine[2];
+                if (a.net.statsFor(Net::kMyStats, mine)) { a.myCareer = mine[0]; a.myCareerOk = true; }
+                const Net::CareerStats& c = a.myCareer;
+                bq(0, -0.097f, kBestsW - 0.06f, 0.003f, 0.001f, edge);
+                bt("MY STATS - ONLINE MATCHES", 0, -0.128f, 0.0185f, cyan);
+                if (!a.myCareerOk) {
+                    bt(a.net.onlineReady() ? "ASKING THE SERVER..." : "GO ONLINE TO SEE THEM:", 0, -0.175f, 0.017f, grey);
+                    if (!a.net.onlineReady()) bt("MULTIPLAYER - ONLINE: ON", 0, -0.21f, 0.017f, grey);
+                } else if (!c.matches) {
+                    bt("NO ONLINE MATCHES YET:", 0, -0.175f, 0.017f, grey);
+                    bt("PLAY ONE AGAINST A PERSON", 0, -0.21f, 0.017f, grey);
+                } else {
+                    const float mid = 0.f, gap = 0.012f, th = 0.017f;
+                    auto pair = [&](int r, int col, const char* label, const std::string& value) {
+                        const float y = -0.168f - 0.04f * (float)r;
+                        textL(label, col ? mid + gap : left, y, th, white);
+                        textR(value, col ? right : mid - gap, y, th, cyan);
+                    };
+                    char v[24];
+                    std::snprintf(v, sizeof v, "%u", c.matches);
+                    pair(0, 0, "MATCHES", v);
+                    std::snprintf(v, sizeof v, "%u", c.wins);
+                    pair(0, 1, "WINS", v);
+                    std::snprintf(v, sizeof v, "%d%%", c.throws ? (int)std::lround(100.f * (float)c.onTarget / (float)c.throws) : 0);
+                    pair(1, 0, "ACCURACY", v);
+                    std::snprintf(v, sizeof v, "%u", c.hits);
+                    pair(1, 1, "HITS", v);
+                    std::snprintf(v, sizeof v, "%u", c.catches);
+                    pair(2, 0, "CATCHES", v);
+                    std::snprintf(v, sizeof v, "%d%%", c.faced ? (int)std::lround(100.f * (float)c.blocks / (float)c.faced) : 0);
+                    pair(2, 1, "BLOCKS", v);
+                    std::snprintf(v, sizeof v, "%d KM/H", (int)std::lround(c.topSpeed * 3.6f));
+                    textL("TOP THROW SPEED", left, -0.288f, th, white);
+                    textR(v, right, -0.288f, th, cyan);
+                }
+            }
             const bool can = a.net.mode() == Net::Mode::Offline;   // TRAINING (played offline, as the title's button)
-            bq(0, kBestsBtnY, kBestsBtnW, kBestsBtnH, 0.002f, !can ? dis : a.bestsHover ? hov : btn);
-            bt("TRAINING", 0, kBestsBtnY, 0.032f, can ? white : grey);
-            if (!can) bt("LEAVE THE ROOM TO TRAIN", 0, kBestsBtnY + 0.06f, 0.016f, grey);
+            bq(0, kBestsTrainY, kBestsBtnW, kBestsBtnH, 0.002f, !can ? dis : a.bestsHover == 1 ? hov : btn);
+            if (can) bt("TRAINING", 0, kBestsTrainY, 0.03f, white);
+            else {
+                bt("TRAINING", 0, kBestsTrainY + 0.012f, 0.025f, grey);
+                bt("LEAVE THE ROOM TO TRAIN", 0, kBestsTrainY - 0.021f, 0.013f, grey);
+            }
+            bq(0, kBestsMultiY, kBestsBtnW, kBestsBtnH, 0.002f, a.bestsHover == 2 ? hov : btn);   // MULTIPLAYER
+            bt("MULTIPLAYER", 0, kBestsMultiY, 0.03f, white);
         }
     } else if (a.settingsOpen && !a.nameEdit) {
         text(a.btnPage ? "BUTTONS" : a.ctlPage ? "CONTROLLERS" : a.voicePage ? (a.mutedPage ? "MUTED PLAYERS" : "VOICE CHAT") : a.ptPage ? "PASSTHROUGH" : a.gfxPage ? "GRAPHICS AND VIEW" : "SETTINGS", 0, 0.29f, 0.055f, cyan);
@@ -5957,18 +7117,18 @@ static void drawMenu(App& a) {
         }
         if (a.gfxPage) {
             const float strip[4] = {0.004f, 0.007f, 0.016f, 0.985f};
-            quad(0, -0.085f, 0.88f, 0.25f, -0.001f, strip);   // a strip behind the slider only: the arena shows around it
+            quad(0, -0.092f, 0.98f, 0.26f, -0.001f, strip);   // a strip behind the slider only: the arena shows around it
             // (the effects above it: what SPECTATING means, or the frame-rate guard's doing)
             const float amber[4] = {1.0f, 0.8f, 0.3f, 1};
-            if (a.gfxGuard) text(a.gfxGuard >= 3 ? "FRAMES WERE DROPPING: BLOOM AND SMOOTH EDGES OFF UNTIL THIS MATCH ENDS"
-                                 : a.gfxGuard == 2 ? "FRAMES WERE DROPPING: BLOOM OFF, SMOOTH EDGES 2X UNTIL THIS MATCH ENDS"
-                                                   : "FRAMES WERE DROPPING: BLOOM OFF UNTIL THIS MATCH ENDS", 0, 0.018f, 0.016f, amber);
-            else text("OFF: STILL ON WHILE YOU WATCH A MATCH - THESE CHANGE ONLY WHAT THIS HEADSET SHOWS", 0, 0.018f, 0.016f, grey);
-            text("FIELD OF VIEW", 0, -0.022f, 0.034f, white);
-            text("HOW BIG THE ARENA FEELS: + WIDER, - CLOSER. LOOK AROUND WHILE YOU SET IT", 0, -0.058f, 0.017f, grey);
+            if (a.gfxGuard) text(a.gfxGuard >= 3 ? "FRAMES DROPPED: BLOOM, SMOOTH EDGES OFF TILL THE MATCH ENDS"
+                                 : a.gfxGuard == 2 ? "FRAMES DROPPED: BLOOM OFF, SMOOTH EDGES 2X TILL THE MATCH ENDS"
+                                                   : "FRAMES DROPPED: BLOOM OFF TILL THE MATCH ENDS", 0, 0.012f, 0.016f, amber);
+            else text("OFF: STILL ON WHILE YOU WATCH - ONLY WHAT THIS HEADSET SHOWS", 0, 0.012f, 0.016f, grey);
+            text("FIELD OF VIEW", 0, -0.025f, 0.03f, white);
+            text("HOW BIG THE ARENA FEELS: + WIDER, - CLOSER", 0, -0.057f, 0.016f, grey);
             for (int k = -5; k <= 5; ++k) {   // the slider: a notch for each step, the chosen one lit
                 const float on[4] = {0.3f, 0.85f, 1.0f, 1}, off[4] = {0.10f, 0.16f, 0.22f, 1};
-                quad(0.032f * k, -0.165f, k == a.roomFeel ? 0.022f : 0.012f, k == a.roomFeel ? 0.04f : 0.022f, 0.004f, k == a.roomFeel ? on : off);
+                quad(0.032f * k, -0.178f, k == a.roomFeel ? 0.022f : 0.012f, k == a.roomFeel ? 0.036f : 0.02f, 0.004f, k == a.roomFeel ? on : off);
             }
         }
         if (a.voicePage && !a.btnPage)
@@ -6037,10 +7197,72 @@ static void drawMenu(App& a) {
         }
     }
     std::vector<MenuItem> items = menuItems(a);
+    // BUTTON LETTERING (the owner, 2026-12-01: "some buttons get auto scaled for lots of words and it looks tiny while one
+    // word buttons are huge which give them the appearance of more importance"): on a page, every button of a size has its
+    // words the same height, the largest they can all have, a long label on two lines rather than smaller; never over its
+    // size's own (large, medium, small buttons; the side menu its own). Before, each label shrank on its own to fit
+    static const float kLetterMax[4] = {0.030f, 0.026f, 0.020f, 0.025f}, kLetterMin[4] = {0.017f, 0.016f, 0.0135f, 0.018f};
+    auto letterClass = [](const MenuItem& it) {
+        if (it.act == MenuAct::Nav || it.x <= kNavX + 0.01f) return 3;   // (the side menu, QUIT GAME with it)
+        // (narrow buttons: the small size, but a key's one or two letters as any button's: the keyboard, + and -)
+        return it.h < 0.058f || (it.w < 0.16f && it.label.size() > 2) ? 2 : it.h >= 0.075f ? 0 : 1;
+    };
+    auto splitLabel = [](const std::string& t, std::string& l1, std::string& l2) {   // (at the space nearest its middle;
+        size_t best = std::string::npos;                                              //  after a colon or before a dash first)
+        const int mid = (int)t.size() / 2;
+        auto cost = [&](size_t k) {
+            const bool mark = (k > 0 && t[k - 1] == ':') || (k + 1 < t.size() && t[k + 1] == '-');
+            return std::abs((int)k - mid) - (mark ? (int)t.size() / 4 : 0);
+        };
+        for (size_t k = 1; k + 1 < t.size(); ++k)
+            if (t[k] == ' ' && (best == std::string::npos || cost(k) < cost(best))) best = k;
+        if (best == std::string::npos) return false;
+        l1 = t.substr(0, best);
+        l2 = t.substr(best + 1);
+        return true;
+    };
+    auto fitOne = [](const MenuItem& it) {   // (the glyphs are 0.75 x their height; a margin each side; and not too tall)
+        return std::min(it.w * 0.88f / (0.75f * (float)std::max<size_t>(1, it.label.size())), it.h * 0.55f);
+    };
+    auto fitTwo = [&](const MenuItem& it) {
+        std::string l1, l2;
+        if (!splitLabel(it.label, l1, l2)) return 0.f;
+        return std::min(it.w * 0.88f / (0.75f * (float)std::max(l1.size(), l2.size())), it.h / 2.5f);
+    };
+    // (a button with a picture: the picture left of its words, the two together in the middle; a narrow one's over them)
+    auto stacked = [](const MenuItem& it) { return it.w < 2.6f * it.h; };
+    auto iconSize = [&](const MenuItem& it) { return stacked(it) ? it.h * 0.42f : std::min(it.h * 0.6f, 0.042f); };
+    auto textBox = [&](const MenuItem& it) {   // (where its words go)
+        MenuItem t = it;
+        if (menuIcon(a, it) == icons::None) return t;
+        if (stacked(it)) {
+            t.h = it.h * 0.42f;
+            t.y = it.y - it.h * 0.24f;
+        } else t.w = it.w - iconSize(it) * 1.3f / 0.88f;
+        return t;
+    };
+    // (a list's rows, the games' and MY REPLAYS' matches and clips: their own, one line each)
+    auto listRow = [](const MenuItem& it) {
+        return ((it.act == MenuAct::Join || it.act == MenuAct::JoinRoom) && it.ip) || it.act == MenuAct::MyWatch || it.act == MenuAct::ClipWatch;
+    };
+    // (each size's: what three in four of its labels fit on one line, so one long label doesn't make them all small; that
+    // one a little smaller, or on two lines)
+    float letter[4] = {kLetterMax[0], kLetterMax[1], kLetterMax[2], kLetterMax[3]};
+    {
+        std::vector<float> fits[4];
+        for (const MenuItem& it : items)
+            if (!listRow(it)) fits[letterClass(it)].push_back(fitOne(textBox(it)));
+        for (int c = 0; c < 4; ++c) {
+            if (fits[c].empty()) continue;
+            std::sort(fits[c].begin(), fits[c].end());
+            letter[c] = std::max(kLetterMin[c], std::min(kLetterMax[c], fits[c][fits[c].size() / 4]));
+        }
+    }
     int games = 0;
     for (size_t i = 0; i < items.size(); ++i) {
         const MenuItem& it = items[i];
         const bool row = (it.act == MenuAct::Join || it.act == MenuAct::JoinRoom) && it.ip;
+        const bool rowText = listRow(it);
         if ((it.act == MenuAct::Join || it.act == MenuAct::JoinRoom || it.act == MenuAct::Watch) && it.ip) ++games;
         const bool picked = (it.act == MenuAct::Nav && (int)it.ip == navCurrent(a)) ||
                             (it.act == MenuAct::BugCat && (int)it.ip == a.bugCat) ||
@@ -6055,7 +7277,9 @@ static void drawMenu(App& a) {
                             (it.act == MenuAct::OptBot && it.ip >= 10 &&
                              (int)it.ip - 10 <= (a.optBotAdapt ? (int)std::lround(a.game.tun.botMatch) : a.optBotLevel)) ||
                             (it.act == MenuAct::OptBot && it.ip == 2 && a.optBotAdapt) ||
-                            (it.act == MenuAct::StudioSection && (int)it.ip == a.studioSection) || (it.act == MenuAct::StudioVote && studioVoteLit(a, it.ip));
+                            (it.act == MenuAct::StudioSection && (int)it.ip == a.studioSection) || (it.act == MenuAct::StudioVote && studioVoteLit(a, it.ip)) ||
+                            (it.act == MenuAct::MyTabMatches && !a.myClipsTab) || (it.act == MenuAct::MyTabClips && a.myClipsTab) ||
+                            (it.act == MenuAct::ClipWatch && (int)it.ip == a.clipSel && a.rv.on && !a.rv.clipPath.empty());
         // SIMPLE SETUP | CUSTOM SETTINGS (0.3.26, the owner: "they need to be together and possibly a different color"):
         // amber, the page you are on lit
         const bool modeSw = it.act == MenuAct::SetupSimple || it.act == MenuAct::SetupCustom;
@@ -6063,10 +7287,42 @@ static void drawMenu(App& a) {
         const float amberOn[4] = {0.80f, 0.40f, 0.04f, 1}, amberOff[4] = {0.26f, 0.15f, 0.04f, 0.95f}, amberHov[4] = {0.50f, 0.28f, 0.06f, 1};
         if (modeSw) quad(it.x, it.y, it.w, it.h, 0.003f, modeOn ? amberOn : (int)i == a.menuHover ? amberHov : amberOff);
         else quad(it.x, it.y, it.w, it.h, 0.003f, !it.enabled && !row ? dis : ((int)i == a.menuHover || picked) ? hov : btn);
-        float th = row ? 0.026f : 0.034f;
-        const float tw = th * 0.75f * (float)it.label.size();          // the font's glyphs are 0.75 x their height
-        if (tw > it.w * 0.90f) th *= it.w * 0.90f / tw;                 // long labels shrink instead of spilling over
-        text(it.label, it.x, it.y, th, modeSw && !modeOn ? grey : it.enabled || row ? white : grey);
+        const float* tc = modeSw && !modeOn ? grey : it.enabled || row ? white : grey;
+        if (rowText) {   // (a list's row: its own size, shrunk to fit)
+            float th = row ? 0.026f : 0.020f;
+            const float tw = th * 0.75f * (float)it.label.size();
+            if (tw > it.w * 0.90f) th *= it.w * 0.90f / tw;
+            text(it.label, it.x, it.y, th, tc);
+        } else {   // (the page's size for buttons of its size; a label a little long a little smaller, one far too long
+                   //  on two lines)
+            // (a + or - and a short readout, a slider's value: as large as its size allows, a sign not a word)
+            const bool sign = it.label == "+" || it.label == "-" || (it.act == MenuAct::None && it.label.size() <= 5);
+            const int ic = menuIcon(a, it);
+            const MenuItem tb = textBox(it);
+            const float th = sign ? kLetterMax[letterClass(it)] : letter[letterClass(it)], one = fitOne(tb);
+            const float two = ic != icons::None && stacked(it) ? 0.f : fitTwo(tb);   // (under a picture: one line)
+            std::string l1, l2;
+            const bool split = !(one >= 0.8f * th || two <= one) && splitLabel(it.label, l1, l2);
+            const float lh = split ? std::min(th, two) : std::min(th, one);
+            float tx = tb.x;
+            if (ic != icons::None) {
+                const float sz = iconSize(it), tw = 0.75f * lh * (float)(split ? std::max(l1.size(), l2.size()) : it.label.size());
+                float ix = it.x, iy = it.y + it.h * 0.2f;
+                if (!stacked(it)) {
+                    const float left = it.x - (sz * 1.3f + tw) * 0.5f;
+                    ix = left + sz * 0.5f;
+                    iy = it.y;
+                    tx = left + sz * 1.3f + tw * 0.5f;
+                }
+                float u[4];
+                icons::uv(ic, u);
+                a.gfx.drawTexturedPanel(Mat4::fromPose({a.menuPose.q, at(ix, iy, 0.006f)}, {sz, sz, 1}), iconTexture(a), tc, false, u);
+            }
+            if (split) {
+                text(l1, tx, tb.y + lh * 0.62f, lh, tc);
+                text(l2, tx, tb.y - lh * 0.62f, lh, tc);
+            } else text(it.label, tx, tb.y, lh, tc);
+        }
     }
     if (a.rulesOpen && a.rulesStep == 0 && !a.nameEdit) {   // CHOOSE A ROOM: each room from above, its name, who it's for
         // (who each is for; how it plays is the room's options, the owner: the match's format is one of them)
@@ -6094,7 +7350,7 @@ static void drawMenu(App& a) {
         }
     }
     if (games == 0 && !a.ownFail && !a.nameEdit && !a.helpOpen && !a.titleOpen && !a.settingsOpen && !a.xpOpen && !a.bugOpen && !a.reportOpen && !a.rulesOpen && !a.movePlayersOpen && !a.updateOpen &&
-        !a.statsOpen && !a.statsNoticeOpen && !a.trainOpen && a.trainBoard < -1 && !(a.trainer.active() && !otherPage(a))) {
+        !a.statsOpen && !a.replaysOpen && !a.statsNoticeOpen && !a.trainOpen && a.trainBoard < -1 && !(a.trainer.active() && !otherPage(a))) {
         if (int ov = a.net.otherVersion()) {
             const float amber[4] = {1.0f, 0.75f, 0.2f, 1};
             snprintf(buf, sizeof buf, "A GAME ON VERSION %d IS NEARBY", ov);
@@ -6121,10 +7377,10 @@ static void drawMenu(App& a) {
         snprintf(buf, sizeof buf, "STICKS FLY - A SAVE CAMERA - X NEXT - Y AUTO CAMERA   (%d CAMERAS)", (int)a.warps.size());
         text(buf, 0, -0.495f, 0.02f, grey);
     }
-    // HOVER TEXT (0.3.27): the option under the pointer for 0.35 s says what it does, in a box over it (under it near the top)
+    // HOVER TEXT (0.3.27): the option under the pointer for 0.35 s says what it does, in a band at the panel's foot (0.3.28)
     {
         const MenuItem* h = a.menuHover >= 0 && a.menuHover < (int)items.size() ? &items[a.menuHover] : nullptr;
-        const std::string tip = h && (a.settingsOpen || a.rulesOpen) && !a.nameEdit ? menuTip(a, *h) : std::string();
+        const std::string tip = h && (a.settingsOpen || a.rulesOpen || a.replaysOpen) && !a.nameEdit ? menuTip(a, *h) : std::string();
         const int key = tip.empty() ? -1 : (int)h->act * 4096 + (int)(h->ip & 4095);
         if (key != a.tipKey) { a.tipKey = key; a.tipSince = nowSeconds(); }
         if (key >= 0 && nowSeconds() - a.tipSince > 0.35) {
@@ -6137,10 +7393,10 @@ static void drawMenu(App& a) {
             const float th = 0.017f, lh = 0.026f;
             size_t most = 0;
             for (const std::string& l : lines) most = std::max(most, l.size());
-            const float bw = std::min(0.98f, th * 0.75f * (float)most + 0.04f), bh = lh * (float)lines.size() + 0.018f;
-            float y = h->y + h->h * 0.5f + 0.010f + bh * 0.5f;
-            if (y + bh * 0.5f > 0.33f) y = h->y - h->h * 0.5f - 0.010f - bh * 0.5f;   // (near the title: under it)
-            const float x = std::max(-0.5f + bw * 0.5f, std::min(0.5f - bw * 0.5f, h->x));
+            // (in one place, the panel's foot, over POINT AND PULL THE TRIGGER TO SELECT, the panel's width: in a box over the
+            // option it cut through the words around it, whichever way it went (the owner, 2026-12-01: "There is some
+            // overlap on the my replays page"; the box went under MY REPLAYS' tabs, through the notes beside them))
+            const float bw = 0.98f, bh = lh * (float)lines.size() + 0.018f, x = 0.f, y = -0.437f - bh * 0.5f;
             const float tipEdge[4] = {0.3f, 0.85f, 1.0f, 1}, tipBg[4] = {0.01f, 0.02f, 0.045f, 1};
             quad(x, y, bw + 0.006f, bh + 0.006f, 0.028f, tipEdge);
             quad(x, y, bw, bh, 0.029f, tipBg);
@@ -6592,6 +7848,7 @@ static void updateStats(App& a) {
         a.statsNoticeOpen = true;
         a.menuOpen = true;
         a.titleOpen = a.settingsOpen = a.statsOpen = a.reportOpen = a.bugOpen = a.helpOpen = a.rulesOpen = a.movePlayersOpen = false;
+        a.replaysOpen = a.myReplaysOpen = false;
         a.menuPose = {a.viewHead.q, a.viewHead.transform({0, -0.05f, -0.95f})};
     }
     const uint32_t hv = a.watchIp ? a.watchIp : a.net.roomHostVip();   // (watchIp: spectating a match)
@@ -6623,6 +7880,7 @@ static const char* sideName(const App& a, int p);
 // bots ORANGE: any corner a bot plays says BOT; the two ends' careers and names for corners 0 and 1 only)
 static std::string playerLabel(const App& a, int p) {
     if (p < 0 || p >= kMaxPlayers) return "OPEN";
+    if (a.rpPass) return a.rpLabels[p];   // (a replay's picture: its own players' names, never the room's now)
     if (p < a.game.np && a.game.pl[p].isBot && (p == 1 || a.game.np == 4)) return "BOT";
     const RoomInfo& rm = a.watchIp != 0 ? a.watchRoom : a.net.room();
     if (const char* n = rm.nameOf(rm.slot[p])) return n;
@@ -6641,9 +7899,10 @@ static void drawJumbotron(App& a) {
     const Game& g = a.game;
     const float white[4] = {1, 1, 1, 1}, grey[4] = {0.70f, 0.74f, 0.80f, 1}, board[4] = {0.004f, 0.008f, 0.02f, 0.92f};
     char lines[2][5][48];
-    const int nl[2] = {careerLines(a, 0, lines[0]), careerLines(a, 1, lines[1])};
+    // (a replay's screen: its players' names and score only; the careers and The Crowd are the room's now)
+    const int nl[2] = {a.rpPass ? 0 : careerLines(a, 0, lines[0]), a.rpPass ? 0 : careerLines(a, 1, lines[1])};
     const std::string names[2] = {playerLabel(a, 0), playerLabel(a, 1)};
-    const CrowdInfo* crowd = crowdNow(a);
+    const CrowdInfo* crowd = a.rpPass ? nullptr : crowdNow(a);
     for (int f = 0; f < 4; ++f) {
         const Quat q = Quat::axisAngle({0, 1, 0}, f * kPi * 0.5f);
         const Vec3 n = q.rotate({0, 0, 1}), c = Vec3{0, 8.f, 0} + n * 1.712f;
@@ -6681,7 +7940,7 @@ static void drawJumbotron(App& a) {
                 a.gfx.drawPanel(Mat4::fromPose(at(s ? 0.08f : -0.08f, -0.58f + 0.5f * h, 0.003f), {0.08f, h, 1}), bar);
             }
             a.gfx.drawText("HYPE", at(0, -0.66f, 0.004f), 0.05f, grey);
-        } else if (a.net.online() || a.testCrowdOn) {
+        } else if (!a.rpPass && (a.net.online() || a.testCrowdOn)) {
             a.gfx.drawText("FOLLOW LIVE ON YOUR PHONE", at(0, -0.60f, 0.004f), 0.045f, grey);
             a.gfx.drawText(kCrowdSite, at(0, -0.68f, 0.004f), 0.055f, white);
         }
@@ -6827,6 +8086,7 @@ static void drawFlag(App& a, int nation, const Pose& at, float w, const float* r
 
 // the name a side goes by on banners: the country (UNITED STATES) or the end's colour
 static const char* sideName(const App& a, int p) {
+    p &= 1;   // (the two ends' own: a corner past them had read past both arrays; the Unity port's find, 2026-12-03)
     if (const avatar::Nation* N = avatar::nation(a.sideNation[p])) return N->name;
     return a.sideRGB[p][2] > a.sideRGB[p][0] ? "BLUE" : "ORANGE";   // (the colour it shows: next to a country it can swap)
 }
@@ -6842,7 +8102,48 @@ static void applyLook(DrawParams& dp, const AvatarLook& L) {
 // hair, lower = it hangs), with springs and damping, so it lags, swings and settles. Lengths are kept; no point swings
 // more than its chain's limit from rest, or into the head (a sphere round the rig's centre). out[0] = identity (the
 // head); each chain segment's bone maps head space at rest to head space now (hair is drawn with the head's matrix).
-static void swingBones(App& a, const App::SwingRig& rig, int key, const Pose& head, Mat4 out[7], double now) {
+// (0.3.28, the owner, 2026-11-29: "The swept hair is vibrating when i walk instead of waving".) The damping works
+// against the hair's speed past its root, not through the room: walking, every style had been dragged back as if into
+// a wind (1.2 m/s at c 10 pulled SWEPT 4.6 cm, far past its 6 degrees), pinned on its limit and buzzing off it each
+// step. And the head moves through the substeps (its last pose to this one) instead of jumping a frame at the first,
+// which gave the hair a kick each frame. In a simulated walk: the tip's jerk a fourteenth, limit hits 312 to 22
+// THE BODY (0.3.28; the owner, 2026-11-30: "The dreadlock clip into your back body when you are looking up"): hair that
+// hangs is kept out of the upper body as well as the head. A rounded box round the shoulders and the upper back in the
+// torso's bind space (measured on each body's own GRID RUNNER top: the back 12 / 9 cm behind the neck base, the
+// shoulders' tops 3 / -1 cm above it, 21 / 19 cm out to each side; its top rising beside the neck as theirs do), and each
+// hair point 1.5 cm off it: each chain's point and its hair's own end past it (SwingChain::reach)
+struct SwingBody { Mat4 m, inv; int body = 0; };   // (the torso's skin matrix, bind -> world, and back; the body type)
+static bool g_noHairBody = false;   // --nohairbody: pictures without it (a before and after)
+static Vec3 outOfBody(const SwingBody& b, const Vec3& w) {
+    auto xf = [](const Mat4& m, const Vec3& v) {
+        return Vec3{m.m[0] * v.x + m.m[4] * v.y + m.m[8] * v.z + m.m[12], m.m[1] * v.x + m.m[5] * v.y + m.m[9] * v.z + m.m[13],
+                    m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z + m.m[14]};
+    };
+    const bool fem = b.body == 1;
+    Vec3 c{0.f, fem ? -0.205f : -0.185f, fem ? -0.04f : -0.02f};
+    Vec3 h{fem ? 0.19f : 0.21f, fem ? 0.195f : 0.215f, fem ? 0.13f : 0.14f};
+    const float r = 0.05f, margin = 0.015f;
+    const Vec3 p = xf(b.inv, w);
+    // (the shoulders rise toward the neck: the box's flat top is the shoulders' at the joints, and beside the neck, 7 to 12
+    // cm out, they stand 1.5 to 3 cm higher (measured on the tops, masculine and feminine). BOB's strands and the
+    // DREADLOCKS' side locs hang there and sank in, the owner's screenshot, 2026-11-30. The top raised there: a ridge
+    // over each side's slope, none over the neck and spine between, where the nape's hair hangs)
+    const float ax = std::fabs(p.x), x0 = fem ? 0.05f : 0.055f, xp = fem ? 0.07f : 0.075f, x1 = fem ? 0.115f : 0.125f;
+    const float bump = (fem ? 0.03f : 0.04f) * std::max(0.f, std::min(1.f, std::min((ax - x0) / (xp - x0), (x1 - ax) / (x1 - xp))));
+    c.y += 0.5f * bump;
+    h.y += 0.5f * bump;
+    const Vec3 d = p - c;
+    const Vec3 q{std::fabs(d.x) - (h.x - r), std::fabs(d.y) - (h.y - r), std::fabs(d.z) - (h.z - r)};
+    const Vec3 qo{std::max(q.x, 0.f), std::max(q.y, 0.f), std::max(q.z, 0.f)};
+    const float lo = length(qo), dist = lo + std::min(std::max(q.x, std::max(q.y, q.z)), 0.f) - r;
+    if (dist >= margin) return w;
+    Vec3 n = lo > 1e-6f ? qo / lo : q.x >= q.y && q.x >= q.z ? Vec3{1, 0, 0} : q.y >= q.z ? Vec3{0, 1, 0} : Vec3{0, 0, 1};
+    n = {d.x < 0 ? -n.x : n.x, d.y < 0 ? -n.y : n.y, d.z < 0 ? -n.z : n.z};
+    return xf(b.m, p + n * (margin - dist));
+}
+
+static void swingBones(App& a, const App::SwingRig& rig, int key, const Pose& head, Mat4 out[7], double now,
+                       const SwingBody* body = nullptr) {
     App::SwingState& s = a.swings[int64_t(key) * 1024 + rig.id];
     const int nc = (int)rig.chains.size();
     bool reset = !s.init || now - s.t > 0.5;   // first sight, a long pause or a warp: at rest
@@ -6852,30 +8153,41 @@ static void swingBones(App& a, const App::SwingRig& rig, int key, const Pose& he
             for (int j = 0; j < rig.chains[c].n; ++j) { s.X[c][j] = head.transform(rig.chains[c].R[j]); s.V[c][j] = {0, 0, 0}; }
         s.init = true;
         s.t = now;
+        s.head = head;
     }
     const float dt = (float)std::min(0.05, now - s.t);
     if (dt > 0.0005f) {
         s.t = now;
-        Vec3 f = head.q.rotate({0, 0, -1});
-        f.y = 0;
-        const Quat yawQ = length(f) > 1e-4f ? Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z)) : head.q;
-        const Vec3 Cw = head.transform(rig.centre);
         const int sub = 3;
         const float h = dt / sub;
+        Pose hs[sub];
+        Quat qts[sub];
+        for (int it = 0; it < sub; ++it) {   // the head through the substeps
+            const float u = float(it + 1) / sub;
+            hs[it] = {nlerp(s.head.q, head.q, u), lerp(s.head.p, head.p, u)};
+        }
         for (int c = 0; c < nc; ++c) {
             const App::SwingChain& ch = rig.chains[c];
-            const Quat qt = nlerp(yawQ, head.q, ch.follow);
             const float sinL = std::sqrt(std::max(0.f, 1.f - ch.limitCos * ch.limitCos));
+            const Vec3 vRoot = (head.transform(ch.R[0]) - s.head.transform(ch.R[0])) / dt;   // (the root's own speed)
+            for (int it = 0; it < sub; ++it) {
+                Vec3 f = hs[it].q.rotate({0, 0, -1});
+                f.y = 0;
+                const Quat yawQ = length(f) > 1e-4f ? Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z)) : hs[it].q;
+                qts[it] = nlerp(yawQ, hs[it].q, ch.follow);
+            }
             Vec3* X = s.X[c];
             Vec3* V = s.V[c];
             for (int it = 0; it < sub; ++it) {
-                X[0] = head.transform(ch.R[0]);
+                const Quat& qt = qts[it];
+                const Vec3 Cw = hs[it].transform(rig.centre);
+                X[0] = hs[it].transform(ch.R[0]);
                 for (int j = 1; j < ch.n; ++j) {
                     const Vec3 rest = qt.rotate(ch.R[j] - ch.R[j - 1]);
                     const float L = length(ch.R[j] - ch.R[j - 1]);
                     const Vec3 rd = rest / std::max(L, 1e-5f);
                     const Vec3 prev = X[j];
-                    V[j] += ((X[j - 1] + rest - X[j]) * ch.k - V[j] * ch.c) * h;
+                    V[j] += ((X[j - 1] + rest - X[j]) * ch.k - (V[j] - vRoot) * ch.c) * h;
                     X[j] += V[j] * h;
                     const Vec3 o = X[j] - Cw;   // not into the head
                     const float ol = length(o);
@@ -6889,10 +8201,32 @@ static void swingBones(App& a, const App::SwingRig& rig, int key, const Pose& he
                         d = rd * ch.limitCos + perp * sinL;
                     }
                     X[j] = X[j - 1] + d * L;
+                    if (body && !g_noHairBody) {   // and out of the shoulders and back (its length kept, then out once more)
+                        const Vec3 o1 = outOfBody(*body, X[j]);
+                        if (length2(o1 - X[j]) > 1e-12f) {
+                            const Vec3 e = o1 - X[j - 1];
+                            const float el = length(e);
+                            X[j] = outOfBody(*body, el > 1e-5f ? X[j - 1] + e * (L / el) : o1);
+                        }
+                        // the hair's own end, past the chain's last point (its reach, tools/hair_reach.py), kept out too: the
+                        // segment turned out by as much, its length kept (BOB's strands hang 8 cm past its chains, the
+                        // DREADLOCKS' ends half again their chains; their ends swung into the shoulders and the back, the
+                        // owner's screenshots, 2026-11-30: "the hair is clipping into the back")
+                        if (j == ch.n - 1 && ch.reach > 1.001f) {
+                            const Vec3 end = X[j - 1] + (X[j] - X[j - 1]) * ch.reach;
+                            const Vec3 o2 = outOfBody(*body, end);
+                            if (length2(o2 - end) > 1e-12f) {
+                                const Vec3 e = o2 - X[j - 1];
+                                const float el = length(e);
+                                if (el > 1e-5f) X[j] = X[j - 1] + e * (L / el);
+                            }
+                        }
+                    }
                     V[j] = (X[j] - prev) / h;
                 }
             }
         }
+        s.head = head;
     }
     const Quat hinv = head.q.conj();
     for (int b = 0; b < 7; ++b) out[b] = Mat4::identity();
@@ -6965,6 +8299,10 @@ static void preSwing(App& a, int key, const PlayerInput& in, float deg, float tu
     std::vector<avatar::PartDraw> list;
     avatar::drawList(rig, in, in.avatar, list, false);
     Mat4 bones[7];
+    SwingBody body;   // (THE BODY: as drawn)
+    body.m = rig.skin[avatar::BONE_TORSO];
+    body.inv = avatar::affineInverse(body.m);
+    body.body = avatar::bodyType(in.avatar);
     const int steps = (int)std::lround((turn + hold) * 100.f);
     for (const avatar::PartDraw& p : list) {
         auto rg = (p.flags & avatar::PART_HAIR) ? a.swingRigs.find(p.model) : a.swingRigs.end();
@@ -6974,7 +8312,7 @@ static void preSwing(App& a, int key, const PlayerInput& in, float deg, float tu
             Pose h = in.head;
             h.q = g_swingNod ? in.head.q * Quat::axisAngle({1, 0, 0}, deg2rad(deg * (1.f - k)))
                              : Quat::axisAngle({0, 1, 0}, deg2rad(deg * (1.f - k))) * in.head.q;
-            swingBones(a, rg->second, key, h, bones, 1000.0 + t);
+            swingBones(a, rg->second, key, h, bones, 1000.0 + t, &body);
         }
         a.swings[int64_t(key) * 1024 + rg->second.id].t = nowSeconds();   // (the picture then draws this state)
     }
@@ -6988,8 +8326,40 @@ static void preSwing(App& a, int key, const PlayerInput& in, float deg, float tu
 constexpr int kMirrorRig = 0x200000;
 constexpr int kFloorRig = 0x300000;   // (+ the player: their reflection in the floor, FLOOR REFLECTIONS)
 
+// BLINKING (0.3.28): how far an avatar's eyelids are closed (0 open .. 1 shut) at time t (s). A blink in every 4.5 s
+// slot at a random place in it (so 2 to 7 s apart), now and then two; 70 ms down, 110 back up. From the avatar's draw
+// key and the clock alone: no state, nothing sent; its reflection in the floor (kFloorRig + it) blinks with it
+static float blinkAt(int key, double t) {
+    if (key >= kFloorRig && key < kFloorRig + 0x100000) key -= kFloorRig;
+    auto hash01 = [key](int64_t slot, uint32_t salt) {
+        uint32_t x = uint32_t(slot) * 2654435761u ^ uint32_t(key) * 40503u ^ salt * 0x9E3779B9u;
+        x ^= x >> 15; x *= 0x2C1B3C6Du; x ^= x >> 12; x *= 0x297A2D39u; x ^= x >> 15;
+        return (x & 0xFFFFFFu) / 16777216.f;
+    };
+    auto shut = [](double dt) {   // one blink, dt after it starts
+        if (dt < 0.0 || dt > 0.18) return 0.f;
+        const float x = dt < 0.07 ? float(dt / 0.07) : 1.f - float((dt - 0.07) / 0.11);
+        return x * x * (3.f - 2.f * x);
+    };
+    const double slot = 4.5;
+    const int64_t k = (int64_t)std::floor(t / slot);
+    float best = 0.f;
+    for (int64_t s = k - 1; s <= k; ++s) {
+        const double start = s * slot + hash01(s, 1) * (slot - 0.6);
+        best = std::max(best, shut(t - start));
+        if (hash01(s, 2) < 0.2f) best = std::max(best, shut(t - start - 0.28));   // (a double blink)
+    }
+    return best;
+}
+
 // Body (torso, neck, head and its parts, arms) for one player; `pre` places it (miniatures, the builder mirror),
 // preMirror when `pre` has a negative determinant. Hands are drawn by the caller.
+// (THE MIRROR'S FIGURE IN ITS LIGHTER TRIANGLES, mirrorLight: the lower body's parts, the skirt, shorts or trousers; the
+// top, head, hair, mask, visor and headgear at full detail: a top's lighter collar and belt showed at the mirror's
+// distance, and the lower body is most of a figure's triangles)
+static bool bodyPart(const char* m) {
+    return !std::strncmp(m, "av_bottom_", 10) || !std::strncmp(m, "av_sbottom_", 11);
+}
 static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, const Mat4& pre, bool preMirror, bool lod,
                            float flash, int swingKey = -1, const Game* court = nullptr) {
     avatar::RigState& rs = a.rigStates[swingKey >= 0 ? swingKey : team];   // (THE REACH: its own, once a frame)
@@ -7000,6 +8370,10 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
     avatar::stepRig(rs, in, in.avatar, now, a.lastTime > 0 ? a.lastTime : now, !lod);
     if (a.shotArmScale > 0) rs.armScale = a.shotArmScale;
     avatar::Rig rig = avatar::solveRig(in, in.avatar, &rs);
+    SwingBody hairBody;   // (THE BODY: hanging hair kept out of the shoulders and back)
+    hairBody.m = rig.skin[avatar::BONE_TORSO];
+    hairBody.inv = avatar::affineInverse(hairBody.m);
+    hairBody.body = avatar::bodyType(in.avatar);
     if (court && court->pl[team].isBot && court->tun.botIdle) {
         const Vec3 fwd = court->facing(team);
         const float step = dot(in.head.p - court->tun.start[team], {-fwd.z, 0, fwd.x});
@@ -7115,6 +8489,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
                   P.m[1] * in.head.p.x + P.m[5] * in.head.p.y + P.m[9] * in.head.p.z + P.m[13],
                   P.m[2] * in.head.p.x + P.m[6] * in.head.p.y + P.m[10] * in.head.p.z + P.m[14]};
     const bool farAway = lod || (!preMirror && length(hw - a.viewHead.p) > kFarAway);
+    const float blink = a.shotBlink >= 0.f ? a.shotBlink : a.shotEyesOpen ? 0.f : blinkAt(swingKey >= 0 ? swingKey : team, now);
     for (const avatar::PartDraw& p : list) {
         auto it = a.avModels.find(p.model);
         if (it == a.avModels.end()) {   // a face's own part missing (e.g. a face shield not fitted yet): the base head's
@@ -7126,7 +8501,8 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
         DrawParams dp;
         float swing4[4] = {0, 0, 0, 0};
         applyLook(dp, L);
-        dp.distant = farAway;
+        dp.distant = farAway || (a.figureFar && bodyPart(p.model));   // (the mirror's and the title's: the lower body only)
+        dp.blink = blink;
         if (p.flags & avatar::PART_SKINNED) {   // BUILD 4 and 5 (0.3.27): the body's own shape, every outfit moved by its grid
             const int bld = avatar::get(in.avatar, avatar::F_BUILD) - avatar::kShapedBuild, bi = avatar::bodyType(in.avatar);
             if (bld >= 0 && bld < 2 && a.buildShape[bi][bld]) {
@@ -7146,13 +8522,15 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
             if (rig.twisted && !a.noTwist) dp.twist = rig.twist;   // (FOREARM TWIST)
             auto sw = a.swishShapes.find(it->first);
             if (sw != a.swishShapes.end()) {   // (TENNIS SKIRT / KILT: its swing, and the hem lifted as it swings out)
-                const avatar::Swish& s = rs.swish;
+                const avatar::Swish& s = sw->second.kind == 4 ? rs.cape : rs.swish;   // (the HOPLITE CLOAK's cloak: its own)
                 const float x = a.shotSwishOn ? a.shotSwish[0] : s.x, z = a.shotSwishOn ? a.shotSwish[1] : s.z;
                 const float len = std::max(0.1f, (sw->second.waistY - sw->second.hemY) * 0.6f);
                 swing4[0] = x; swing4[1] = z; swing4[2] = a.shotSwishOn ? a.shotSwish[2] : s.twist;
                 // (the hem lifted as it swings out: a circle skirt's more, the poodle skirt's, 2026-11-27)
-                swing4[3] = std::min(s.kind == 2 ? 0.035f : 0.018f, (x * x + z * z) / (2.f * len));
+                swing4[3] = std::min(s.kind == 2 || s.kind == 4 ? 0.035f : 0.018f, (x * x + z * z) / (2.f * len));   // (the HOPLITE CLOAK's too)
                 dp.swish = swing4;
+                dp.swishFlow[0] = s.flow;   // (the cloak's ripple; a picture: a still one, mid-wave)
+                dp.swishFlow[1] = a.shotSwishOn ? (s.kind == 4 ? 0.025f : 0.f) : avatar::flowAmount(s);
                 dp.swishShape = &sw->second;
             }
         }
@@ -7200,7 +8578,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
                     }
                     rig = &sr->second;
                 }
-                swingBones(a, *rig, swingKey >= 0 ? swingKey : team, in.head, swing, nowSeconds());
+                swingBones(a, *rig, swingKey >= 0 ? swingKey : team, in.head, swing, nowSeconds(), &hairBody);
                 if (moved) {   // its bones work on the moved rest pose: the part is drawn moved, its bones in its own frame
                     const Mat4 to = Mat4::fromPose({Quat{}, off}), back = Mat4::fromPose({Quat{}, -off});
                     for (Mat4& b : swing) b = back * b * to;
@@ -7222,7 +8600,8 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
             // that part still while the rest swung: crumpled; the owner, 2026-11-27: "the high pigtails don't work with
             // several face shields, masks, hats". One out under a helmet's rim: kept in by the helmet, not the face shield)
             const bool tailOut = tail && length(off) > 1e-4f;
-            if (!tuckFree && (!tail || tailOut)) {
+            const bool antennae = it->first.rfind("av_gear_", 0) == 0;   // (SCARAB's antennae: on its head, not under it)
+            if (!tuckFree && !antennae && (!tail || tailOut)) {
                 hairTuck(a, in.avatar, dp, !tail && it->first.rfind("av_mask_4_", 0) != 0);   // (the BANDANA's cloth: over the face shield)
                 dp.tuckC[0] -= off.x; dp.tuckC[1] -= off.y; dp.tuckC[2] -= off.z;   // (the tuck map is in head space)
             }
@@ -7392,7 +8771,7 @@ static const float kBColX[2] = {-0.205f, 0.205f};            // (the right panel
 static const float kBHalfW = 0.435f, kBHalfWL = 0.23f, kBTop = 0.52f;
 struct BuilderRow { avatar::Field f; int col, row; };
 static const BuilderRow kBuilderRows[] = {
-    {avatar::F_HEADGEAR, 0, 0}, {avatar::F_HAIR, 0, 1}, {avatar::F_FACE, 0, 2}, {avatar::F_FACIALHAIR, 0, 3},
+    {avatar::F_HEADGEAR, 0, 0}, {avatar::F_HAIR, 0, 1}, {avatar::F_FACE, 0, 2}, {avatar::F_FACIALHAIR, 0, 3}, {avatar::F_EYECOLOR, 1, 3},
     {avatar::F_VISOR, 0, 4}, {avatar::F_MASK, 0, 5}, {avatar::F_SUIT, 0, 6}, {avatar::F_GAUNTLET, 0, 7}, {avatar::F_LOWER, 0, 8},
     {avatar::F_SIDECOLOR, 1, 0},   // (SIDE COLOR, 0.3.27: your end and ball; a country's own while you wear one)
     {avatar::F_HAIRCOLOR, 1, 1}, {avatar::F_SKIN, 1, 2}, {avatar::F_VISORTINT, 1, 4}, {avatar::F_PATTERN, 1, 5},
@@ -7420,11 +8799,18 @@ static float builderLooksY(const App& a) { int r[5]; return builderRowY(builderL
 static const float kLookRowH = 0.085f, kLookLabelUp = 0.037f, kLookBtnX = 0.145f, kLookBtnW = 0.13f, kLookBtnH = 0.04f;
 static float lookRowY(const App& a, int k) { return builderLooksY(a) - 0.08f - k * kLookRowH; }
 static float builderBottomL(const App& a) { return lookRowY(a, 2) - 0.055f; }
-// the PRESET row: the presets, then COUNTRY FLAG (the team kit of a country, chosen in the row below)
-static int presetSlots() { return avatar::presetCount() + 1; }
+// the PRESET row: the presets, then COUNTRY FLAG (the team kit of a country, chosen in the row below), then TEAM LOGO
+// (a team's, likewise: the teams apart from the countries)
+static int presetSlots() { return avatar::presetCount() + 2; }
 static int presetSlot(const App& a) { return ((a.presetIdx % presetSlots()) + presetSlots()) % presetSlots(); }
+static bool flagSlot(const App& a) { return presetSlot(a) >= avatar::presetCount(); }   // (COUNTRY FLAG or TEAM LOGO)
+static int presetFor(const AvatarDesc& d) {   // (wearing a country or a team: its preset slot)
+    const int n = avatar::nationOf(d);
+    return !n ? 0 : avatar::isTeam(n) ? avatar::presetCount() + 1 : avatar::presetCount();
+}
 static const char* presetLabel(const App& a) {
-    return presetSlot(a) == avatar::presetCount() ? "COUNTRY FLAG" : avatar::presetName(presetSlot(a));
+    return presetSlot(a) == avatar::presetCount() ? "COUNTRY FLAG" : presetSlot(a) == avatar::presetCount() + 1 ? "TEAM LOGO"
+                                                                                                                 : avatar::presetName(presetSlot(a));
 }
 
 // hit codes: field * 2 (+1 = next), 100 / 101 preset prev / next, 102 random, 103 save and apply, 104 / 105 country
@@ -7492,8 +8878,9 @@ static void openBuilder(App& a, const PlayerInput& in) {
     a.builderStart = a.myAvatar;
     a.menuOpen = false;
     a.prevBuilderTrig = true;
-    a.presetIdx = avatar::nationOf(a.myAvatar) ? avatar::presetCount() : 0;   // (wearing a country: COUNTRY FLAG)
+    a.presetIdx = presetFor(a.myAvatar);   // (wearing a country: COUNTRY FLAG; a team: TEAM LOGO)
     a.nationOrder = avatar::nationOrder(a.nationPicks);   // (fixed while it's open: the picks change when it closes)
+    a.teamOrder = avatar::nationOrder(a.nationPicks, true);
     a.lookConfirm = -1;
     LOGI("avatar builder: open");
 }
@@ -7516,7 +8903,8 @@ static void closeBuilder(App& a) {
 static void builderActivate(App& a, int hit) {
     AvatarDesc& d = a.myAvatar;
     if (a.nationOrder.empty()) a.nationOrder = avatar::nationOrder(a.nationPicks);
-    const std::vector<int>& order = a.nationOrder;
+    if (a.teamOrder.empty()) a.teamOrder = avatar::nationOrder(a.nationPicks, true);
+    const std::vector<int>& order = avatar::isTeam(avatar::nationOf(d)) ? a.teamOrder : a.nationOrder;   // (the row below's list)
     const int confirm = a.lookConfirm != -1 && nowSeconds() < a.lookConfirmUntil ? a.lookConfirm : -1;
     a.lookConfirm = -1;   // (any other press: SURE? goes back to SAVE or CLEAR)
     if (hit >= 0 && hit < 100) {
@@ -7531,7 +8919,7 @@ static void builderActivate(App& a, int hit) {
         if (decided) {
             const avatar::Nation* N = avatar::nation(nat);
             d = avatar::leaveCountry(d);
-            if (presetSlot(a) == avatar::presetCount()) a.presetIdx = 0;   // (no COUNTRY FLAG preset now)
+            if (flagSlot(a)) a.presetIdx = 0;   // (no COUNTRY FLAG or TEAM LOGO preset now)
             LOGI("avatar: %s left for custom (%s)", N ? N->name : "the country", avatar::fieldName(f));
             if (f == avatar::F_SIDECOLOR && N) {
                 avatar::set(d, f, avatar::nearestSideColor(N->team[0]));
@@ -7539,14 +8927,17 @@ static void builderActivate(App& a, int hit) {
                 return;
             }
         }
-        avatar::set(d, f, avatar::get(d, f) + ((hit & 1) ? 1 : -1));
+        avatar::set(d, f, avatar::stepOption(f, avatar::get(d, f), (hit & 1) ? 1 : -1));
         LOGI("avatar: %s -> %s", avatar::fieldName(f), avatar::shownName(d, f));
     } else if (hit == 100 || hit == 101) {
         a.presetIdx = presetSlot(a) + (hit == 101 ? 1 : -1);
         if (presetSlot(a) == avatar::presetCount()) {   // COUNTRY FLAG: the look stays, the country's kit goes on
             // (the last country chosen this time, else the top of the COUNTRY order: your most chosen, or A-Z)
-            const bool last = a.lastNation >= 1 && a.lastNation <= avatar::nationCount();
-            avatar::set(d, avatar::F_NATION, last ? a.lastNation : order[0]);
+            const bool last = a.lastNation >= 1 && a.lastNation <= avatar::nationCount() && !avatar::isTeam(a.lastNation);
+            avatar::set(d, avatar::F_NATION, last ? a.lastNation : a.nationOrder[0]);
+        } else if (presetSlot(a) == avatar::presetCount() + 1) {   // TEAM LOGO: the same, a team's (the TEAM order's)
+            const bool last = avatar::isTeam(a.lastTeam) && a.lastTeam <= avatar::nationCount();
+            if (!a.teamOrder.empty()) avatar::set(d, avatar::F_NATION, last ? a.lastTeam : a.teamOrder[0]);
         } else {
             d = avatar::preset(presetSlot(a));
         }
@@ -7557,8 +8948,8 @@ static void builderActivate(App& a, int hit) {
         i = i >= m ? 0 : (i + (hit == 105 ? 1 : m - 1)) % m;
         const int v = order[i];
         avatar::setNation(d, v);
-        a.lastNation = v;
-        LOGI("avatar: country %s", avatar::nation(v)->name);
+        (avatar::isTeam(v) ? a.lastTeam : a.lastNation) = v;
+        LOGI("avatar: %s %s", avatar::isTeam(v) ? "team" : "country", avatar::nation(v)->name);
     } else if (hit == 107 || hit == 108) {   // COUNTRY KIT (two choices: either arrow swaps them)
         avatar::setOwnKit(d, !avatar::ownKit(d));
         LOGI("avatar: country kit %s", avatar::ownKit(d) ? "MY OUTFIT" : "TEAM JERSEY");
@@ -7567,8 +8958,8 @@ static void builderActivate(App& a, int hit) {
         if (act == 0) {   // WEAR: the saved look goes on (SAVE AND APPLY keeps it, CANCEL goes back)
             if (!a.myLookSaved[k]) return;
             d = a.myLooks[k];
-            if (const int n = avatar::nationOf(d)) { a.presetIdx = avatar::presetCount(); a.lastNation = n; }
-            else if (presetSlot(a) == avatar::presetCount()) a.presetIdx = 0;
+            if (const int n = avatar::nationOf(d)) { a.presetIdx = presetFor(d); (avatar::isTeam(n) ? a.lastTeam : a.lastNation) = n; }
+            else if (flagSlot(a)) a.presetIdx = 0;
             LOGI("avatar: wearing LOOK %d", k + 1);
         } else if (a.myLookSaved[k] && confirm != hit) {   // SAVE over a filled slot, or CLEAR: SURE? for 3 s first
             a.lookConfirm = hit;
@@ -7652,16 +9043,10 @@ static float grappleOpen(float trigger) {
     const float t = clampf((trigger - 0.05f) / 0.80f, 0.f, 1.f);
     return t * t * (3.f - 2.f * t);
 }
-static void drawGrapple(App& a, int k, const Mat4& gm, const Mat4& fist, const DrawParams& dp, int pass, float trigger,
-                        bool left) {
-    const App::GrappleRig& G = a.grapple[k];
+// ...the tether, from E (the emitter, in gm's frame: the left hand's mirrored) to the held ball
+static void drawGrappleTether(App& a, const Mat4& gm, const Vec3& E, const DrawParams& dp, int pass, float trigger,
+                              bool left) {
     const float t = grappleOpen(trigger);
-    for (int f = 0; f < 5; ++f) {
-        if (!a.gauntletFinger[k][f].valid()) continue;
-        const Quat q = nlerp(Quat{}, fromTo(G.rest[f], G.open[f]), t);
-        const Mat4 H = Mat4::fromPose({q, G.piv[f] - q.rotate(G.piv[f])});
-        a.gfx.draw(a.gauntletFinger[k][f], fist * H * g_lancerLocal, dp, pass);
-    }
     if (pass != 1 || t < 0.02f || !a.grappleBeam.valid()) return;
     static const float white[4] = {1, 1, 1, 1};
     const float* glow = dp.channels ? dp.channels[avatar::CH_GLOW] : white;
@@ -7669,7 +9054,6 @@ static void drawGrapple(App& a, int k, const Mat4& gm, const Mat4& fist, const D
     pp.mirrored = dp.mirrored;
     for (int c = 0; c < 3; ++c) pp.tintMul[c] = glow[c] * (0.7f + 0.6f * t);
     pp.uvOff[1] = wrapUV(-(nowSeconds() - a.startTime) * 2.4);   // the plasma running out along the tether
-    const Vec3 E = avatar::fistPose().transform(G.emit);            // in gm's frame (the left hand's mirrored)
     Vec3 B = a.game.holdLocal(left ? 0 : 1);   // (the held ball, in the grip's space; gm mirrors the left hand's)
     if (left) B.x = -B.x;
     const Vec3 D = B - E;
@@ -7682,26 +9066,420 @@ static void drawGrapple(App& a, int k, const Mat4& gm, const Mat4& fist, const D
     pp.alphaMul = 0.8f;
     a.gfx.draw(a.grappleFlare, gm * Mat4::fromPose({Quat{}, B}, {0.056f * t, 0.056f * t, 0.056f * t}), pp, pass);
 }
+static void drawGrapple(App& a, int k, const Mat4& gm, const Mat4& fist, const DrawParams& dp, int pass, float trigger,
+                        bool left) {
+    const App::GrappleRig& G = a.grapple[k];
+    const float t = grappleOpen(trigger);
+    for (int f = 0; f < 5; ++f) {
+        if (!a.gauntletFinger[k][f].valid()) continue;
+        const Quat q = nlerp(Quat{}, fromTo(G.rest[f], G.open[f]), t);
+        const Mat4 H = Mat4::fromPose({q, G.piv[f] - q.rotate(G.piv[f])});
+        a.gfx.draw(a.gauntletFinger[k][f], fist * H * g_lancerLocal, dp, pass);
+    }
+    drawGrappleTether(a, gm, avatar::fistPose().transform(G.emit), dp, pass, trigger, left);
+}
 
-// a gauntlet: gm = (pre *) grip * the hand's mirror (h: 0 left, mirrored). Plate gauntlets are drawn as the hand and
-// the cuff, the cuff in its tuned pose against the hand (avatar::cuffPose; identity unless the TUNING tool moved it);
-// the grapple gauntlets open with that hand's trigger
+// the lancer's sections that are its controller and its fist (tools/blender/make_props.py lancer(); a model's sections are
+// its materials A-Z: 0-2 ctrl_body, ctrl_button, ctrl_face, 3-5 the armour (gaunt_dark, gaunt_glow, gaunt_shell), 6 glove):
+// left out when a real controller's model is drawn, in its own glove (ctlhand)
+static constexpr uint64_t kLancerController = 0x47;
+
+// THE CONTROLLER IN YOUR HAND: the glove's fingers bent with the controller (the owner, 2026-12-02: "when i pull the
+// trigger, nothing visually shows me that"): each finger's three joints turned about its bend axis (a right-handed turn
+// closes it), each bone carrying the ones past it. The index finger follows the trigger: pulled all the way, 11.9
+// degrees at the knuckle, the other two joints straightening 1.5 and 1.1 (fitted on the headset's own model, its trigger
+// pulled 18.2 degrees, so the finger stays on it, 0.8-2 mm clear). The other three close with the grip: let go, they
+// open off the handle (10, 14 and 7 degrees at the three joints: their tips 2-3 cm out); squeezed, they are round it, the
+// middle finger's tip following the grip button in (pressed 8.8 degrees: 1.8, 5.5, 3.9). The thumb stays on the stick
+static void ctlFingerBones(const App::CtlFinger& r, int f, float trigger, float squeeze, Mat4 bones[9]) {
+    static const float kIndex[3] = {11.9f, -1.5f, -1.1f}, kOpen[3] = {-10.f, -14.f, -7.f}, kMiddle[3] = {1.8f, 5.5f, 3.9f};
+    const float t = std::min(1.f, std::max(0.f, trigger)), s = std::min(1.f, std::max(0.f, squeeze));
+    for (int k = 0; k < 9; ++k) bones[k] = Mat4::identity();
+    Mat4 acc = Mat4::identity();
+    for (int i = 0; i < 3; ++i) {
+        const float th = f == 0 ? kIndex[i] * t : f <= 3 ? kOpen[i] * (1.f - s) + (f == 1 ? kMiddle[i] * s : 0.f) : 0.f;
+        const Quat q = Quat::axisAngle(r.axis, deg2rad(th));
+        acc = acc * Mat4::fromPose({q, r.joint[i] - q.rotate(r.joint[i])});
+        bones[i + 1] = acc;
+    }
+}
+
+// THE LIVE HAND: the side's model and weights, the first time either is wanted
+static bool liveSkinReady(App& a, int h) {
+    if (!a.liveTried[h]) {
+        a.liveTried[h] = true;
+        const std::string name = h ? "hand_live_right" : "hand_live_left";
+        std::vector<uint8_t> skw, mdl;
+        // (the shipped .mdl is slim, SMDQ: expanded first, as loadModel does, so its vertices are the ones it draws;
+        // the owner's headset, 2026-12-02: refused as it came, the posed hand drawn while the headset gave her hands)
+        if (assetRead(name + ".skw", skw) && assetRead(name + ".mdl", mdl) && unpackModel(mdl) &&
+            livehand::parse(skw.data(), skw.size(), mdl.data(), mdl.size(), a.liveSkin[h]))
+            a.gfx.loadModel(name.c_str(), a.liveHand[h]);
+        else
+            LOGW("live hand: %s missing or not its .skw's (the posed hand is drawn)", name.c_str());
+    }
+    return a.liveHand[h].valid();
+}
+// ...posed from its joints at a frame's first draw
+static bool liveHandReady(App& a, int h) {
+    if (!liveSkinReady(a, h)) return false;
+    if (a.liveDrawn[h] != a.liveFrame) {
+        a.liveDrawn[h] = a.liveFrame;
+        livehand::pose(a.liveSkin[h], a.liveJoint[h], a.liveVerts);
+        a.gfx.updateVertices(a.liveHand[h], a.liveVerts.data(), a.liveVerts.size());
+    }
+    return true;
+}
+
+
+// EVERY GAUNTLET ROUND THE CONTROLLER (0.3.28 item 21; the owner, 2026-12-02: "the controllers that you did for the
+// controller work is amazing and really fixes some realities. Especially the visual knuckle guard locations compared to
+// the hit box, that needs to be a fix for all the gauntlets also"): the plate and grapple gauntlets drawn as the
+// CONTROLLER is, a hand round the headset's controller where the headset says it is, their armour on that hand. Its
+// joints: your own as the headset poses them (THE LIVE HAND); anyone else's, and yours when the headset doesn't pose
+// them, the owner's own hands round MOJO's Touch Plus (her LIVEHAND lines, 2026-12-02 14:19: the hand astrobleem's
+// hand_quest3 was made from), the fingers moved with the trigger and grip as the CONTROLLER glove's are
+// (ctlFingerBones), taken as her hands with the grip held and the trigger let go. In each controller's own grip frame
+// (OpenXR's joints: -Z along the bone toward the tip, +Y out of the back of the hand; a finger closes about its -X)
+static const float kRefHand[2][livehand::kJoints][7] = {   // (each joint's turn x y z w, then its place)
+    {   // [0] left
+     {-0.30521f, 0.45840f, 0.55210f, 0.62602f, -0.03920f, 0.00008f, 0.00648f},
+     {-0.30521f, 0.45840f, 0.55210f, 0.62602f, -0.03277f, 0.05926f, 0.03693f},
+     {-0.22162f, -0.15629f, 0.06829f, 0.96010f, -0.02352f, 0.03495f, -0.00513f},
+     {-0.33907f, -0.06599f, 0.10874f, 0.93212f, -0.01278f, 0.02180f, -0.03286f},
+     {-0.41918f, -0.16152f, 0.03634f, 0.89268f, -0.00613f, 0.00093f, -0.05859f},
+     {-0.41918f, -0.16152f, 0.03634f, 0.89268f, 0.00208f, -0.01804f, -0.07394f},
+     {-0.30521f, 0.45840f, 0.55210f, 0.62602f, -0.02954f, 0.03602f, -0.00823f},
+     {-0.47039f, 0.30110f, 0.63722f, 0.53107f, -0.04911f, -0.01781f, -0.02320f},
+     {-0.62219f, 0.00962f, 0.73658f, 0.26502f, -0.03851f, -0.05132f, -0.03747f},
+     {-0.69258f, -0.17146f, 0.69887f, 0.05007f, -0.01635f, -0.05968f, -0.04295f},
+     {-0.69258f, -0.17146f, 0.69887f, 0.05007f, 0.00383f, -0.05619f, -0.04258f},
+     {-0.30521f, 0.45840f, 0.55210f, 0.62602f, -0.02539f, 0.02567f, 0.01554f},
+     {-0.64025f, 0.08229f, 0.73852f, 0.19467f, -0.05301f, -0.02551f, -0.00259f},
+     {-0.66949f, -0.20595f, 0.70978f, -0.07463f, -0.01379f, -0.04143f, -0.00974f},
+     {-0.60663f, -0.43064f, 0.57873f, -0.33409f, 0.01115f, -0.03089f, -0.01026f},
+     {-0.60663f, -0.43064f, 0.57873f, -0.33409f, 0.02061f, -0.01043f, -0.00783f},
+     {-0.30521f, 0.45840f, 0.55210f, 0.62602f, -0.03472f, 0.02098f, 0.03616f},
+     {-0.63433f, 0.07947f, 0.75797f, 0.12961f, -0.04692f, -0.02804f, 0.01714f},
+     {-0.60454f, -0.28119f, 0.71610f, -0.20657f, -0.01023f, -0.03915f, 0.01001f},
+     {-0.43760f, -0.56275f, 0.54501f, -0.44134f, 0.00969f, -0.02181f, 0.00707f},
+     {-0.43760f, -0.56275f, 0.54501f, -0.44134f, 0.00926f, 0.00036f, 0.00743f},
+     {-0.34853f, 0.55055f, 0.64207f, 0.40394f, -0.03101f, 0.01761f, 0.04331f},
+     {-0.59526f, 0.03278f, 0.80279f, 0.01108f, -0.03088f, -0.02752f, 0.03642f},
+     {-0.53585f, -0.28805f, 0.72734f, -0.31759f, -0.00154f, -0.02954f, 0.02753f},
+     {-0.34991f, -0.54158f, 0.58892f, -0.48727f, 0.01057f, -0.01412f, 0.02226f},
+     {-0.34991f, -0.54158f, 0.58892f, -0.48727f, 0.00854f, 0.00309f, 0.01930f},
+    },
+    {   // [1] right
+     {-0.29889f, -0.46445f, -0.55112f, 0.62547f, 0.03828f, 0.00045f, 0.00708f},
+     {-0.29889f, -0.46445f, -0.55112f, 0.62547f, 0.03077f, 0.05959f, 0.03738f},
+     {-0.22191f, 0.14822f, -0.06503f, 0.96154f, 0.02238f, 0.03518f, -0.00480f},
+     {-0.33860f, 0.05753f, -0.10648f, 0.93311f, 0.01217f, 0.02194f, -0.03268f},
+     {-0.41972f, 0.15294f, -0.03485f, 0.89400f, 0.00611f, 0.00100f, -0.05850f},
+     {-0.41972f, 0.15294f, -0.03485f, 0.89400f, -0.00169f, -0.01805f, -0.07397f},
+     {-0.29889f, -0.46445f, -0.55112f, 0.62547f, 0.02843f, 0.03632f, -0.00782f},
+     {-0.51636f, -0.23152f, -0.68028f, 0.46581f, 0.04876f, -0.01731f, -0.02250f},
+     {-0.61079f, -0.02993f, -0.73800f, 0.28530f, 0.03029f, -0.04750f, -0.03613f},
+     {-0.67943f, 0.10230f, -0.71656f, 0.12022f, 0.00880f, -0.05705f, -0.04226f},
+     {-0.67943f, 0.10230f, -0.71656f, 0.12022f, -0.01165f, -0.05739f, -0.04340f},
+     {-0.29889f, -0.46445f, -0.55112f, 0.62547f, 0.02412f, 0.02587f, 0.01599f},
+     {-0.63447f, -0.08693f, -0.74214f, 0.19781f, 0.05244f, -0.02497f, -0.00183f},
+     {-0.66538f, 0.20310f, -0.71497f, -0.06955f, 0.01349f, -0.04128f, -0.00955f},
+     {-0.60460f, 0.42997f, -0.58478f, -0.32803f, -0.01155f, -0.03100f, -0.01043f},
+     {-0.60460f, 0.42997f, -0.58478f, -0.32803f, -0.02125f, -0.01064f, -0.00814f},
+     {-0.29889f, -0.46445f, -0.55112f, 0.62547f, 0.03312f, 0.02133f, 0.03664f},
+     {-0.62842f, -0.08361f, -0.76187f, 0.13286f, 0.04609f, -0.02756f, 0.01780f},
+     {-0.60076f, 0.27961f, -0.72149f, -0.20090f, 0.00961f, -0.03904f, 0.01015f},
+     {-0.43649f, 0.56371f, -0.55038f, -0.43449f, -0.01044f, -0.02191f, 0.00691f},
+     {-0.43649f, 0.56371f, -0.55038f, -0.43449f, -0.01023f, 0.00027f, 0.00728f},
+     {-0.34109f, -0.55521f, -0.64252f, 0.40319f, 0.02934f, 0.01792f, 0.04374f},
+     {-0.58926f, -0.03587f, -0.80701f, 0.01490f, 0.02977f, -0.02720f, 0.03685f},
+     {-0.53203f, 0.28762f, -0.73280f, -0.31181f, 0.00058f, -0.02952f, 0.02754f},
+     {-0.34838f, 0.54331f, -0.59389f, -0.48036f, -0.01161f, -0.01422f, 0.02209f},
+     {-0.34838f, 0.54331f, -0.59389f, -0.48036f, -0.00971f, 0.00301f, 0.01916f},
+    }
+};
+static Pose refJoint(int side, int j) {
+    const float* r = kRefHand[side][j];
+    return {Quat{r[0], r[1], r[2], r[3]}, {r[4], r[5], r[6]}};
+}
+// a finger's three bending joints (its proximal j0 and the two after it) each closed th[i] degrees about its own -X
+// (opened if negative), each carrying the joints past it, the tip's too
+static void bendFinger(Pose J[], int j0, const float th[3]) {
+    Pose acc{Quat{}, {0, 0, 0}};
+    for (int i = 0; i < 4; ++i) {
+        Pose& p = J[j0 + i];
+        p = acc * p;
+        if (i == 3 || th[i] == 0.f) continue;
+        const Quat r = Quat::axisAngle(p.q.rotate({-1, 0, 0}), deg2rad(th[i]));
+        acc = Pose{r, p.p - r.rotate(p.p)} * acc;
+        p.q = r * p.q;
+    }
+}
+// the grapple gauntlets' fingers opened with the trigger (grappleOpen): each finger joint's turn from the joint before
+// it taken o of the way to none, the finger straight out along its metacarpal; the thumb half as far
+static void openHand(Pose J[], float o) {
+    if (o <= 0.f) return;
+    Pose src[livehand::kJoints];
+    std::memcpy(src, J, sizeof src);
+    auto chain = [&](int first, int last, float t) {
+        for (int j = first; j <= last; ++j) {
+            const Pose &P = src[j - 1], &C = src[j];
+            const Quat L = nlerp(P.q.conj() * C.q, Quat{}, t);
+            const Vec3 r = P.q.conj().rotate(C.p - P.p);
+            J[j] = {J[j - 1].q * L, J[j - 1].p + J[j - 1].q.rotate(r)};
+        }
+    };
+    for (int m : {6, 11, 16, 21}) chain(m + 1, m + 4, o);
+    chain(3, 5, 0.5f * o);
+}
+// hand h's joints as drawn (h: 0 left, 1 right): the headset's (live), else the owner's with this trigger and grip
+// (each to 1/32, so the players' hands in the same pose are posed once); a grapple gauntlet's opened with the trigger,
+// but never your own where the headset poses it: your fingers stay round the controller as they are (the owner,
+// 2026-12-02, of the claws opening on her own hand: "not sure if this would add confusion to the controllers or not";
+// on keeping her own fingers and the others seeing the claws open, "yes")
+static void handJoints(const App& a, int h, bool live, float trigger, float squeeze, bool grapple,
+                       Pose J[livehand::kJoints]) {
+    static const float kIndex[3] = {11.9f, -1.5f, -1.1f}, kOpen[3] = {-10.f, -14.f, -7.f};
+    static const float kMiddle[3] = {1.8f, 5.5f, 3.9f};
+    const float t = std::round(clampf(trigger, 0.f, 1.f) * 32.f) / 32.f;
+    const float s = std::round(clampf(squeeze, 0.f, 1.f) * 32.f) / 32.f;
+    if (live) {
+        std::memcpy(J, a.liveJoint[h], sizeof(Pose) * livehand::kJoints);
+    } else {
+        for (int j = 0; j < livehand::kJoints; ++j) J[j] = refJoint(h, j);
+        float th[3];
+        for (int i = 0; i < 3; ++i) th[i] = kIndex[i] * t;
+        bendFinger(J, 7, th);
+        for (int i = 0; i < 3; ++i) th[i] = (kOpen[i] - kMiddle[i]) * (1.f - s);   // (her grip held: the middle's in)
+        bendFinger(J, 12, th);
+        for (int i = 0; i < 3; ++i) th[i] = kOpen[i] * (1.f - s);
+        bendFinger(J, 17, th);
+        bendFinger(J, 22, th);
+    }
+    if (grapple && !live) openHand(J, grappleOpen(t));
+}
+// THE LIVE HAND's model posed from J: in the glove's colour (the plate gauntlets; the PHANTOM's and the ARC CLAW's dark,
+// as their fists' were), or in its own skin (the CONTROLLER's). The last few poses of each side are kept posed (a hand is
+// drawn per eye and pass, a mirror's again)
+enum HandLook { HAND_GLOVE, HAND_DARK, HAND_SKIN };
+static Model* posedHand(App& a, int side, const Pose J[livehand::kJoints], HandLook look) {
+    if (!liveSkinReady(a, side)) return nullptr;
+    App::GloveSlot* slot = nullptr;
+    for (App::GloveSlot& g : a.gloves[side]) {
+        if (g.used && g.model.valid() && std::memcmp(g.joints, J, sizeof g.joints) == 0) { slot = &g; break; }
+        if (!slot || g.used < slot->used) slot = &g;
+    }
+    if (!slot->used || std::memcmp(slot->joints, J, sizeof slot->joints) != 0) {
+        if (!slot->model.valid()) {
+            if (!a.gfx.loadModel(side ? "hand_live_right" : "hand_live_left", slot->model)) return nullptr;
+            slot->skin = slot->model.mats;
+        }
+        std::memcpy(slot->joints, J, sizeof slot->joints);
+        livehand::pose(a.liveSkin[side], J, a.liveVerts);
+        a.gfx.updateVertices(slot->model, a.liveVerts.data(), a.liveVerts.size());
+    }
+    slot->used = ++a.gloveTick;
+    if (look == HAND_SKIN) {
+        slot->model.mats = slot->skin;
+        return &slot->model;
+    }
+    const bool dark = look == HAND_DARK;
+    for (Material& m : slot->model.mats) {   // (tools/blender/palette.py 'glove', 'gaunt_dark')
+        const float c[3] = {dark ? 0.07f : 0.30f, dark ? 0.075f : 0.30f, dark ? 0.085f : 0.32f};
+        m.shader = SH_LIT;
+        for (int i = 0; i < 3; ++i) m.tint[i] = c[i];
+        m.tint[3] = 1.f;
+        for (float& e : m.emissive) e = 0.f;
+        m.flags = dark ? 0u : 2u << 8;
+        m.diffuse = m.mask = 0;
+    }
+    return &slot->model;
+}
+// the armour's two parts' joints (gauntlet_K_live_<side>_<a|b>: each vertex on one of these, by its place in the list)
+static const int kArmourBones[2][9] = {{1, 2, 3, 4, 7, 8, 9, 11, -1}, {12, 13, 14, 17, 18, 19, 22, 23, 24}};
+// a style drawn round the controller in hand h: its armour there, the hand's model, and the controller's, one the hand
+// is known to fit (the Touch Plus, as the CONTROLLER's posed hand: other controllers keep the fists until one is)
+static bool roundGauntlet(const App& a, int k, int h) {
+    return avatar::plateGauntlet(k) && a.ctlModel[h & 1].valid() && a.ctlPosedHand.valid() &&
+           a.liveHand[h & 1].valid() && a.liveArmour[k][h & 1][0].valid() && a.liveArmour[k][h & 1][1].valid();
+}
+// ...and the arm's end in it (avatar.cpp: the forearm meets the hand's wrist, 2 cm on from it along the forearm, as THE
+// LIVE HAND's): set once the controller's model is in (roundGauntlet) and when it changes
+static void setRoundWrist(App& a, int h) {
+    uint32_t styles = 0;
+    for (int k = 0; k < avatar::kGauntletStyles; ++k)
+        if (roundGauntlet(a, k, h)) styles |= 1u << k;
+    avatar::setRoundWrist(h, styles, ctlToHand(a, h, refJoint(h & 1, 1).transform({0, 0, 0.02f})));
+}
+// the controller in hand h (at: its grip frame), its trigger and grip button pressed as far as the player's; its own
+// materials: none of the avatar's colours, pattern, rim or prints
+static void drawControllerAt(App& a, const Mat4& at, const DrawParams& dp, int pass, int h, float trigger,
+                             float squeeze) {
+    DrawParams cdp = dp;
+    for (int c = 0; c < 4; ++c) { cdp.tintMul[c] = 1.f; cdp.emissiveAdd[c] = 0.f; cdp.rim[c] = 0.f; }
+    cdp.channels = nullptr;
+    cdp.pattern = 0;
+    cdp.skip = 0;
+    cdp.only = -1;
+    cdp.bones = nullptr;
+    cdp.pelvis = nullptr;
+    cdp.twist = nullptr;
+    cdp.swish = nullptr;
+    cdp.swishShape = nullptr;
+    cdp.tuck = 0;
+    cdp.decals = 0;
+    if (h == 0) cdp.mirrored = !dp.mirrored;   // (the left one in the left hand's own frame, not mirrored)
+    Mat4 cb[9];
+    if (a.ctlRig[h & 1].count) {
+        gltfRigBones(a.ctlRig[h & 1], trigger, squeeze, cb);
+        cdp.bones = cb;
+    }
+    a.gfx.draw(a.ctlModel[h & 1], at, cdp, pass);
+}
+// A MAN'S HAND (the owner, 2026-12-03, in the builder: the masculine build's hands "are the same size ... as they are for
+// the feminine build which is not proportional"; astrobleem saw it first): every hand is drawn from the owner's own (THE
+// LIVE HAND posed from her joints, 17.8 cm from wrist to fingertip: a woman's), and a man's is on average about 7% longer
+// and 12% wider and thicker. On a masculine body each hand and its gauntlet is drawn that much larger about its knuckles,
+// so they stay where the punch box is (the knuckle glass still on them). Drawn only: nothing of the game's moves
+static const Vec3 kManHand{1.12f, 1.12f, 1.07f};   // (across the hand, out of its back, along it)
+// the scale in `frame` (its axes: x across the hand, y out of its back, z along it; its place: the knuckles)
+static Mat4 manHandAbout(const Pose& frame) {
+    const Pose inv{frame.q.conj(), frame.q.conj().rotate(-frame.p)};
+    return Mat4::fromPose(frame, kManHand) * Mat4::fromPose(inv);
+}
+// a hand posed from joints J: about its middle knuckle (joint 12), in the wrist's axes (OpenXR: x across, y out of the
+// back of the hand, z back along it)
+static Mat4 manHandOf(const Pose J[livehand::kJoints]) { return manHandAbout({J[1].q, J[12].p}); }
+// the fists (avatar::fistPose's frame): about the knuckle bumper they turn about, in the grip's axes
+static Mat4 manFist() { return manHandAbout({Quat{}, Vec3{0, -0.026f, -0.057f}}); }
+// the same in the grip's frame (the cuffs and the whole gauntlets); identity when not a man's
+static Mat4 manGripOf(bool man) {
+    if (!man) return Mat4::identity();
+    const Pose fp = avatar::fistPose(), fpInv{fp.q.conj(), fp.q.conj().rotate(-fp.p)};
+    return Mat4::fromPose(fp) * manFist() * Mat4::fromPose(fpInv);
+}
+// a plate or grapple gauntlet round the controller (roundGauntlet), its fingers posed as handJoints has them; man: on a
+// masculine body (A MAN'S HAND)
+static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& dp, int pass, float trigger, int h,
+                              float squeeze, bool own, bool man) {
+    const int s = h & 1;
+    if (g_ctlPose[0] >= 0.f) { trigger = g_ctlPose[0]; squeeze = g_ctlPose[1]; }   // (--ctlpose, for pictures)
+    Pose J[livehand::kJoints];
+    handJoints(a, s, own && a.liveOk[s], trigger, squeeze, avatar::grappleGauntlet(k), J);
+    const Mat4 ctlAt = gm * ctlInHand(a, h), at = man ? ctlAt * manHandOf(J) : ctlAt;   // (the controller: its own size)
+    DrawParams sp = dp;   // (skinned on the hand's joints: none of a body's bending; the side's own model, unmirrored)
+    sp.mirrored = h == 0 ? !dp.mirrored : dp.mirrored;
+    sp.pelvis = nullptr;
+    sp.twist = nullptr;
+    sp.swish = nullptr;
+    sp.swishShape = nullptr;
+    sp.tuck = 0;
+    sp.decals = 0;
+    sp.shapeTex = 0;
+    sp.chestMotion = {0, 0, 0};
+    sp.beardMotion = {0, 0, 0};
+    sp.bones = nullptr;
+    if (Model* g = posedHand(a, s, J, k == 2 || k == 5 ? HAND_DARK : HAND_GLOVE)) {
+        DrawParams gp = sp;
+        gp.pattern = 0;
+        a.gfx.draw(*g, at, gp, pass);
+    }
+    Mat4 B[9];
+    sp.bones = B;
+    for (int part = 0; part < 2; ++part) {
+        for (int i = 0; i < 9; ++i) {
+            const int j = kArmourBones[part][i];
+            B[i] = j < 0 ? Mat4::identity() : Mat4::fromPose(J[j]) * a.liveSkin[s].ibm[j];
+        }
+        a.gfx.draw(a.liveArmour[k][s][part], at, sp, pass);
+    }
+    drawControllerAt(a, ctlAt, dp, pass, h, trigger, squeeze);
+    if (a.grapple[k].ok)   // (from the old fist's emitter for now)
+        drawGrappleTether(a, gm, avatar::fistPose().transform(a.grapple[k].emit), dp, pass, trigger, h == 0);
+}
+
+// a gauntlet: gm = (pre *) grip * the hand's mirror (h: 0 left, mirrored). Plate gauntlets are drawn round the
+// controller when they can be (drawRoundGauntlet), else as the fist and the cuff, the cuff in its tuned pose against
+// the fist (avatar::cuffPose; identity unless the TUNING tool moved it); the grapple gauntlets open with that hand's
+// trigger; the CONTROLLER's glove's fingers bend with its trigger and grip (squeeze), and the controller's own trigger
+// and grip button move with them
 static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const DrawParams& dp, int pass, float trigger = 0.f,
-                         int h = 1) {
+                         int h = 1, float squeeze = 1.f, bool own = false) {
     const int k = avatar::gauntletOf(d);
+    const bool man = avatar::bodyType(d) == 0;   // (A MAN'S HAND)
+    const Mat4 manGrip = manGripOf(man);
+    if (roundGauntlet(a, k, h)) {
+        drawRoundGauntlet(a, k, gm, dp, pass, trigger, h, squeeze, own, man);
+        return;
+    }
     if (avatar::plateGauntlet(k) && a.gauntletHand[k].valid() && a.gauntletCuff[k].valid()) {
         // the fist turned 30 degrees about the knuckles, in line with the cuff and the forearm like the hands (owner,
         // 2026-11-16: "make the fist line up like the hands"; the controller's tilt had turned it 30 degrees outward
         // from the cuff, seen from above with the palm down), about the knuckle bumper (Tunables::knuckleOffset); then
         // 2 cm toward the thumb and 2.5 cm back into the cuff's opening (her marks: no gap between fist and cuff), the
         // cuff's tuning moving the rest of the way (avatar.h). Drawn only: the bumper stays where it was
-        const Mat4 fist = gm * Mat4::fromPose(avatar::fistPose());
+        const Mat4 fist = man ? gm * Mat4::fromPose(avatar::fistPose()) * manFist() : gm * Mat4::fromPose(avatar::fistPose());
         a.gfx.draw(a.gauntletHand[k], fist * g_lancerLocal, dp, pass);
-        a.gfx.draw(a.gauntletCuff[k], gm * Mat4::fromPose(avatar::cuffPose(false)) * g_lancerLocal, dp, pass);
+        a.gfx.draw(a.gauntletCuff[k], gm * manGrip * Mat4::fromPose(avatar::cuffPose(false)) * g_lancerLocal, dp, pass);
         if (a.grapple[k].ok) drawGrapple(a, k, gm, fist, dp, pass, trigger, h == 0);
         return;
     }
-    a.gfx.draw(gauntletOf(a, d), gm * g_lancerLocal, dp, pass);
+    if (k == 3 && a.ctlModel[h & 1].valid() && a.ctlHand.valid()) {
+        // THE CONTROLLER IN YOUR HAND: the controller where the headset says it is (ctlInHand) in a hand: your own as
+        // the headset poses it (THE LIVE HAND), else the owner's round it (hand_quest3's pose, its fingers moved with the
+        // trigger and grip: handJoints), else our glove and the lancer's armour round it as they were fitted (ctlGloveIn)
+        if (g_ctlPose[0] >= 0.f) { trigger = g_ctlPose[0]; squeeze = g_ctlPose[1]; }   // (--ctlpose, for pictures)
+        const bool live = own && a.liveOk[h & 1] && liveHandReady(a, h & 1);
+        const bool posed = !live && a.ctlPosedHand.valid();
+        const Mat4 glove = gm * ctlGloveIn(a, h);
+        const Mat4 at = gm * ctlInHand(a, h);   // (the controller's grip frame: the left one in the left hand's own)
+        Pose J[livehand::kJoints];
+        if (!live) handJoints(a, h & 1, false, trigger, squeeze, false, J);
+        // (A MAN'S HAND on every hand drawn here, about the posed hand's own joint: the glove's and the old posed
+        // hand's too, when THE LIVE HAND's model can't be posed; review, 2026-12-03)
+        const Mat4 manAt = man && !live ? at * manHandOf(J) * avatar::affineInverse(at) : Mat4::identity();
+        if (!live && !posed) {
+            DrawParams gdp = dp;
+            gdp.skip |= kLancerController;
+            a.gfx.draw(a.lancer, manAt * glove * g_lancerLocal, gdp, pass);
+            a.gfx.draw(a.ctlHand, manAt * glove * g_lancerLocal, dp, pass);
+        }
+        if (posed) {   // (its fingers with the trigger and grip: hand_quest3 is that hand posed with the grip held)
+            if (Model* m = posedHand(a, h & 1, J, HAND_SKIN)) {
+                DrawParams dh = dp;
+                dh.mirrored = h == 0 ? !dp.mirrored : dp.mirrored;
+                a.gfx.draw(*m, man ? at * manHandOf(J) : at, dh, pass);
+            } else {
+                a.gfx.draw(a.ctlPosedHand, manAt * gm * ctlPosedIn(a, h), dp, pass);
+            }
+        }
+        if (!live && !posed && a.ctlFingersOk) {   // its fingers, each bent (skinned: none of a body's own bending)
+            DrawParams fdp = dp;
+            fdp.pelvis = nullptr;
+            fdp.twist = nullptr;
+            fdp.swish = nullptr;
+            fdp.swishShape = nullptr;
+            fdp.tuck = 0;
+            fdp.decals = 0;
+            fdp.chestMotion = {0, 0, 0};
+            fdp.beardMotion = {0, 0, 0};
+            Mat4 fb[9];
+            fdp.bones = fb;
+            for (int f = 0; f < 5; ++f) {
+                ctlFingerBones(a.ctlFingerRig[f], f, trigger, squeeze, fb);
+                a.gfx.draw(a.ctlFinger[f], manAt * glove * g_lancerLocal, fdp, pass);
+            }
+        }
+        if (live) {   // (its own side's model, as the controller's: the joints are in its grip frame)
+            DrawParams dh = dp;
+            dh.mirrored = h == 0 ? !dp.mirrored : dp.mirrored;
+            a.gfx.draw(a.liveHand[h & 1], man ? at * manHandOf(a.liveJoint[h & 1]) : at, dh, pass);
+        }
+        drawControllerAt(a, at, dp, pass, h, trigger, squeeze);
+        return;
+    }
+    a.gfx.draw(gauntletOf(a, d), gm * manGrip * g_lancerLocal, dp, pass);
 }
 
 // HANDS APART (owner, 2026-11-16, her video: with the controllers held together, the gauntlets crossed into each
@@ -7715,10 +9493,16 @@ static PlayerInput handsApart(const App& a, const PlayerInput& in, const AvatarD
     const int k = avatar::gauntletOf(look);
     const bool plate = avatar::plateGauntlet(k) && a.gauntletHand[k].valid() && a.gauntletCuff[k].valid();
     if (!plate && k < 3 && a.gauntlets[k].valid()) return in;   // (a whole plate gauntlet: no shape for it)
+    // (THE CONTROLLER IN YOUR HAND: the real controllers, where they are; they meet where the player's do, as the owner
+    // saw in passthrough with her hands together, 2026-12-02)
+    if (k == 3 && a.ctlHand.valid() && (a.ctlModel[0].valid() || a.ctlModel[1].valid())) return in;
+    if (roundGauntlet(a, k, 0) || roundGauntlet(a, k, 1)) return in;   // (the plates round them too)
     const avatar::HandShape* fist = plate ? &a.handShape[k][0] : &a.handShape[3][0];
     const avatar::HandShape* cuff = plate ? &a.handShape[k][1] : nullptr;
     if (!fist->valid()) return in;
-    const int style = plate ? k : 3;
+    const bool man = avatar::bodyType(look) == 0;   // (A MAN'S HAND: the shapes as large as they are drawn)
+    const Mat4 manGrip = manGripOf(man);
+    const int style = (plate ? k : 3) + (man ? 64 : 0);
     auto same = [](const Pose& x, const Pose& y) {
         return x.p.x == y.p.x && x.p.y == y.p.y && x.p.z == y.p.z && x.q.x == y.q.x && x.q.y == y.q.y && x.q.z == y.q.z && x.q.w == y.q.w;
     };
@@ -7736,9 +9520,10 @@ static PlayerInput handsApart(const App& a, const PlayerInput& in, const AvatarD
             if (h == 0) mirror.m[0] = -1;
             const Mat4 gm = Mat4::fromPose(in.hand[h].grip) * mirror;
             P[h][0].shape = fist;
-            P[h][0].place = plate ? gm * Mat4::fromPose(avatar::fistPose()) : gm;
+            P[h][0].place = plate ? gm * Mat4::fromPose(avatar::fistPose()) * (man ? manFist() : Mat4::identity())
+                                  : gm * manGrip;
             P[h][1].shape = cuff;
-            P[h][1].place = gm * Mat4::fromPose(avatar::cuffPose(false));
+            P[h][1].place = gm * manGrip * Mat4::fromPose(avatar::cuffPose(false));
             for (avatar::HandPart& p : P[h]) p.inv = avatar::affineInverse(p.place);
         }
         S = avatar::handsApartShift(P[0], parts, P[1], parts, 0.06f);
@@ -7754,13 +9539,26 @@ static PlayerInput handsApart(const App& a, const PlayerInput& in, const AvatarD
 }
 
 static void drawLancerAt(App& a, const Mat4& grip, int h, const AvatarLook& L, int pass, const Mat4& pre, bool preMirror,
-                         const AvatarDesc& d, float trigger = 0.f) {
+                         const AvatarDesc& d, float trigger = 0.f, float squeeze = 1.f, bool own = false) {
     Mat4 mirror = Mat4::identity();
     if (h == 0) mirror.m[0] = -1;
     DrawParams dp;
     applyLook(dp, L);
     dp.mirrored = (h == 0) != preMirror;
-    drawGauntlet(a, d, pre * grip * mirror, dp, pass, trigger, h);
+    drawGauntlet(a, d, pre * grip * mirror, dp, pass, trigger, h, squeeze, own);
+}
+
+// THE TITLE'S FIGURE'S LOWER BODY IN ITS LIGHTER TRIANGLES (the GPU PROFILE on MOJO, 2026-12-03, the lobby with the
+// title open and SMOOTH EDGES 4X: 64 a second, 90 with only this figure left out, 4.5 ms of each frame): drawn at
+// kShowcaseScale about 1.4 m off, so on screen as a whole player 2.3 m away, its lower body at full detail was triangles
+// smaller than a pixel (27,000 to 37,000 of them). Its lower body now as FAR AWAY draws it (TENNIS SKIRT 7,400), as the
+// mirror's off the lobby; the rest at full detail (the owner, 2026-12-02, of FAR AWAY's face in the mirror: "the avatar
+// in the mirror looks bad"). Not the top: a top's lighter layers are made apart from the body's arms, which stay full,
+// and the HOPLITE CUIRASS's orange under the skin came through it on the arms (the owner's screenshot, 2026-12-03:
+// "you can see the orange marks on the arms"). Its GPU PROFILE step: the other way, as before
+static bool showcaseLight(const App& a) {
+    const bool light = a.shotShowcaseDetail >= 0 ? a.shotShowcaseDetail == 1 : true;
+    return light != (a.profSkip == PROF_SHOWCASEFULL);
 }
 
 // main menu: your avatar on a slowly turning pedestal to the right of the menu, your name above it
@@ -7788,7 +9586,9 @@ static void drawTitleShowcase(App& a, int pass) {
         in.hand[h].grip = {q * Quat::axisAngle({1, 0, 0}, -1.05f) * Quat::axisAngle({0, 0, 1}, s * 0.25f),
                            in.head.p + q.rotate({s * 0.24f, -0.80f, -0.10f})};
     }
+    a.figureFar = showcaseLight(a);
     drawAvatarBody(a, in, 0, pass, M, false, false, 0, 100);   // (its own ponytail chain)
+    a.figureFar = false;
     const AvatarLook look = lookOf(a, in.avatar, 0);
     for (int h = 0; h < 2; ++h) drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, M, false, in.avatar);
     if (pass != 1) return;
@@ -7804,6 +9604,18 @@ static void drawTitleShowcase(App& a, int pass) {
     a.gfx.drawText(a.net.name(), {lq, disc + Vec3{0, (1.90f - 0.62f) * sc, 0}}, 0.055f, white);
 }
 
+// THE MIRROR'S FIGURE IN ITS LIGHTER TRIANGLES (the GPU PROFILE on MOJO, 2026-12-02: the builder open in a practice
+// match ran 68 a second, 90 with only the mirror left out; its figure at full detail ~66,000 triangles an eye, more
+// than all the court's players together): off the lobby's floor its lower body is drawn as FAR AWAY draws a player, in
+// its lighter triangles (the arena round it is what costs there); in the lobby, at full detail as before. The rest at
+// full detail always (the owner, 2026-12-02, her screenshot: "the avatar in the mirror looks bad": FAR AWAY's face, made
+// for 3 m and more, faceted, the mouth's inside through the lips); the lower body is the most of it anyway (her TENNIS
+// SKIRT 27,000 triangles on 52,000 points, its lighter one 7,400; the whole figure 52,000)
+static bool mirrorLight(const App& a) {
+    const bool light = a.shotMirrorDetail >= 0 ? a.shotMirrorDetail == 1 : !inLobby(a);
+    return light != (a.profSkip == PROF_MIRRORFULL);   // (its GPU PROFILE step: the other way)
+}
+
 // the builder's mirror (also the tuning tool's): your reflection, moving with you, and the glass
 static AvatarLook drawMirror(App& a, int pass) {
     const int L = a.net.localIndex();
@@ -7814,14 +9626,18 @@ static AvatarLook drawMirror(App& a, int pass) {
     const Vec3 mn = a.mirrorNormal;
     const Vec3 standOff = mn * (-2.f * dot(Vec3{in.head.p.x, a.mirrorPoint.y, in.head.p.z} - a.mirrorPoint, mn));
     const Mat4 R = back ? Mat4::fromPose({Quat{}, standOff}) : reflectMat(a.mirrorPoint, a.mirrorNormal);
+    a.figureFar = mirrorLight(a);
     drawAvatarBody(a, in, L, pass, R, !back, false, 0, kMirrorRig);   // (its own rig, not your court place's)
+    a.figureFar = false;
     {   // (the arms' sizing in the log as it changes: what a headset test did, not a guess from its video)
         const float s = a.rigStates[kMirrorRig].armScale;
         if (std::fabs(s - a.mirrorArmsLogged) >= 0.04f) { LOGI("avatar builder: arms x%.2f", s); a.mirrorArmsLogged = s; }
     }
     const AvatarLook look = lookOf(a, in.avatar, L);
     for (int h = 0; h < 2; ++h)
-        if (in.hand[h].tracked) drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, R, !back, in.avatar, in.hand[h].trigger);
+        if (in.hand[h].tracked)
+            drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, R, !back, in.avatar, in.hand[h].trigger,
+                         in.hand[h].squeeze, true);
     if (pass != 1) return look;
     // the mirror: a faint glass pane with a glowing frame, a light ring where the reflection stands
     const Vec3 n = a.mirrorNormal;
@@ -7892,10 +9708,13 @@ static void drawBuilder(App& a, int pass) {
         const bool colours = fld == avatar::F_PRIMARY || fld == avatar::F_SECONDARY || fld == avatar::F_GLOW;
         const bool kit = nat && (colours || (!own && (fld == avatar::F_SUIT || fld == avatar::F_PATTERN || fld == avatar::F_LOWER)));
         // (FACIAL HAIR under a mask, a LOWER BODY under a dress: kept, not shown, so its name greyed)
-        const bool hidden = (fld == avatar::F_FACIALHAIR && d.mask && avatar::facialHairOf(d)) ||
+        const bool hidden = (fld == avatar::F_FACIALHAIR && avatar::maskOf(d) && avatar::facialHairOf(d)) ||
+                            (avatar::machineHead(d) && (fld == avatar::F_HAIR || fld == avatar::F_HAIRCOLOR || fld == avatar::F_FACIALHAIR ||
+                                                         fld == avatar::F_VISOR || fld == avatar::F_VISORTINT || fld == avatar::F_MASK ||
+                                                         fld == avatar::F_EYECOLOR)) ||   // (SCARAB: under its head)
                             (fld == avatar::F_LOWER && avatar::fullDress(d.suit) && (!nat || own));
         row(cx, y, avatar::fieldName(fld),
-            fld == avatar::F_SIDECOLOR && nat ? "COUNTRY" : kit ? (own ? "FLAG COLORS" : "TEAM KIT") : avatar::shownName(d, fld),
+            fld == avatar::F_SIDECOLOR && nat ? (avatar::isTeam(nat) ? "TEAM" : "COUNTRY") : kit ? (own ? "FLAG COLORS" : "TEAM KIT") : avatar::shownName(d, fld),
             kit || hidden ? grey : white, (int)fld * 2);
         if (!kit && avatar::isColor(fld)) {   // (its swatch beside the name)
             float c3[3];
@@ -7914,10 +9733,10 @@ static void drawBuilder(App& a, int pass) {
             const float y = builderRowY(i);
             const int code = builderLeftCode(items[i]);
             if (items[i] == BL_PRESET) row(0, y, "PRESET", presetLabel(a), white, code);
-            else if (items[i] == BL_COUNTRY) {   // PRESET > COUNTRY FLAG: the country, with its flag
-                row(0, y, "COUNTRY", avatar::nation(nat)->name, white, code);
+            else if (items[i] == BL_COUNTRY) {   // PRESET > COUNTRY FLAG: the country, with its flag (TEAM LOGO: the team)
+                row(0, y, avatar::isTeam(nat) ? "TEAM" : "COUNTRY", avatar::nation(nat)->name, white, code);
                 flagNat = nat; flagAt = {P->q, at(0.15f, y + kBLabelUp, 0.004f)};   // (drawn after the batch)
-            } else if (items[i] == BL_KIT) row(0, y, "COUNTRY KIT", own ? "MY OUTFIT" : "TEAM JERSEY", white, code);   // (the team jersey, or your own outfit in its colours)
+            } else if (items[i] == BL_KIT) row(0, y, avatar::isTeam(nat) ? "TEAM KIT" : "COUNTRY KIT", own ? "MY OUTFIT" : "TEAM JERSEY", white, code);   // (the team jersey, or your own outfit in its colours)
             else {
                 const avatar::Field fld = (avatar::Field)items[i];
                 row(0, y, avatar::fieldName(fld), avatar::shownName(d, fld), white, code);
@@ -8888,6 +10707,1407 @@ static void filmRender(App& a) {
     std::swap(a.game, g);
 }
 
+// ------------------------------------------------------------------ REPLAYS (0.3.28)
+// A kept match (rec::Keeper) played on a screen beside the room's REPLAYS page, never over the live game: the whole
+// court from the side (or high, or an end), at its own speed, again after a moment at its end
+// a camera at pos looking at target, level (no roll): the PC spectator's cameras and the replay's
+static Pose lookFrom(const Vec3& pos, const Vec3& target) {
+    Vec3 f = target - pos;
+    f = length(f) > 1e-5f ? normalize(f) : Vec3{0, 0, -1};
+    const float yaw = std::atan2(-f.x, -f.z), pitch = std::asin(clampf(f.y, -1.f, 1.f));
+    return {Quat::axisAngle({0, 1, 0}, yaw) * Quat::axisAngle({1, 0, 0}, pitch), pos};
+}
+// the PC spectator's preset cameras' places in the arena being played (REPLAYS' cameras too; the headset's
+// build has them for those)
+static Pose courtCamera(const App& a, int v) {
+    if (cornersRoom(a)) {   // FOUR CORNERS (0.3.12): outside its glass, the whole room in view
+        if (v == 2) return lookFrom({0, 12.5f, 3.f}, {0, -0.5f, 0});
+        if (v == 8) return lookFrom({-11.5f, 6.5f, 4.0f}, {1.0f, -0.5f, -1.0f});   // CORNER: high behind blue's corner
+        if (v == 9) return lookFrom({-7.8f, 1.3f, 7.8f}, {0, 0.2f, 0});           // COURTSIDE: outside the wall between two
+        if (v != 3 && v != 4 && v != 5) return lookFrom({-8.2f, 5.2f, 8.2f}, {0, 0.2f, 0});
+    }
+    // FIREBALL BLITZ: the places are on the axes (four: one stands where the SQUARE's side camera is; the owner, 11-19:
+    // "move the camera especially if the player is blocking the view"), and the screen hangs over the middle, 7.2 to
+    // 8.8 m up. Its side cameras between two places, on the diagonals no place comes near with four, three or two left
+    // (the waiting row and the gallery seat are on the other two); TOP under the screen
+    if (a.game.octagon()) {
+        if (v == 1) return lookFrom({8.6f, 3.4f, -8.6f}, {0, 0.5f, 0});   // SIDE: across from COURTSIDE
+        if (v == 5) return lookFrom({0, 6.8f, 8.2f}, {0, 0, 0.8f});        // TOP (the near place still in view)
+        if (v == 9) return lookFrom({-8.2f, 1.6f, 8.2f}, {0, 0.8f, 0});    // COURTSIDE
+    }
+    switch (v) {
+    case 2: return lookFrom({0, 5.2f, 6.6f}, {0, 0.6f, 0});   // above the near glass (further back is in the stands)
+    // the ends: inside the glass, above and behind the near player, looking down the court (astrobleem, 2026-11-19:
+    // "the shot from the rear of the tank should be more inside of the tank"; until then above the end's glass, 12.5 m
+    // out: at head height behind it the near player stood inside the end's rings, owner, 2026-11-14)
+    case 3: return lookFrom({-9.25f, 3.3f, 0}, {-0.5f, 0.3f, 0});
+    case 4: return lookFrom({9.25f, 3.3f, 0}, {0.5f, 0.3f, 0});
+    case 5: return lookFrom({0, 11.f, 5.5f}, {0, 0, 0});   // steep, off-centre (the scoreboard hangs over the middle)
+    // (astrobleem, 2026-11-19: "there are two new preset camera angles that we don't have")
+    case 8: return lookFrom({-11.0f, 6.0f, 5.0f}, {1.0f, 0.0f, -1.2f});   // CORNER: high over the blue end's near corner
+    case 9: return lookFrom({0, 1.25f, 7.2f}, {0, 1.0f, 0});              // COURTSIDE: low at the side, straight across
+    default: return lookFrom({0, 2.7f, 7.3f}, {0, 1.0f, 0});   // (the hall wall is just behind)
+    }
+}
+// a critically damped spring (no overshoot): x eased toward target at rate w (1/s), v its velocity. The PC spectator's
+// follow views and the replay's OVER THE SHOULDER
+static void dcSpring(Vec3& x, Vec3& v, const Vec3& target, float w, float dt) {   // w: how quickly it follows (1/s)
+    const int n = std::max(1, std::min(20, (int)std::ceil(dt / 0.008f)));   // (small steps: steady at any frame rate)
+    const float h = dt / n, k = w * w, c = 2.f * w;
+    for (int i = 0; i < n; ++i) { v += ((target - x) * k - v * c) * h; x += v * h; }
+}
+// the replay in a.rv.m from its start, in its own room: the room's game now, with the match's rules, and its arena made
+// again if the room has another now (rpBase)
+static void replayBegin(App& a) {
+    a.clipSeen.clear();   // (CLIPS: what is watched of this one)
+    a.rpBase = a.game;
+    if (a.rv.m.arenaKind >= 0) {
+        a.rpBase.tun = a.rv.m.rules;
+        if (a.rpBase.arenaKind != a.rv.m.arenaKind) a.rpBase.useArena(a.rv.m.arenaKind, a.classicCol);
+    }
+    a.rpBase.np = std::max(1, std::min(kMaxPlayers, a.rv.m.np));
+    a.rv.from = 0;
+    a.rv.to = a.rv.m.frames.size();
+    a.rv.frame = a.rv.from;
+    a.rv.t = a.rv.endWait = 0;
+    a.rv.on = true;
+    a.rv.renderedAt = 0;
+    a.rv.camT = -1;
+    a.rv.paused = false;
+    a.rpStartedAt = nowSeconds();
+}
+// what a kept match holds, in the log (the owner, 2026-12-03: a hosted room's match replayed with no one and no ball in
+// it): each player's frames with the head up and the ball in play, the match's states, the clock
+static void replayDiag(const char* what, const rec::KeptMatch& m) {
+    int heads[kMaxPlayers] = {}, balls[kMaxPlayers] = {}, states[6] = {}, back = 0;
+    for (size_t i = 0; i < m.frames.size(); ++i) {
+        const rec::KeptFrame& f = m.frames[i];
+        if (i && f.t < m.frames[i - 1].t) ++back;
+        ++states[std::min(5, (int)f.match)];
+        for (int p = 0; p < m.np && p < kMaxPlayers; ++p) {
+            heads[p] += f.pl[p].head.p.y > 0.3f;
+            const BallState s = f.ball[p].state;
+            balls[p] += s == BallState::Held || s == BallState::Flying || s == BallState::Returning;
+        }
+    }
+    const Vec3 h0 = m.frames.empty() ? Vec3{} : m.frames[0].pl[0].head.p;
+    LOGI("replays: %s: %d frames, %.1f to %.1f s (%d back), %d players (local %d, bots %d%d%d%d, arena %d); heads up "
+         "%d %d %d %d; balls in play %d %d %d %d; states W%d C%d P%d R%d M%d V%d; player 0 first at (%.2f %.2f %.2f)",
+         what, (int)m.frames.size(), m.frames.empty() ? 0.f : m.frames.front().t, m.seconds(), back, m.np, m.local,
+         m.bot[0], m.bot[1], m.bot[2], m.bot[3], m.arenaKind, heads[0], heads[1], heads[2], heads[3], balls[0], balls[1],
+         balls[2], balls[3], states[0], states[1], states[2], states[3], states[4], states[5], h0.x, h0.y, h0.z);
+}
+static void replayStart(App& a) {   // the match just played
+    const rec::KeptMatch* src = a.keeper.last();
+    if (!src || src->frames.empty()) return;
+    a.rv.m = *src;   // (a copy, while it plays; erased with the kept one)
+    a.rv.saved = false;
+    a.rv.clipPath.clear();
+    a.rv.title = "YOUR LAST MATCH";
+    replayBegin(a);
+    LOGI("replays: the last match, %.1f s", a.rv.m.seconds());
+    replayDiag("the last match", a.rv.m);
+}
+// MY REPLAYS: the folder (made when first needed), the list read again, the match just played saved, one watched,
+// starred, deleted
+static std::string replaysDir(App& a) {
+    const char* dir = dataDir(a);
+    if (!dir) return std::string();
+    const std::string folder = std::string(dir) + "/replays";
+#ifdef _WIN32
+    CreateDirectoryA(folder.c_str(), nullptr);
+#else
+    mkdir(folder.c_str(), 0770);
+#endif
+    return folder;
+}
+static void myRefresh(App& a) {
+    const std::string keepSel = a.mySel >= 0 && a.mySel < (int)a.myFiles.size() ? a.myFiles[a.mySel] : std::string();
+    a.myFiles.clear();
+    a.myInfo.clear();
+    const std::string dir = replaysDir(a);
+    if (!dir.empty())
+        for (const std::string& n : rec::listSaved(dir)) {
+            rec::SavedInfo info;
+            if (!rec::readInfo(dir + "/" + n, info)) continue;   // (one this build can't read: left alone, not listed)
+            a.myFiles.push_back(n);
+            a.myInfo.push_back(info);
+            if (a.myFiles.size() >= 60) break;
+        }
+    a.mySel = -1;
+    for (int i = 0; i < (int)a.myFiles.size() && !keepSel.empty(); ++i) {
+        std::string x = a.myFiles[i], y = keepSel;   // (the same match, starred or not)
+        for (std::string* z : {&x, &y}) if (z->find("_star") != std::string::npos) z->erase(z->find("_star"), 5);
+        if (x == y) a.mySel = i;
+    }
+    if (!a.myClipsTab) a.myPage = std::min(a.myPage, std::max(0, ((int)a.myFiles.size() - 1) / kMyRows));   // (the page is the tab's)
+}
+static void mySave(App& a) {
+    const rec::KeptMatch* m = a.keeper.last();
+    const std::string dir = replaysDir(a);
+    if (!m || dir.empty()) return;
+    if (!rec::roomToSave(dir, kMyKeep)) {   // (five, all starred: one unstarred or deleted first)
+        a.net.noticeLocal("MY REPLAYS IS FULL: UNSTAR OR DELETE ONE FIRST");
+        return;
+    }
+    const time_t now = time(nullptr);
+    char name[48];
+    strftime(name, sizeof name, "/replay_%Y%m%d_%H%M%S.parp", localtime(&now));
+    rec::SavedRoom room;
+    room.experimental = m->rules.experimental;
+    room.expRoom = m->rules.expRoom;
+    room.players = m->rules.players;
+    room.rules = saveOfRules(m->rules);
+    if (rec::saveMatch(dir + name, *m, (int64_t)now, room)) {
+        rec::pruneSaved(dir, kMyKeep);
+        a.savedLastEnd = a.keeper.endedAt();
+        a.net.noticeLocal("SAVED ON THIS HEADSET: MY REPLAYS");
+        LOGI("replays: saved %s, %.1f s", name + 1, m->seconds());
+    } else {
+        a.net.noticeLocal("COULD NOT SAVE THE REPLAY");
+        LOGW("replays: could not save %s", name + 1);
+    }
+    myRefresh(a);
+}
+static void myWatch(App& a, int i) {
+    if (i < 0 || i >= (int)a.myFiles.size()) return;
+    a.mySel = i;
+    rec::KeptMatch m;
+    rec::SavedRoom room;
+    rec::SavedInfo info;
+    if (!rec::loadMatch(replaysDir(a) + "/" + a.myFiles[i], m, room, info)) {
+        a.net.noticeLocal("THAT REPLAY COULD NOT BE READ");
+        LOGW("replays: could not read %s", a.myFiles[i].c_str());
+        return;
+    }
+    Tunables base;   // (its room as MY SAVES keeps one: the room, then its options)
+    base.experimental = room.experimental;
+    base.expRoom = room.expRoom;
+    base.players = room.players;
+    m.rules = rulesOfSave(standardRules(base), room.rules);
+    a.rv.m = std::move(m);
+    a.rv.saved = true;
+    a.rv.clipPath.clear();
+    const time_t when = (time_t)info.savedAt;
+    char d[32];
+    strftime(d, sizeof d, "SAVED %m-%d %H:%M", localtime(&when));
+    a.rv.title = d;
+    replayBegin(a);
+    LOGI("replays: watching %s, %.1f s", a.myFiles[i].c_str(), a.rv.m.seconds());
+}
+static void myStar(App& a) {
+    if (a.mySel < 0 || a.mySel >= (int)a.myFiles.size()) return;
+    const std::string dir = replaysDir(a), from = a.myFiles[a.mySel];
+    std::string to = from;
+    const size_t at = to.find("_star");
+    if (at != std::string::npos) to.erase(at, 5);
+    else to.insert(to.size() - 5, "_star");   // (before ".parp")
+    if (std::rename((dir + "/" + from).c_str(), (dir + "/" + to).c_str()) == 0) {
+        a.myFiles[a.mySel] = to;
+        LOGI("replays: %s", to.c_str());
+    }
+    myRefresh(a);
+}
+static void myDelete(App& a) {
+    if (a.mySel < 0 || a.mySel >= (int)a.myFiles.size()) return;
+    const std::string f = replaysDir(a) + "/" + a.myFiles[a.mySel];
+    if (a.rv.saved) a.rv.on = false;   // (the one playing may be it)
+    if (std::remove(f.c_str()) == 0) {
+        a.net.noticeLocal("REPLAY DELETED");
+        LOGI("replays: deleted %s", a.myFiles[a.mySel].c_str());
+    }
+    a.mySel = -1;
+    myRefresh(a);
+}
+static std::string myRowLabel(const App& a, int i) {   // "12-01 13:48  MOJO 3 - 5 BOT  1:00 *"
+    if (i < 0 || i >= (int)a.myInfo.size()) return std::string();
+    const rec::SavedInfo& in = a.myInfo[i];
+    const time_t when = (time_t)in.savedAt;
+    char d[16], buf[96];
+    strftime(d, sizeof d, "%m-%d %H:%M", localtime(&when));
+    auto nm = [&](int q) { std::string s = in.name[q][0] ? in.name[q] : "PLAYER"; return s.size() > 7 ? s.substr(0, 7) : s; };
+    if (in.np == 2)
+        std::snprintf(buf, sizeof buf, "%s%s  %s %d-%d %s  %d:%02d", i == a.mySel ? "> " : "", d, nm(0).c_str(), in.score[0], in.score[1],
+                      nm(1).c_str(), (int)in.seconds / 60, (int)in.seconds % 60);
+    else
+        std::snprintf(buf, sizeof buf, "%s%s  %d PLAYERS  %d:%02d", i == a.mySel ? "> " : "", d, in.np, (int)in.seconds / 60, (int)in.seconds % 60);
+    std::string s = buf;
+    if (a.myFiles[i].find("_star") != std::string::npos) s += " *";
+    return s;
+}
+// to t seconds into the stretch shown (clamped to it): BACK 5 S, and the start again at its end
+static void replaySeek(App& a, float t) {
+    App::ReplayView& r = a.rv;
+    if (r.m.frames.empty() || r.to <= r.from) return;
+    const float t0 = r.m.frames[r.from].t;
+    r.t = clampf(t, 0.f, r.m.frames[r.to - 1].t - t0);
+    r.frame = r.from;
+    while (r.frame + 1 < r.to && r.m.frames[r.frame + 1].t - t0 <= r.t) ++r.frame;
+    r.endWait = 0;
+}
+static void replayViewStep(App& a, float dt) {
+    App::ReplayView& r = a.rv;
+    if (!r.saved && !a.keeper.last() && !r.m.frames.empty()) { r.on = false; r.m = rec::KeptMatch{}; }   // (erased: its copy too)
+    if (!r.on) return;
+    if (!a.menuOpen || !a.replaysOpen) { r.on = false; return; }   // (on the page only)
+    if (r.paused) return;   // (held where it is, its picture too: replayShoulder's clock is the replay's)
+    if (!r.clipPath.empty()) {   // (a clip: its own frames, 30 a second)
+        const float len = (r.clipPath.size() - 1) / (float)clip::kFps;
+        if (r.t >= len) { if ((r.endWait += dt) > 1.5f) { r.t = 0; r.endWait = 0; } return; }
+        r.t = std::min(len, r.t + dt * kReplaySpeeds[std::max(0, std::min(2, r.speed))]);
+        return;
+    }
+    if (r.frame + 1 >= r.to) {   // at its end: a moment, then again
+        if ((r.endWait += dt) > 2.f) replaySeek(a, 0);
+        return;
+    }
+    r.t += dt * kReplaySpeeds[std::max(0, std::min(2, r.speed))];   // (SLOW MOTION)
+    const float t0 = r.m.frames[r.from].t;
+    while (r.frame + 1 < r.to && r.m.frames[r.frame + 1].t - t0 <= r.t) ++r.frame;
+}
+// OVER THE SHOULDER (the owner, 2026-12-01: the replay's FOLLOW, which went along the side with the ball, to become
+// "an over the shoulder"; TRACKING and BALL CAM "are hard to watch", UNDER FIRE "a great camera choice"): the PC
+// spectator's UNDER FIRE in the replay. Over the shoulder of the player the ball is flying at, looking past them at the
+// play; to the other player only when the play has gone their way for 0.25 s, never sooner than 2.5 s after the last
+// move, and then a cut (never a swoop across the court). Before a throw: this headset's player's shoulder. Timed by the
+// replay's own clock (paused, it holds; started again, afresh). In FIREBALL BLITZ (its fireballs aren't kept) it stays
+// over the shoulder of the player it started on.
+// whom a flying ball flies at: the player most nearly ahead of it (not the one who sent it, nor a teammate); -1 none
+static int ballTarget(const Game& g, const rec::Replay::BallAt& b, const rec::KeptFrame& x, int np) {
+    Vec3 d{b.vel.x, 0, b.vel.z};
+    if (length(d) <= 0.5f) return -1;
+    d = normalize(d);
+    float bd = 0.3f;
+    int target = -1;
+    for (int p = 0; p < np; ++p) {
+        if (p == b.instigator || g.friendly(p, b.instigator)) continue;
+        Vec3 to = x.pl[p].head.p - b.pos;
+        to.y = 0;
+        const float L = length(to);
+        if (L < 0.05f) continue;
+        const float dd = dot(to * (1.f / L), d);
+        if (dd > bd) { bd = dd; target = p; }
+    }
+    return target;
+}
+// OVER THE SHOULDER's picture: over the shoulder of the player whose head is at H (over: their place, for the end they
+// look from when they stand in the middle), looking past them at the action (want: where it is), each eased by the
+// springs; fresh: the action taken as it is; cut: the camera put straight there (never a swoop across the court)
+static Pose shoulderFrame(ShoulderSprings& s, const Vec3& H, int over, const Vec3& want, bool fresh, bool cut, float dt) {
+    if (fresh) { s.act = want; s.actV = {}; }
+    dcSpring(s.act, s.actV, want, 7.f, dt);
+    const Vec3 Fv = s.actV, F = s.act + Fv * (2.f / 7.f);   // (where the eased action is now: the spring's lag given back)
+    Vec3 back{H.x, 0, H.z};   // (away from the middle of the room)
+    back = length(back) > 0.5f ? normalize(back) : Vec3{over == 0 ? -1.f : 1.f, 0, 0};
+    const Vec3 side = cross(Vec3{0, 1, 0}, back);   // (over one shoulder)
+    const Vec3 camWant = H + back * 2.1f + side * 0.45f + Vec3{0, 0.55f, 0};
+    const Vec3 aimWant = lerp(H - back * 7.f + Vec3{0, -0.4f, 0}, F, 0.45f) + Vec3{Fv.x, 0, Fv.z} * (0.45f * 2.f / 5.f);
+    if (cut) { s.camP = camWant; s.camV = {}; s.aim = aimWant; s.aimV = {}; }
+    dcSpring(s.camP, s.camV, camWant, 3.f, dt);
+    dcSpring(s.aim, s.aimV, aimWant, 5.f, dt);
+    return lookFrom(s.camP, s.aim);
+}
+static Pose replayShoulder(App& a, const Game& g, const rec::KeptFrame& x) {
+    App::ReplayView& r = a.rv;
+    const int np = std::max(1, std::min(r.m.np, kMaxPlayers));
+    const bool fresh = r.camT < 0 || x.t < r.camT || r.over < 0 || r.over >= np;
+    const float dt = fresh ? 0.f : std::min(x.t - r.camT, 0.1f);
+    r.camT = x.t;
+    // the ball that matters: the fastest one flying, else one on its way home; whom it flies at (ballTarget)
+    int best = -1, kind = 0;
+    float bs = -1;
+    for (int p = 0; p < np; ++p) {
+        const rec::Replay::BallAt& b = x.ball[p];
+        const int k = b.state == BallState::Flying ? 2 : b.state == BallState::Returning ? 1 : 0;
+        const float sp = length(b.vel);
+        if (k > kind || (k && k == kind && sp > bs)) { kind = k; bs = sp; best = p; }
+    }
+    const int target = kind == 2 ? ballTarget(g, x.ball[best], x, np) : -1;
+    Vec3 mid;
+    for (int p = 0; p < np; ++p) mid += x.pl[p].head.p;
+    mid = mid * (1.f / np);
+    const Vec3 want = best >= 0 ? x.ball[best].pos + x.ball[best].vel * 0.12f : mid;   // (a touch ahead of the ball)
+    bool cut = fresh;
+    if (fresh) {
+        r.over = r.overWant = target >= 0 ? target : r.m.local >= 0 && r.m.local < np ? r.m.local : 0;
+        r.overAt = r.overWantAt = x.t;
+    }
+    const int wantP = target >= 0 ? target : r.over;
+    if (wantP != r.overWant) { r.overWant = wantP; r.overWantAt = x.t; }
+    if (wantP != r.over && x.t - r.overWantAt > 0.25f && x.t - r.overAt > 2.5f) {
+        r.over = wantP;
+        r.overAt = x.t;
+        cut = true;
+    }
+    return shoulderFrame(r.sp, x.pl[r.over].head.p, r.over, want, fresh, cut, dt);
+}
+// the replay's picture, sRGB, drawn with samples a pixel (msBind: on Quest in the GPU's tile memory, next to no cost in
+// memory), 30 a second (everyone between kept frames: smooth). Its steps (REPLAY GUARD): 960 x 540 with 4 samples (about
+// the size the screen is seen at, nearly a metre across), 30 a second; then 2 samples, 22; 640 x 360 with 2, 18; without,
+// 15. The cost is mostly the CPU's, a picture at a time (the owner's look, 2026-12-01: still 81-88 a second at 640 x 360
+// without samples, 30 a second: a frame that draws it takes 11-12.5 ms of the 11.1), so fewer pictures, fewer late frames
+struct RpTier { int w, h, samples; float hz; };
+static const RpTier kRpTiers[4] = {{960, 540, 4, 30.f}, {960, 540, 2, 22.f}, {640, 360, 2, 18.f}, {640, 360, 0, 15.f}};
+static void ensureReplayRtt(App& a) {
+    const RpTier& tr = kRpTiers[std::max(0, std::min(3, a.rpTier))];
+    if (a.rpFbo && a.rpW == tr.w && a.rpH == tr.h) return;
+    if (a.rpFbo) { glDeleteFramebuffers(1, &a.rpFbo); glDeleteTextures(1, &a.rpTex); glDeleteRenderbuffers(1, &a.rpDepth); }
+    a.rpW = tr.w; a.rpH = tr.h;
+    glGenTextures(1, &a.rpTex);
+    glBindTexture(GL_TEXTURE_2D, a.rpTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, a.rpW, a.rpH);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glGenRenderbuffers(1, &a.rpDepth);
+    glBindRenderbuffer(GL_RENDERBUFFER, a.rpDepth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, a.rpW, a.rpH);
+    glGenFramebuffers(1, &a.rpFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, a.rpFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.rpTex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, a.rpDepth);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+// the frame of a kept match at t seconds into it, and how far on to the next (everyone drawn between the two)
+static void replayFrameAt(const rec::KeptMatch& m, float t, size_t& fi, float& u) {
+    fi = 0;
+    u = 0;
+    if (m.frames.empty()) return;
+    const float t0 = m.frames.front().t;
+    size_t lo = 0, hi = m.frames.size() - 1;
+    while (lo < hi) {
+        const size_t mid = (lo + hi + 1) / 2;
+        if (m.frames[mid].t - t0 <= t) lo = mid; else hi = mid - 1;
+    }
+    fi = lo;
+    if (fi + 1 < m.frames.size()) {
+        const float a0 = m.frames[fi].t - t0, a1 = m.frames[fi + 1].t - t0;
+        if (a1 > a0) u = clampf((t - a0) / (a1 - a0), 0.f, 1.f);
+    }
+}
+// the replay's game at frame fi (u on to the next): the match's own room (base: its arena and rules) with its players,
+// balls and score as they were
+static void replayGameAt(const rec::KeptMatch& m, const Game& base, size_t fi, float u, Game& g) {
+    g = base;
+    const rec::KeptFrame& x = m.frames[fi];
+    const rec::KeptFrame& xn = u > 0 && fi + 1 < m.frames.size() ? m.frames[fi + 1] : x;
+    g.match = x.match;
+    g.roundClock = x.roundClock;
+    for (int p = 0; p < kMaxPlayers && p < m.np; ++p) {
+        g.pl[p].in = m.inputAt(fi, u, p);
+        g.pl[p].score = x.score[p];
+        g.pl[p].isBot = m.bot[p];   // (as in the match, not whoever has that place in the room now)
+        g.pl[p].botProp = (x.pl[p].prop + (xn.pl[p].prop - x.pl[p].prop) * u) / 255.f;   // (its guitar and rope as they
+        g.pl[p].botRope = (x.pl[p].rope + (xn.pl[p].rope - x.pl[p].rope) * u) / 255.f;   //  were, never the live bot's)
+        const rec::Replay::BallAt& rb = x.ball[p];
+        Ball& b = g.pl[p].ball;
+        b.state = rb.state; b.pos = rb.pos; b.vel = rb.vel; b.spin = rb.spin; b.scale = rb.scale; b.charged = rb.charged;
+        b.instigator = rb.instigator; b.heldHand = rb.heldHand;
+        const rec::Replay::BallAt& nb = xn.ball[p];   // (on toward the next frame, unless it was put somewhere new)
+        if (nb.state == rb.state && length(nb.pos - rb.pos) < 1.5f) b.pos = lerp(rb.pos, nb.pos, u);
+        for (int h = 0; h < 2; ++h) {
+            g.pl[p].hands[h].knuckleUp = g.tun.knuckleGuards() && g.pl[p].in.hand[h].tracked;
+            g.pl[p].hands[h].shieldUp = g.tun.shields && rb.state == BallState::Held && rb.heldHand == h && (rb.charged || g.tun.maidenNow());
+        }
+    }
+    if (g.octagon()) {   // FIREBALL BLITZ: everyone in the match, out once their knock-out has come in it (never as the
+        // room is now: its waiting game's start and health hid them all)
+        g.startMask = g.ringMask = (uint8_t)((1u << std::max(1, std::min(m.np, kMaxPlayers))) - 1u);
+        for (int p = 0; p < m.np && p < kMaxPlayers; ++p) g.pl[p].health = std::max(1, g.maxHealth(p));
+        const size_t upTo = std::min<size_t>(m.events.size(), (size_t)x.event0 + x.eventN);
+        for (size_t i = 0; i < upTo; ++i)
+            if (m.events[i].type == EventType::Knockout && m.events[i].player >= 0 && m.events[i].player < kMaxPlayers)
+                g.pl[m.events[i].player].health = 0;
+    }
+    g.events.clear();
+}
+// the names a replay's arena shows (its screen over the court): the match's own, a bot BOT; in a clip the same (MY NAME
+// IN CLIPS was taken out before 0.3.28 shipped: the owner, 2026-12-03, "i want to remove the hide name option all
+// together now that we have removed sound"; score cards always showed names)
+static void replayLabels(App& a, const rec::KeptMatch& m) {
+    for (int p = 0; p < kMaxPlayers; ++p) {
+        std::string n = p < m.np && m.name[p][0] ? m.name[p] : std::string();
+        if (p < m.np && m.bot[p]) n = "BOT";
+        else if (n.empty()) n = p < 2 ? sideName(a, p) : p == 2 ? "GREEN" : "VIOLET";   // (corners 2 and 3 as playerLabel)
+        a.rpLabels[p] = n;
+    }
+}
+static void botsHoldOn(const Game& g, PlayerInput* drawn);
+// draws the replay's game (a.game while it is drawn) from `eye` into the bound framebuffer: w x h, fovY degrees from
+// its foot to its top, the live game's own things left out (rpPass)
+static void drawReplayView(App& a, const Pose& eye, int w, int h, float fovY, int np) {
+    PlayerInput keepIn[kMaxPlayers];
+    bool keepValid[kMaxPlayers];
+    for (int p = 0; p < kMaxPlayers; ++p) { keepIn[p] = a.viewIn[p]; keepValid[p] = a.viewInValid[p]; }
+    for (int p = 0; p < np && p < kMaxPlayers; ++p) { a.viewIn[p] = a.game.pl[p].in; a.viewInValid[p] = true; }
+    botsHoldOn(a.game, a.viewIn);   // (a match kept before bots held on: theirs, too)
+    const Pose keepHead = a.viewHead;
+    const bool keepViewing = a.viewing, keepMr = a.mrView;
+    const int keepTrail = a.trailMax;
+    a.viewing = true;      // (every player drawn, this headset's own too)
+    a.mrView = false;      // (PASSTHROUGH on: the replay's court still drawn whole on its screen)
+    a.trailMax = -1;       // (the live game's trails aren't this one's)
+    a.viewHead = eye;
+    glViewport(0, 0, w, h);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glClearColor(0.01f, 0.012f, 0.02f, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    const float tv = std::tan(deg2rad(fovY) * 0.5f), th = tv * (float)w / (float)std::max(1, h);
+    a.gfx.beginEye(Mat4::viewFromPose(eye), Mat4::projection(-std::atan(th), std::atan(th), std::atan(tv), -std::atan(tv), 0.05f, 2000.f), eye.p);
+    a.rttPass = a.rpPass = true;
+    drawWorld(a, 0);
+    drawWorld(a, 1);
+    a.rttPass = a.rpPass = false;
+    a.trailMax = keepTrail;
+    a.viewing = keepViewing;
+    a.mrView = keepMr;
+    a.viewHead = keepHead;
+    for (int p = 0; p < kMaxPlayers; ++p) { a.viewIn[p] = keepIn[p]; a.viewInValid[p] = keepValid[p]; }
+}
+// called before the eye views each frame: the replay's picture (30 a second) onto the screen's texture, everyone
+// between the two kept frames the replay's clock is between (smooth motion)
+static void replayRender(App& a) {
+    App::ReplayView& r = a.rv;
+    if (!r.on || !a.menuOpen || !a.replaysOpen || r.m.frames.empty() || a.clipJob.on) return;
+    {   // REPLAY GUARD: a second at a time while it plays (from a second after it starts), under 96% of the display's
+        // rate two seconds running: the picture a step lighter, for the rest of the session (the menus themselves hold
+        // the rate: measured 90 a second on the REPLAYS page with no replay)
+        const double now = nowSeconds();
+        if (a.rpGuardAt == 0 || now - a.rpGuardAt > 1.5) { a.rpGuardAt = now; a.rpGuardFrames = 0; a.rpGuardSlow = 0; }
+        ++a.rpGuardFrames;
+        if (now - a.rpGuardAt >= 1.0) {
+            const float fps = float(a.rpGuardFrames / (now - a.rpGuardAt));
+            const bool low = a.rpHz > 1.f && fps < 0.96f * a.rpHz;
+            a.rpGuardSlow = low && now - a.rpStartedAt > 1.0 ? a.rpGuardSlow + 1 : 0;
+            a.rpGuardAt = now;
+            a.rpGuardFrames = 0;
+            if (a.rpGuardSlow >= 2 && a.rpTier < 3) {
+                ++a.rpTier;
+                a.rpGuardSlow = 0;
+                const RpTier& tr = kRpTiers[a.rpTier];
+                LOGI("replays: frames dropping (%.0f a second, the display %.0f): the picture %d x %d, %d samples, %.0f a second", fps, a.rpHz,
+                     tr.w, tr.h, tr.samples, tr.hz);
+            }
+        }
+    }
+    if (nowSeconds() - r.renderedAt < 1.0 / kRpTiers[std::max(0, std::min(3, a.rpTier))].hz - 0.002) return;   // (at 90 and 30: every third frame)
+    r.renderedAt = nowSeconds();
+    GLint keepFbo = 0, keepVp[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &keepFbo);
+    glGetIntegerv(GL_VIEWPORT, keepVp);
+    ensureReplayRtt(a);
+    size_t fi;
+    float u;
+    float rt = r.t;   // (the replay's time; a clip's: its frame's, between two of them)
+    Pose clipEye;
+    if (!r.clipPath.empty()) {
+        const float k = std::min(r.t * clip::kFps, (float)(r.clipPath.size() - 1));
+        const size_t i0 = (size_t)k, i1 = std::min(i0 + 1, r.clipPath.size() - 1);
+        const float f = k - (float)i0;
+        rt = r.clipPath[i0].replayT + (r.clipPath[i1].replayT - r.clipPath[i0].replayT) * f;
+        clipEye = {nlerp(r.clipPath[i0].eye.q, r.clipPath[i1].eye.q, f), lerp(r.clipPath[i0].eye.p, r.clipPath[i1].eye.p, f)};
+    }
+    replayFrameAt(r.m, rt, fi, u);
+    Game g;
+    replayGameAt(r.m, a.rpBase, fi, u, g);
+    std::swap(a.game, g);
+    // (OVER THE SHOULDER: replayShoulder; the others courtCamera's HIGH SIDE and the ends, in the match's room; a clip:
+    // its own camera, as it was watched)
+    Pose eye;
+    if (!r.clipPath.empty()) eye = clipEye;
+    else if (r.cam == 0) eye = replayShoulder(a, a.game, r.m.frames[fi]);
+    else { eye = courtCamera(a, r.cam == 1 ? 2 : r.cam == 2 ? 3 : 4); r.camT = -1; }
+    if (r.clipPath.empty()) a.clipSeen.add({a.clipClock >= 0 ? a.clipClock : nowSeconds(), r.t, eye});   // (CLIPS: AS YOU WATCHED IT)
+    replayLabels(a, r.m);
+    msBind(a.rpMs, a.rpFbo, a.rpTex, a.rpW, a.rpH, kRpTiers[std::max(0, std::min(3, a.rpTier))].samples);
+    drawReplayView(a, eye, a.rpW, a.rpH, 58.f, r.m.np);
+    msResolve(a.rpMs, a.rpFbo, a.rpW, a.rpH, false);   // (the samples averaged into the texture; rpFbo bound)
+    dropDepth();
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)keepFbo);
+    glViewport(keepVp[0], keepVp[1], keepVp[2], keepVp[3]);
+    std::swap(a.game, g);
+}
+
+// ---- CLIPS (0.3.28, REPLAYS' step 3): SAVE A CLIP makes the last 30 s watched into a video. Android: the gallery's
+// Movies/Project Arena (MediaStore: an entry made pending, its file written through a descriptor, shown when done);
+// Windows: Videos\Project Arena (or clipDirOverride, the picture tool's)
+#ifdef __ANDROID__
+// a new file in the gallery (pending until done; clips: Movies/Project Arena, a video; score cards: Pictures/Project
+// Arena, a picture): its file descriptor (-1: none), its place (uriOut, a global reference)
+static int mediaOpen(const std::string& name, const char* mime, const char* relPath, const char* collection, jobject* uriOut) {
+    *uriOut = nullptr;
+    if (!g_vm || !g_activity) return -1;
+    JNIEnv* env = nullptr;
+    g_vm->AttachCurrentThread(&env, nullptr);
+    if (!env || env->PushLocalFrame(48) != 0) return -1;   // (its local references freed at the end: the game's thread never
+    int fd = -1;                                           //  goes back to Java, so they had piled up, clip after clip)
+    jclass act = env->GetObjectClass(g_activity);
+    jobject res = env->CallObjectMethod(g_activity, env->GetMethodID(act, "getContentResolver", "()Landroid/content/ContentResolver;"));
+    jclass cvCls = env->FindClass("android/content/ContentValues");
+    jobject cv = env->NewObject(cvCls, env->GetMethodID(cvCls, "<init>", "()V"));
+    jmethodID putS = env->GetMethodID(cvCls, "put", "(Ljava/lang/String;Ljava/lang/String;)V");
+    jmethodID putI = env->GetMethodID(cvCls, "put", "(Ljava/lang/String;Ljava/lang/Integer;)V");
+    jclass intCls = env->FindClass("java/lang/Integer");
+    jobject one = env->CallStaticObjectMethod(intCls, env->GetStaticMethodID(intCls, "valueOf", "(I)Ljava/lang/Integer;"), 1);
+    env->CallVoidMethod(cv, putS, env->NewStringUTF("_display_name"), env->NewStringUTF(name.c_str()));
+    env->CallVoidMethod(cv, putS, env->NewStringUTF("mime_type"), env->NewStringUTF(mime));
+    env->CallVoidMethod(cv, putS, env->NewStringUTF("relative_path"), env->NewStringUTF(relPath));
+    env->CallVoidMethod(cv, putI, env->NewStringUTF("is_pending"), one);
+    jclass media = env->FindClass(collection);
+    jobject coll = media ? env->GetStaticObjectField(media, env->GetStaticFieldID(media, "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;")) : nullptr;
+    jclass resCls = env->GetObjectClass(res);
+    jobject uri = coll ? env->CallObjectMethod(res, env->GetMethodID(resCls, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;"), coll, cv) : nullptr;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); uri = nullptr; }
+    if (uri) {
+        jobject pfd = env->CallObjectMethod(res, env->GetMethodID(resCls, "openFileDescriptor", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;"),
+                                            uri, env->NewStringUTF("rw"));
+        if (env->ExceptionCheck()) { env->ExceptionClear(); pfd = nullptr; }
+        if (pfd) fd = env->CallIntMethod(pfd, env->GetMethodID(env->GetObjectClass(pfd), "detachFd", "()I"));
+        if (env->ExceptionCheck()) { env->ExceptionClear(); fd = -1; }
+        if (fd >= 0) *uriOut = env->NewGlobalRef(uri);
+        else env->CallIntMethod(res, env->GetMethodID(resCls, "delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I"), uri, nullptr, nullptr);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    env->PopLocalFrame(nullptr);
+    return fd;
+}
+// a gallery place as text (kept with the clip's recipe, for DELETE)
+static std::string mediaUriString(jobject uri) {
+    if (!uri || !g_vm) return std::string();
+    JNIEnv* env = nullptr;
+    g_vm->AttachCurrentThread(&env, nullptr);
+    if (!env || env->PushLocalFrame(8) != 0) return std::string();
+    jstring js = (jstring)env->CallObjectMethod(uri, env->GetMethodID(env->GetObjectClass(uri), "toString", "()Ljava/lang/String;"));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); js = nullptr; }
+    std::string out;
+    if (js) { const char* c = env->GetStringUTFChars(js, nullptr); out = c ? c : ""; if (c) env->ReleaseStringUTFChars(js, c); }
+    env->PopLocalFrame(nullptr);
+    return out;
+}
+// a video of ours taken out of the gallery, by its place as text
+static bool mediaDeleteUri(const std::string& text) {
+    if (text.empty() || !g_vm || !g_activity) return false;
+    JNIEnv* env = nullptr;
+    g_vm->AttachCurrentThread(&env, nullptr);
+    if (!env || env->PushLocalFrame(16) != 0) return false;
+    jclass uriCls = env->FindClass("android/net/Uri");
+    jobject uri = env->CallStaticObjectMethod(uriCls, env->GetStaticMethodID(uriCls, "parse", "(Ljava/lang/String;)Landroid/net/Uri;"),
+                                              env->NewStringUTF(text.c_str()));
+    int n = 0;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    else {
+        jobject res = env->CallObjectMethod(g_activity, env->GetMethodID(env->GetObjectClass(g_activity), "getContentResolver", "()Landroid/content/ContentResolver;"));
+        n = env->CallIntMethod(res, env->GetMethodID(env->GetObjectClass(res), "delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I"),
+                               uri, nullptr, nullptr);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); n = 0; }
+    }
+    env->PopLocalFrame(nullptr);
+    return n > 0;
+}
+// ... done: shown in the gallery (ok), or taken out of it. True: it is shown (ok, and the gallery took it: had it not,
+// the video stayed hidden, pending, while the game said it was saved)
+static bool mediaDone(jobject uri, bool ok) {
+    if (!uri || !g_vm || !g_activity) return false;
+    JNIEnv* env = nullptr;
+    g_vm->AttachCurrentThread(&env, nullptr);
+    if (!env) return false;
+    if (env->PushLocalFrame(32) != 0) { env->ExceptionClear(); env->DeleteGlobalRef(uri); return false; }
+    bool shown = false;
+    jclass act = env->GetObjectClass(g_activity);
+    jobject res = env->CallObjectMethod(g_activity, env->GetMethodID(act, "getContentResolver", "()Landroid/content/ContentResolver;"));
+    jclass resCls = env->GetObjectClass(res);
+    if (ok) {
+        jclass cvCls = env->FindClass("android/content/ContentValues");
+        jobject cv = env->NewObject(cvCls, env->GetMethodID(cvCls, "<init>", "()V"));
+        jclass intCls = env->FindClass("java/lang/Integer");
+        jobject zero = env->CallStaticObjectMethod(intCls, env->GetStaticMethodID(intCls, "valueOf", "(I)Ljava/lang/Integer;"), 0);
+        env->CallVoidMethod(cv, env->GetMethodID(cvCls, "put", "(Ljava/lang/String;Ljava/lang/Integer;)V"), env->NewStringUTF("is_pending"), zero);
+        const int n = env->CallIntMethod(res, env->GetMethodID(resCls, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I"),
+                                         uri, cv, nullptr, nullptr);
+        shown = !env->ExceptionCheck() && n > 0;
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (!shown)   // (not taken: out of the gallery, not left hidden in it)
+            env->CallIntMethod(res, env->GetMethodID(resCls, "delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I"), uri, nullptr, nullptr);
+    } else {
+        env->CallIntMethod(res, env->GetMethodID(resCls, "delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I"), uri, nullptr, nullptr);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+    env->DeleteGlobalRef(uri);
+    return shown;
+}
+#else
+static std::string clipDir(App& a) {   // Videos\Project Arena (made when first needed)
+    if (!a.clipDirOverride.empty()) return a.clipDirOverride;
+    char vids[MAX_PATH];
+    if (FAILED(SHGetFolderPathA(nullptr, CSIDL_MYVIDEO, nullptr, 0, vids))) return std::string();
+    const std::string d = std::string(vids) + "\\Project Arena";
+    CreateDirectoryA(d.c_str(), nullptr);
+    return d;
+}
+#endif
+// SCORE CARD: each match that ends here, its result kept (names as the boards had them, your own as you're called,
+// points and rounds won, the winners, the room and its rules, when)
+static void scoreCardStep(App& a) {
+    const Game& g = a.game;
+    for (const GameEvent& e : g.events) {
+        if (e.type == EventType::RoundStart && e.value <= 1.f) {   // (a new match: counted afresh)
+            a.cardStartedAt = g.now;
+            a.cardCount = StatCounter{};
+            a.cardCount.np = std::max(2, std::min(kMaxPlayers, g.np));
+            for (int& f : a.cardFouls) f = 0;
+            a.cardRounds.clear();
+            a.cardSudden = false;
+        }
+        a.cardCount.add(e);
+        if (e.type == EventType::Foul && e.player >= 0 && e.player < kMaxPlayers) ++a.cardFouls[e.player];
+        if (e.type == EventType::Overtime) a.cardSudden = true;
+        if (e.type == EventType::RoundEnd) {   // (its points, before the next round's start clears them)
+            std::array<int, kMaxPlayers> r{};
+            for (int p = 0; p < g.np && p < kMaxPlayers; ++p) r[p] = g.pl[p].score;
+            a.cardRounds.push_back(r);
+        }
+        if (e.type != EventType::MatchEnd) continue;
+        App::ScoreCard c;
+        c.have = true;
+        c.at = time(nullptr);
+        c.np = std::max(1, std::min(kMaxPlayers, g.np));
+        c.advanced = g.tun.advanced && roomOf(g.tun) <= 1;
+        c.winner = e.player;
+        c.room = roomName(g.tun);
+        if (!sameRules(g.tun, plainRules(g.tun))) c.rules = "THIS ROOM: " + rulesLine(g.tun);
+        c.by = a.net.name();
+        const int me = a.spectating || a.viewing ? -1 : a.net.inRoom() ? a.net.localSlot() : 0;
+        for (int p = 0; p < c.np; ++p) {
+            c.name[p] = p == me ? std::string(a.net.name()) : playerLabel(a, p);
+            c.score[p] = g.pl[p].score;
+            c.rounds[p] = g.pl[p].roundWins;
+            c.team[p] = g.team(p);
+            const float* rgb = playerRGB(a, p);
+            for (int k = 0; k < 3; ++k) c.rgb[p][k] = rgb[k];
+        }
+        c.seconds = a.cardStartedAt > 0 && g.now > a.cardStartedAt ? (float)(g.now - a.cardStartedAt) : 0.f;
+        for (int p = 0; p < c.np; ++p) { c.stats[p] = a.cardCount.s[p]; c.fouls[p] = a.cardFouls[p]; }
+        if (c.advanced) c.roundPoints = a.cardRounds;
+        c.suddenDeath = a.cardSudden;
+        a.card = c;
+        LOGI("score card: %s, %d players, winner %d", c.room.c_str(), c.np, c.winner);
+    }
+}
+// the card's picture: 1600 x 900, the game's own look (its panels and lettering), drawn flat in front of a camera
+// (x -0.8 to 0.8, y -0.45 to 0.45 at 1 m)
+static void drawScoreCard(App& a, const App::ScoreCard& c) {
+    const float edge[4] = {0.05f, 0.35f, 0.60f, 1}, bg[4] = {0.012f, 0.022f, 0.045f, 1}, row[4] = {0.04f, 0.075f, 0.13f, 1};
+    const float white[4] = {1, 1, 1, 1}, cyan[4] = {0.3f, 0.85f, 1.0f, 1}, grey[4] = {0.62f, 0.68f, 0.76f, 1}, gold[4] = {1.f, 0.8f, 0.25f, 1};
+    auto panel = [&](float x, float y, float w, float h, const float* col, float z) { a.gfx.drawPanel(Mat4::fromPose({Quat{}, {x, y, z}}, {w, h, 1}), col); };
+    auto text = [&](const std::string& t, float x, float y, float h, const float* col, float maxW) {
+        const float w = 0.75f * h * (float)t.size();
+        if (w > maxW) h *= maxW / w;
+        a.gfx.drawText(t, {Quat{}, {x, y, -0.997f}}, h, col);
+    };
+    auto left = [&](const std::string& t, float x0, float y, float h, const float* col, float maxW) {   // (its left end at x0)
+        const float w = std::min(maxW, 0.75f * h * (float)t.size());
+        text(t, x0 + w * 0.5f, y, h, col, maxW);
+    };
+    panel(0, 0, 1.6f, 0.9f, edge, -1.0f);
+    panel(0, 0, 1.585f, 0.885f, bg, -0.9995f);
+    text("PROJECT ARENA", 0, 0.375f, 0.055f, cyan, 1.4f);
+    text("MATCH RESULT", 0, 0.31f, 0.03f, white, 1.4f);
+    text(c.room, 0, 0.255f, 0.026f, grey, 1.4f);
+    if (!c.rules.empty()) text(c.rules, 0, 0.215f, 0.018f, grey, 1.45f);
+    // the players: by team (the winners first), each its colour, name (WINNER under it), score, then the values a
+    // tournament may count (the statistics' own: on target is a throw's first hit, strike or block)
+    int order[kMaxPlayers], n = 0;
+    for (int pass = 0; pass < 2; ++pass)
+        for (int p = 0; p < c.np; ++p)
+            if ((c.team[p] == c.winner) == (pass == 0)) order[n++] = p;
+    const float rh = c.np > 2 ? 0.07f : 0.095f, gap = 0.014f, top = 0.12f, hv = c.np > 2 ? 0.024f : 0.028f;
+    static const float kCol[9] = {-0.26f, -0.13f, 0.005f, 0.14f, 0.245f, 0.35f, 0.455f, 0.575f, 0.69f};
+    static const char* kHead[9] = {"", "THROWS", "ON TARGET", "HITS", "STRIKES", "BLOCKS", "CATCHES", "TOP SPEED", "FOULS"};
+    const float hy = top + rh * 0.5f + 0.022f;
+    text(c.advanced ? "ROUNDS" : "POINTS", kCol[0], hy, 0.0135f, grey, 0.12f);
+    for (int k = 1; k < 9; ++k) text(kHead[k], kCol[k], hy, 0.0135f, grey, 0.11f);
+    for (int i = 0; i < n; ++i) {
+        const int p = order[i];
+        const float y = top - i * (rh + gap);
+        const bool won = c.team[p] == c.winner;
+        panel(0, y, 1.48f, rh, row, -0.999f);
+        const float sw[4] = {c.rgb[p][0], c.rgb[p][1], c.rgb[p][2], 1};
+        panel(-0.722f, y, 0.02f, rh * 0.78f, sw, -0.998f);
+        left(c.name[p], -0.69f, won ? y + rh * 0.13f : y, rh * 0.36f, won ? gold : white, 0.36f);
+        if (won) left("WINNER", -0.69f, y - rh * 0.27f, rh * 0.2f, gold, 0.2f);
+        text(std::to_string(c.advanced ? c.rounds[p] : c.score[p]), kCol[0], y, rh * 0.55f, white, 0.12f);
+        const MatchTally& st = c.stats[p];
+        char v[8][24];
+        std::snprintf(v[0], 24, "%d", st.throws);
+        if (st.throws) std::snprintf(v[1], 24, "%d - %d%%", st.onTarget, (int)std::lround(100.0 * st.onTarget / st.throws));
+        else std::snprintf(v[1], 24, "0");
+        std::snprintf(v[2], 24, "%d", st.hits);
+        std::snprintf(v[3], 24, "%d", st.strikes);
+        std::snprintf(v[4], 24, "%d", st.blocks);
+        std::snprintf(v[5], 24, "%d", st.catches);
+        std::snprintf(v[6], 24, "%d KM/H", (int)std::lround(st.topSpeed * 3.6f));
+        std::snprintf(v[7], 24, "%d", c.fouls[p]);
+        for (int k = 0; k < 8; ++k) text(v[k], kCol[k + 1], y, hv, white, 0.11f);
+    }
+    // each round's points (BEST OF), or how the timed match ended
+    const float ry = top - n * (rh + gap) - 0.02f;
+    std::string rl;
+    if (c.advanced && !c.roundPoints.empty()) {
+        rl = "ROUNDS (POINTS)";
+        for (size_t r = 0; r < c.roundPoints.size(); ++r) {
+            rl += "    " + std::to_string(r + 1) + ":  ";
+            for (int p = 0; p < c.np; ++p) rl += (p ? " - " : "") + std::to_string(c.roundPoints[r][p]);
+        }
+    } else {
+        rl = c.suddenDeath ? "TIMED MATCH - WON IN SUDDEN DEATH" : c.advanced ? "" : "TIMED MATCH";
+    }
+    if (!rl.empty()) text(rl, 0, ry, 0.021f, grey, 1.45f);
+    // when: this headset's own time and zone (the owner: "always displaying localized time of the screengrabber")
+    char d[96] = "", z[16] = "";
+    const struct tm lt = *localtime(&c.at);
+    strftime(d, sizeof d, "%a %d %b %Y   %H:%M   %Z", &lt);
+    strftime(z, sizeof z, "%z", &lt);
+    std::string when = d;
+    for (char& ch : when) ch = (char)std::toupper((unsigned char)ch);
+    if (std::strlen(z) == 5) when += std::string("   (UTC") + z[0] + z[1] + z[2] + ":" + z[3] + z[4] + ")";
+    text(when, 0, -0.30f, 0.026f, white, 1.45f);
+    char foot[160];
+    std::snprintf(foot, sizeof foot, "SAVED BY %s   -   MATCH %d:%02d   -   VERSION %s", c.by.c_str(), (int)c.seconds / 60, (int)c.seconds % 60, kAppVersion);
+    text(foot, 0, -0.36f, 0.018f, grey, 1.45f);
+}
+// SAVE SCORE CARD: the card drawn, read back and written as a PNG into the gallery's Pictures/Project Arena (Windows:
+// Pictures\Project Arena), then shown on the replay screen a moment
+static void scoreCardSave(App& a) {
+    if (!a.card.have || a.cardSavedAt == a.card.at) return;   // (once a card)
+    const int W = 1600, H = 900;
+    GLint keepFbo = 0, keepVp[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &keepFbo);
+    glGetIntegerv(GL_VIEWPORT, keepVp);
+    if (!a.cardFbo) {
+        glGenTextures(1, &a.cardTex);
+        glBindTexture(GL_TEXTURE_2D, a.cardTex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, W, H);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glGenFramebuffers(1, &a.cardFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, a.cardFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.cardTex, 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, a.cardFbo);
+    glViewport(0, 0, W, H);
+    glDisable(GL_DEPTH_TEST);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    const Pose cam{};
+    a.gfx.beginEye(Mat4::viewFromPose(cam), Mat4::projection(-std::atan(0.8f), std::atan(0.8f), std::atan(0.45f), -std::atan(0.45f), 0.05f, 100.f), cam.p);
+    drawScoreCard(a, a.card);
+    std::vector<uint8_t> px((size_t)W * H * 4), rgb((size_t)W * H * 3);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)keepFbo);
+    glViewport(keepVp[0], keepVp[1], keepVp[2], keepVp[3]);
+    glEnable(GL_DEPTH_TEST);
+    for (int y = 0; y < H; ++y)   // (the bottom row first, as read: the top first, as a picture)
+        for (int x = 0; x < W; ++x)
+            for (int k = 0; k < 3; ++k) rgb[((size_t)y * W + x) * 3 + k] = px[((size_t)(H - 1 - y) * W + x) * 4 + k];
+    const std::vector<uint8_t> file = png::encode(rgb.data(), W, H);
+    char stamp[32];
+    strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", localtime(&a.card.at));
+    const std::string name = std::string("ProjectArena_Score_") + stamp + ".png";
+    bool ok = false;
+    std::string where;
+#ifdef __ANDROID__
+    jobject uri = nullptr;
+    const int fd = mediaOpen(name, "image/png", "Pictures/Project Arena", "android/provider/MediaStore$Images$Media", &uri);
+    if (fd >= 0) {
+        size_t at = 0;
+        while (at < file.size()) {
+            const ssize_t w = ::write(fd, file.data() + at, file.size() - at);
+            if (w <= 0) break;
+            at += (size_t)w;
+        }
+        ok = at == file.size();
+        ::close(fd);
+    }
+    ok = mediaDone(uri, ok);   // (shown in the gallery, or not saved)
+    where = "PICTURES / PROJECT ARENA";
+#else
+    std::string dir = a.cardDirOverride;
+    if (dir.empty()) {
+        char pics[MAX_PATH];
+        if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_MYPICTURES, nullptr, 0, pics))) {
+            dir = std::string(pics) + "\\Project Arena";
+            CreateDirectoryA(dir.c_str(), nullptr);
+        }
+    }
+    if (!dir.empty())
+        if (FILE* f = fopen((dir + "\\" + name).c_str(), "wb")) {
+            ok = fwrite(file.data(), 1, file.size(), f) == file.size();
+            fclose(f);
+        }
+    where = a.cardDirOverride.empty() ? "PICTURES / PROJECT ARENA" : dir;
+#endif
+    if (ok) {
+        a.cardShowUntil = nowSeconds() + 8.0;
+        a.cardSavedAt = a.card.at;
+        a.net.noticeLocal(("SCORE CARD SAVED: " + where).c_str());
+    } else {
+        a.net.noticeLocal("THE SCORE CARD COULD NOT BE SAVED");
+    }
+    LOGI("score card: %s %s, %.0f KB", name.c_str(), ok ? "saved" : "NOT saved", file.size() / 1024.0);
+}
+// ---- MY CLIPS: each clip's recipe in the game's folder (clips/), the list, one played on the screen, DELETE
+static std::string clipsDir(App& a) {
+    const char* dir = dataDir(a);
+    if (!dir) return std::string();
+    const std::string folder = std::string(dir) + "/clips";
+#ifdef _WIN32
+    CreateDirectoryA(folder.c_str(), nullptr);
+#else
+    mkdir(folder.c_str(), 0770);
+#endif
+    return folder;
+}
+// the clip just made: the stretch of the match it shows (as MY REPLAYS saves one, its times from 0) and its frames'
+// replay times and cameras, so the viewer plays it again
+static void clipKeepRecipe(App& a, clip::ClipInfo info) {
+    ClipJob& j = a.clipJob;
+    const std::string dir = clipsDir(a);
+    if (dir.empty() || j.frames.empty() || j.m.frames.empty()) return;
+    float lo = 1e9f, hi = -1e9f;
+    for (const clip::Seen& f : j.frames) { lo = std::min(lo, f.replayT); hi = std::max(hi, f.replayT); }
+    const float t0 = j.m.frames.front().t;
+    rec::KeptMatch m = j.m;   // (only its stretch: the frames from just before the clip's first moment to after its last)
+    m.frames.clear();
+    m.events.clear();
+    for (const rec::KeptFrame& x : j.m.frames) {
+        const float t = x.t - t0;
+        if (t < lo - 0.1f || t > hi + 0.1f) continue;
+        rec::KeptFrame y = x;
+        y.event0 = (uint32_t)m.events.size();
+        for (uint32_t e = 0; e < x.eventN && x.event0 + e < j.m.events.size(); ++e) m.events.push_back(j.m.events[x.event0 + e]);
+        y.eventN = (uint32_t)m.events.size() - y.event0;
+        m.frames.push_back(y);
+    }
+    if (m.frames.empty()) return;
+    const float shift = m.frames.front().t - t0;   // (its replay times now from its own first frame)
+    std::vector<clip::Seen> path = j.frames;
+    for (clip::Seen& f : path) f.replayT = std::max(0.f, f.replayT - shift);
+    info.savedAt = (int64_t)time(nullptr);
+    info.seconds = (path.size() - 1) / (float)clip::kFps;
+    info.tall = j.tall;
+    const std::string base = dir + "/" + j.name.substr(0, j.name.size() - 4);   // (ProjectArena_YYYYMMDD_HHMMSS)
+    rec::SavedRoom room;
+    room.experimental = m.rules.experimental;
+    room.expRoom = m.rules.expRoom;
+    room.players = m.rules.players;
+    room.rules = saveOfRules(m.rules);
+    const bool ok = rec::saveMatch(base + ".parp", m, info.savedAt, room) && clip::savePath(base + ".path", info, path);
+    LOGI("clips: its recipe %s (%d frames of the match, %d of the clip)", ok ? "kept" : "NOT kept", (int)m.frames.size(), (int)path.size());
+    if (!ok) { std::remove((base + ".parp").c_str()); std::remove((base + ".path").c_str()); }
+}
+static void clipRefresh(App& a) {
+    a.clipFiles.clear();
+    a.clipInfos.clear();
+    const std::string dir = clipsDir(a);
+    if (!dir.empty())
+        for (const std::string& n : clip::listClips(dir)) {
+            clip::ClipInfo info;
+            if (!clip::loadPath(dir + "/" + n, info, nullptr)) continue;
+            a.clipFiles.push_back(n);
+            a.clipInfos.push_back(info);   // (all of them, a page at a time: each one to watch or delete here)
+        }
+    if (a.clipSel >= (int)a.clipFiles.size()) a.clipSel = -1;
+    if (a.myClipsTab) a.myPage = std::min(a.myPage, std::max(0, ((int)a.clipFiles.size() - 1) / kMyRows));
+}
+static void clipWatch(App& a, int i) {
+    if (i < 0 || i >= (int)a.clipFiles.size()) return;
+    a.clipSel = i;
+    const std::string dir = clipsDir(a), base = dir + "/" + a.clipFiles[i].substr(0, a.clipFiles[i].size() - 5);
+    clip::ClipInfo info;
+    std::vector<clip::Seen> path;
+    rec::KeptMatch m;
+    rec::SavedRoom room;
+    rec::SavedInfo si;
+    if (!clip::loadPath(base + ".path", info, &path) || path.size() < 2 || !rec::loadMatch(base + ".parp", m, room, si)) {
+        a.net.noticeLocal("THAT CLIP COULD NOT BE READ");
+        return;
+    }
+    Tunables t;
+    t.experimental = room.experimental;
+    t.expRoom = room.expRoom;
+    t.players = room.players;
+    m.rules = rulesOfSave(standardRules(t), room.rules);
+    a.rv.m = std::move(m);
+    a.rv.saved = true;
+    const time_t when = (time_t)info.savedAt;
+    char d[32];
+    strftime(d, sizeof d, "CLIP %m-%d %H:%M", localtime(&when));
+    a.rv.title = d;
+    replayBegin(a);
+    a.rv.clipPath = std::move(path);
+    LOGI("clips: watching %s", a.clipFiles[i].c_str());
+}
+static void clipDelete(App& a) {
+    if (a.clipSel < 0 || a.clipSel >= (int)a.clipFiles.size()) return;
+    const std::string dir = clipsDir(a), name = a.clipFiles[a.clipSel], base = dir + "/" + name.substr(0, name.size() - 5);
+    const clip::ClipInfo& info = a.clipInfos[a.clipSel];
+    if (!a.rv.clipPath.empty()) a.rv.on = false;   // (the one playing may be it)
+#ifdef __ANDROID__
+    const bool video = mediaDeleteUri(info.media);
+#else
+    const bool video = std::remove(info.media.c_str()) == 0;
+#endif
+    std::remove((base + ".parp").c_str());
+    std::remove((base + ".path").c_str());
+    a.net.noticeLocal(video ? "CLIP DELETED FROM YOUR HEADSET" : "CLIP TAKEN OFF THE LIST (ITS VIDEO WAS ALREADY GONE)");
+    LOGI("clips: deleted %s (its video %s)", name.c_str(), video ? "deleted" : "not found");
+    a.clipSel = -1;
+    clipRefresh(a);
+}
+static std::string clipRowLabel(const App& a, int i) {   // "12-01 15:30  WIDE  0:30  41 MB"
+    if (i < 0 || i >= (int)a.clipInfos.size()) return std::string();
+    const clip::ClipInfo& ci = a.clipInfos[i];
+    const time_t when = (time_t)ci.savedAt;
+    char d[16], buf[80];
+    strftime(d, sizeof d, "%m-%d %H:%M", localtime(&when));
+    std::snprintf(buf, sizeof buf, "%s%s  %s  %d:%02d  %.0f MB", i == a.clipSel ? "> " : "", d, ci.tall ? "TALL" : "WIDE", (int)ci.seconds / 60,
+                  (int)ci.seconds % 60, ci.bytes / 1e6);
+    return buf;
+}
+
+// CLIP SOUND (clip.h; the owner, 2026-12-02: "go ahead with the game's sounds in clips"): the clip's sound planned from
+// its match, here where the game's sounds are known (the worker mixes it): each event when the replay passed it, heard
+// from the clip's camera as a spectator hears the game (both ends alike, sound_levels.h's watching levels; a round's or
+// the match's end as this headset's player's side heard it); each ball flying, as heard from the camera; the last ten
+// seconds' ticks (as the game: a timed match, in play); the arena's hum. Never voice, never the music
+static clip::SoundPlan clipSoundPlan(App& a, const std::vector<clip::Seen>& frames, const rec::KeptMatch& m, const Game& base) {
+    clip::SoundPlan p;
+    if (frames.size() < 2 || m.frames.empty()) return p;
+    p.seconds = frames.size() / (double)clip::kFps;
+    p.gain = clip::kSoundGain;   // (as loud as a video's)
+    a.audio.loadEvents();
+    std::vector<int> found;   // (each name looked up once: its sound, or -1)
+    auto soundOf = [&](const std::string& name) -> int {
+        for (size_t i = 0; i < p.names.size(); ++i) if (p.names[i] == name) return found[i];
+        clip::SoundData d;
+        const bool ok = a.audio.samples(name, d.samples, d.channels);
+        p.names.push_back(name);
+        found.push_back(ok ? (int)p.sounds.size() : -1);
+        if (ok) p.sounds.push_back(std::move(d));
+        return found.back();
+    };
+    auto rightOf = [](const Pose& eye) {
+        const Vec3 r = eye.q.rotate({1, 0, 0}), flat{r.x, 0, r.z};
+        return length2(flat) > 1e-4f ? normalize(flat) : Vec3{0, 0, 1};
+    };
+    const float t0 = m.frames.front().t;
+    std::vector<float> times;      // (each event's replay time, in order, and which event it is)
+    std::vector<uint32_t> which;
+    for (const rec::KeptFrame& x : m.frames)
+        for (uint32_t e = 0; e < x.eventN && x.event0 + e < m.events.size(); ++e) { times.push_back(x.t - t0); which.push_back(x.event0 + e); }
+    Game g = base;
+    g.np = std::max(1, std::min(kMaxPlayers, m.np));
+    const int L = m.local;
+    for (const clip::Heard& h : clip::heard(frames, times)) {
+        const GameEvent& e = m.events[which[h.event]];
+        const Pose& eye = frames[std::min(frames.size() - 1, (size_t)(h.at * clip::kFps + 0.5))].eye;
+        const bool ours = e.player >= 0 && (L < 0 || L >= g.np ? true   // (watched: the winner's sound)
+                                            : e.type == EventType::MatchEnd ? e.player == g.team(L)
+                                            : e.type == EventType::RoundEnd ? g.team(e.player) == g.team(L) : false);
+        std::string name;
+        float gain = 0, pan = 0;
+        if (!a.audio.eventSound(e, eye.p, ours, rightOf(eye), true, name, gain, pan)) continue;
+        const int sd = soundOf(name);
+        if (sd >= 0) p.hits.push_back({sd, h.at, gain, pan, false});
+    }
+    const int tick = soundOf("oa_ClockTick");
+    int leftWas = -1;
+    p.flight.assign(frames.size() * clip::SoundPlan::kFlights, FlightParams{});
+    for (size_t i = 0; i < frames.size(); ++i) {
+        size_t fi;
+        float u;
+        replayFrameAt(m, frames[i].replayT, fi, u);
+        const rec::KeptFrame& x = m.frames[fi];
+        const rec::KeptFrame& xn = fi + 1 < m.frames.size() ? m.frames[fi + 1] : x;
+        // (the last ten seconds: a tick each second, as the game plays it; never across a cut)
+        const int left = x.match == MatchState::InProgress && m.rules.timed() && x.roundClock > 0.f ? (int)std::ceil(x.roundClock) : 0;
+        if (tick >= 0 && i > 0 && clip::playingOn(frames[i - 1], frames[i]) && left != leftWas && left >= 1 && left <= 10)
+            p.hits.push_back({tick, i / (double)clip::kFps, 0.6f, 0.f, false});
+        leftWas = left;
+        // BALL IN FLIGHT: each player's ball flying, from the camera (its place between the two frames, as drawn)
+        const Pose& eye = frames[i].eye;
+        const Vec3 right = rightOf(eye);
+        for (int q = 0; q < g.np && q < clip::SoundPlan::kFlights; ++q) {
+            const rec::Replay::BallAt& b = x.ball[q];
+            if (b.state != BallState::Flying) continue;
+            const rec::Replay::BallAt& nb = xn.ball[q];
+            const Vec3 pos = nb.state == b.state && length(nb.pos - b.pos) < 1.5f ? lerp(b.pos, nb.pos, u) : b.pos;
+            p.flight[i * clip::SoundPlan::kFlights + (size_t)q] = flightParams(pos, b.vel, eye.p, right);
+        }
+    }
+    const std::string hum = a.audio.officialClip("Ambience");   // (the arena's hum, as the game plays it: 0.18, looped)
+    if (!hum.empty()) {
+        const int sd = soundOf(hum);
+        if (sd >= 0) p.hits.push_back({sd, 0.0, 0.18f, 0.f, true});
+    }
+    return p;
+}
+
+// AUTO (the plan's step 3, SAVE A CLIP's second way; the owner, 2026-12-01, "ok" to: AS YOU WATCHED IT first, AUTO
+// second): the game cuts the clip for you. The 30 s of the match up to where the replay is (paused: the moment you stopped
+// at). OVER THE SHOULDER of the player each ball is thrown at, from a little before the throw (the thrower winding up,
+// seen past them) until it has come down; HIGH SIDE between throws (a gap under 1.5 s: the shoulder kept); each hit and
+// strike at half speed (eased in and out). A shot is held 1.2 s of the clip at least; never a camera that chases the
+// ball (camera note, item 17). FIREBALL BLITZ's fireballs aren't kept: HIGH SIDE all through. Its frames are a watched
+// clip's (clip::Seen), so it is made, heard, kept and watched again as any other clip
+static constexpr float kAutoLead = 0.6f, kAutoTail = 0.9f, kAutoHold = 1.2f, kAutoGap = 1.5f;
+static constexpr float kAutoSlowBefore = 0.4f, kAutoSlowAfter = 0.8f, kAutoRamp = 0.25f, kAutoSlow = 0.5f;
+static bool clipAutoFrames(App& a, const rec::KeptMatch& m, const Game& base, float endT, std::vector<clip::Seen>& out) {
+    out.clear();
+    if (m.frames.size() < 2) return false;
+    const float t0 = m.frames.front().t, len = m.frames.back().t - t0;
+    endT = clampf(endT, 0.f, len);
+    if (endT < 1.f) return false;
+    const int np = std::max(1, std::min(kMaxPlayers, m.np));
+    Game g0 = base;   // (its teams: whom a ball can be flying at)
+    g0.np = np;
+    // each throw (when, whose) and each hit and strike (when), in the match's own time
+    struct Throw { float t; int p; };
+    std::vector<Throw> throws;
+    std::vector<float> slow;
+    for (const rec::KeptFrame& x : m.frames)
+        for (uint32_t e = 0; e < x.eventN && x.event0 + e < m.events.size(); ++e) {
+            const GameEvent& ev = m.events[x.event0 + e];
+            if (ev.type == EventType::Throw && ev.player >= 0 && ev.player < np) throws.push_back({x.t - t0, ev.player});
+            else if (ev.type == EventType::HitPlayer || ev.type == EventType::Strike) slow.push_back(x.t - t0);
+        }
+    auto speedAt = [&](float t) {   // (1, or kAutoSlow round a hit or strike, eased over kAutoRamp each side)
+        float w = 0;
+        for (float e : slow) {
+            const float d = t < e - kAutoSlowBefore ? e - kAutoSlowBefore - t : t > e + kAutoSlowAfter ? t - e - kAutoSlowAfter : 0.f;
+            w = std::max(w, 1.f - d / kAutoRamp);
+        }
+        return 1.f - (1.f - kAutoSlow) * clampf(w, 0.f, 1.f);
+    };
+    float s = endT, c = 0;   // (where it starts: 30 s of the clip back from the end, the slow stretches counted as long)
+    while (s > 0.f && c < clip::kMaxSeconds) {
+        const float d = std::min(1.f / 240, s);
+        c += d / speedAt(s - 0.5f * d);
+        s -= d;
+    }
+    // each throw's shot: whom its ball flies at (from its first 0.4 s), from kAutoLead before it to kAutoTail after it has
+    // come down (no longer flying), the ball it is
+    struct Win { float from, to, t; int q, ball; };
+    std::vector<Win> wins;
+    for (const Throw& th : throws) {
+        if (th.t < s - 3.f || th.t > endT + kAutoLead) continue;
+        size_t fi;
+        float u;
+        replayFrameAt(m, th.t, fi, u);
+        int q = -1, ball = -1;
+        float land = th.t + 2.f;
+        for (size_t k = fi; k < m.frames.size(); ++k) {
+            const rec::KeptFrame& x = m.frames[k];
+            const float xt = x.t - t0;
+            if (xt > th.t + 3.f) break;
+            if (ball < 0) {
+                if (xt > th.t + 0.3f) break;
+                for (int b = 0; b < np; ++b)
+                    if (x.ball[b].state == BallState::Flying && x.ball[b].instigator == th.p) { ball = b; break; }
+                if (ball < 0) continue;
+            }
+            if (q < 0 && xt < th.t + 0.4f) q = ballTarget(g0, x.ball[ball], x, np);
+            if (x.ball[ball].state != BallState::Flying) { land = xt; break; }
+        }
+        if (q >= 0) wins.push_back({th.t - kAutoLead, land + kAutoTail, th.t, q, ball});
+    }
+    Pose wide;   // HIGH SIDE, in the match's room (courtCamera reads the game it's in)
+    {
+        Game rg;
+        replayGameAt(m, base, 0, 0.f, rg);
+        std::swap(a.game, rg);
+        wide = courtCamera(a, 2);
+        std::swap(a.game, rg);
+    }
+    ShoulderSprings sp;
+    int shot = -2, ball = -1, cuts = 0;   // (the shot: -1 HIGH SIDE, else whose shoulder; -2 none yet)
+    float shotAt = 0, t = s, lastT = s;
+    const size_t most = (size_t)(clip::kMaxSeconds * clip::kFps) + 2;
+    char shots[400] = "";
+    for (size_t i = 0; t <= endT + 1e-4f && i < most; ++i) {
+        const float ct = i / (float)clip::kFps;
+        int want = -1, wantBall = -1;
+        float wantT = -1e9f;
+        for (const Win& w : wins)
+            if (t >= w.from && t < w.to && w.t > wantT) { want = w.q; wantBall = w.ball; wantT = w.t; }
+        if (want < 0 && shot != -1)   // (the next throw close: the shoulder kept, not a moment of HIGH SIDE; at the clip's
+            for (const Win& w : wins)    //  start, the next throw's shoulder at once, not HIGH SIDE held through it)
+                if (w.from > t && w.from - t < kAutoGap) { want = shot >= 0 ? shot : w.q; wantBall = w.ball; break; }
+        bool cut = shot == -2;
+        if (want != shot && (shot == -2 || ct - shotAt >= kAutoHold)) {
+            shot = want;
+            shotAt = ct;
+            cut = true;
+            if (++cuts <= 12) {
+                const size_t n = std::strlen(shots);
+                std::snprintf(shots + n, sizeof shots - n, "%s%.1f %s", n ? ", " : "", ct, shot < 0 ? "HIGH SIDE" : shot == 0 ? "OVER 0" : shot == 1 ? "OVER 1" : shot == 2 ? "OVER 2" : "OVER 3");
+            }
+        }
+        if (shot >= 0 && wantBall >= 0) ball = wantBall;
+        size_t fi;
+        float u;
+        replayFrameAt(m, t, fi, u);
+        const rec::KeptFrame& x = m.frames[fi];
+        const rec::KeptFrame& xn = fi + 1 < m.frames.size() ? m.frames[fi + 1] : x;
+        Pose eye = wide;
+        if (shot >= 0) {
+            const Vec3 H = lerp(x.pl[shot].head.p, xn.pl[shot].head.p, u);
+            Vec3 act;   // (the throw's ball, in the hand winding up or flying; else the middle of the players)
+            if (ball >= 0 && ball < np) {
+                const rec::Replay::BallAt &b = x.ball[ball], &nb = xn.ball[ball];
+                act = (nb.state == b.state && length(nb.pos - b.pos) < 1.5f ? lerp(b.pos, nb.pos, u) : b.pos) + b.vel * 0.12f;
+            } else {
+                for (int p = 0; p < np; ++p) act += x.pl[p].head.p;
+                act = act * (1.f / np);
+            }
+            eye = shoulderFrame(sp, H, shot, act, cut, cut, cut ? 0.f : std::min(t - lastT, 0.1f));
+        }
+        out.push_back({ct, t, eye});
+        lastT = t;
+        t += speedAt(t) / clip::kFps;
+    }
+    LOGI("clips: AUTO, the match from %.1f to %.1f s, %d throws seen, %d slowed; %d frames: %s%s", s, endT, (int)wins.size(), (int)slow.size(),
+         (int)out.size(), shots, cuts > 12 ? " ..." : "");
+    return out.size() > 1;
+}
+// SAVE A CLIP: the last 30 s watched (its frames; AUTO: clipAutoFrames'), the match and its room copied, its sound
+// planned, the file made and the encoder started, the worker started (the sound first); the frames are drawn by clipStep
+static void clipStart(App& a) {
+    ClipJob& j = a.clipJob;
+    if (j.on || !a.rv.on) return;
+    std::vector<clip::Seen> fr;
+    if (a.clipAuto) {
+        if (!clipAutoFrames(a, a.rv.m, a.rpBase, a.rv.t, fr)) { a.net.noticeLocal("PLAY A LITTLE OF IT FIRST: AN AUTO CLIP ENDS WHERE THE REPLAY IS"); return; }
+    } else if (!a.clipSeen.frames(clip::kMaxSeconds, fr)) { a.net.noticeLocal("WATCH A LITTLE OF IT FIRST: THE CLIP IS WHAT YOU WATCHED"); return; }
+    const time_t now = time(nullptr);
+    char stamp[32];
+    strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", localtime(&now));
+    j.name = std::string("ProjectArena_") + stamp + ".mp4";
+    j.tall = a.clipTall;
+    j.w = j.tall ? 1080 : 1920;
+    j.h = j.tall ? 1920 : 1080;
+    const int bitrate = 12000000;
+    bool opened = false;
+    const double planAt = nowSeconds();
+    j.sound = clipSoundPlan(a, fr, a.rv.m, a.rpBase);
+    j.withSound = j.sound.seconds > 0 && !j.sound.hits.empty();
+    {
+        char note[160];
+        std::snprintf(note, sizeof note, "%d sounds heard, %d kinds, planned in %.0f ms", (int)j.sound.hits.size(), (int)j.sound.sounds.size(),
+                      (nowSeconds() - planAt) * 1000.0);
+        j.soundNote = note;
+    }
+#ifdef __ANDROID__
+    j.fd = mediaOpen(j.name, "video/mp4", "Movies/Project Arena", "android/provider/MediaStore$Video$Media", &j.uri);
+    opened = j.fd >= 0 && j.enc.open(j.fd, j.w, j.h, clip::kFps, bitrate, j.withSound);
+    j.where = "MOVIES / PROJECT ARENA";
+    if (!opened) {
+        if (j.fd >= 0) ::close(j.fd);
+        j.fd = -1;
+        mediaDone(j.uri, false);
+        j.uri = nullptr;
+    }
+#else
+    const std::string dir = clipDir(a);
+    j.path = dir + "\\" + j.name;
+    opened = !dir.empty() && j.enc.open(j.path, j.w, j.h, clip::kFps, bitrate, j.withSound);
+    j.where = a.clipDirOverride.empty() ? "VIDEOS / PROJECT ARENA" : dir;
+#endif
+    if (!opened) {
+        j.enc.close();
+#ifndef __ANDROID__
+        if (!j.path.empty()) std::remove(j.path.c_str());   // (begun and never written: not left in VIDEOS)
+#endif
+        j.sound = clip::SoundPlan{};
+        a.net.noticeLocal("COULD NOT MAKE THE CLIP");
+        LOGW("clips: could not make %s (%s)", j.name.c_str(), j.enc.error().c_str());
+        return;
+    }
+    LOGI("clips: %s, %d frames, %d x %d (%s)", j.name.c_str(), (int)fr.size(), j.w, j.h, j.enc.info().c_str());
+    j.frames = std::move(fr);
+    j.m = a.rv.m;
+    j.base = a.rpBase;
+    j.drawn = j.read = 0;
+    j.tick = 0;
+    j.encoded = 0;
+    j.last = j.finished = j.ok = j.failed = false;
+    j.queue.clear();
+    j.spare.clear();
+    j.startedAt = nowSeconds();
+    j.on = true;
+    j.worker = std::thread([&j] {   // (the sound first; then each picture to the encoder, in turn; then the file finished)
+        if (j.withSound) {   // CLIP SOUND: mixed and encoded before any picture (the pictures wait: the queue holds 4)
+            const double at = nowSeconds();
+            std::vector<int16_t> pcm;
+            float peak = 0;
+            clip::mixSound(j.sound, pcm, &peak);
+            const bool good = j.enc.sound(std::move(pcm));
+            char note[200];
+            std::snprintf(note, sizeof note, "; %s, its loudest %.1f dB, mixed and encoded in %.0f ms", good ? "with its sound" : "WITHOUT its sound",
+                          peak > 0 ? 20.0 * std::log10(peak) : -99.0, (nowSeconds() - at) * 1000.0);
+            std::lock_guard<std::mutex> lk(j.mu);
+            j.soundNote += note;
+            if (!good) j.soundNote += " (" + j.enc.soundError() + ")";
+            j.sound = clip::SoundPlan{};   // (its samples no longer needed)
+        }
+        for (;;) {
+            std::vector<uint8_t> f;
+            {
+                std::unique_lock<std::mutex> lk(j.mu);
+                j.cv.wait(lk, [&j] { return !j.queue.empty() || j.last; });
+                if (j.queue.empty()) break;
+                f = std::move(j.queue.front());
+                j.queue.pop_front();
+            }
+            bool good = true;
+            if (!j.failed) good = j.enc.frame(f.data(), (int64_t)j.encoded * 1000000 / clip::kFps);
+            std::lock_guard<std::mutex> lk(j.mu);
+            j.spare.push_back(std::move(f));
+            ++j.encoded;
+            if (!good) j.failed = true;
+        }
+        const bool good = j.enc.close() && !j.failed;
+        std::lock_guard<std::mutex> lk(j.mu);
+        j.ok = good;
+        j.finished = true;
+    });
+}
+// a frame of the clip at a time (every other headset frame, while the menu is open): the last one read back and queued
+// for the worker, the next drawn; when all are, the worker told; when it has finished, the file shown and the GL freed
+static void clipStep(App& a) {
+    ClipJob& j = a.clipJob;
+    if (!j.on) return;
+    bool finished;
+    {
+        std::lock_guard<std::mutex> lk(j.mu);
+        finished = j.finished;
+    }
+    if (finished) {
+        if (j.worker.joinable()) j.worker.join();
+        bool ok = j.ok;
+        clip::ClipInfo info;   // (MY CLIPS: its recipe, below)
+#ifdef __ANDROID__
+        if (j.fd >= 0) {
+            struct stat st{};
+            if (fstat(j.fd, &st) == 0) info.bytes = (int64_t)st.st_size;
+            ::close(j.fd);
+        }
+        j.fd = -1;
+        info.media = mediaUriString(j.uri);
+        if (!mediaDone(j.uri, ok) && ok) { ok = false; LOGW("clips: the gallery didn't take %s", j.name.c_str()); }
+        j.uri = nullptr;
+#else
+        info.media = j.path;
+        if (FILE* vf = fopen(j.path.c_str(), "rb")) { _fseeki64(vf, 0, SEEK_END); info.bytes = _ftelli64(vf); fclose(vf); }
+        if (!ok) std::remove(j.path.c_str());   // (a failed clip's file: unplayable, never left in VIDEOS)
+#endif
+        if (ok) clipKeepRecipe(a, info);
+        const double took = nowSeconds() - j.startedAt;
+        if (ok) a.net.noticeLocal("CLIP SAVED TO YOUR HEADSET: MY REPLAYS - CLIPS, AND MOVIES - PROJECT ARENA");
+        else a.net.noticeLocal("THE CLIP COULD NOT BE MADE");
+        LOGI("clips: %s %s, %d frames in %.1f s (%s); its sound: %s", j.name.c_str(), ok ? "saved" : "FAILED", j.encoded, took,
+             j.enc.error().c_str(), j.withSound ? j.soundNote.c_str() : "none");
+        if (j.fbo) glDeleteFramebuffers(1, &j.fbo);
+        if (j.tex) glDeleteTextures(1, &j.tex);
+        if (j.depth) glDeleteRenderbuffers(1, &j.depth);
+        if (j.pbo[0]) glDeleteBuffers(2, j.pbo);
+        if (j.ms.fbo) glDeleteFramebuffers(1, &j.ms.fbo);
+        if (j.ms.col) glDeleteRenderbuffers(1, &j.ms.col);
+        if (j.ms.depth) glDeleteRenderbuffers(1, &j.ms.depth);
+        j.fbo = j.tex = j.depth = j.pbo[0] = j.pbo[1] = 0;
+        j.ms = MsBuffers{};
+        j.frames.clear();
+        j.m = rec::KeptMatch{};
+        j.queue.clear();
+        j.spare.clear();
+        j.on = false;
+        return;
+    }
+    if (!a.menuOpen) return;   // (only while the menu is open: a match isn't slowed by it)
+    if ((++j.tick & 1) == 0) return;   // (every other headset frame)
+    GLint keepFbo = 0, keepVp[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &keepFbo);
+    glGetIntegerv(GL_VIEWPORT, keepVp);
+    const size_t bytes = (size_t)j.w * j.h * 4;
+    if (!j.fbo) {
+        glGenTextures(1, &j.tex);
+        glBindTexture(GL_TEXTURE_2D, j.tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, j.w, j.h);
+        glGenRenderbuffers(1, &j.depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, j.depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, j.w, j.h);
+        glGenFramebuffers(1, &j.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, j.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, j.tex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, j.depth);
+        glGenBuffers(2, j.pbo);
+        for (GLuint b : j.pbo) { glBindBuffer(GL_PIXEL_PACK_BUFFER, b); glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)bytes, nullptr, GL_STREAM_READ); }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
+    // the frame drawn last time: its pixels (read into its buffer then) to the worker
+    if (j.read < j.drawn) {
+        std::vector<uint8_t> f;
+        {
+            std::lock_guard<std::mutex> lk(j.mu);
+            if (j.queue.size() >= 4) { glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)keepFbo); return; }   // (the worker behind: wait)
+            if (!j.spare.empty()) { f = std::move(j.spare.back()); j.spare.pop_back(); }
+        }
+        f.resize(bytes);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, j.pbo[j.read % 2]);
+        if (const void* px = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)bytes, GL_MAP_READ_BIT)) {
+            std::memcpy(f.data(), px, bytes);
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        {
+            std::lock_guard<std::mutex> lk(j.mu);
+            j.queue.push_back(std::move(f));
+        }
+        j.cv.notify_one();
+        ++j.read;
+    }
+    if (j.drawn < j.frames.size()) {   // the next frame drawn, and read into its buffer (taken next time)
+        const clip::Seen& sf = j.frames[j.drawn];
+        size_t fi;
+        float u;
+        replayFrameAt(j.m, sf.replayT, fi, u);
+        Game g;
+        replayGameAt(j.m, j.base, fi, u, g);
+        std::swap(a.game, g);
+        replayLabels(a, j.m);
+        msBind(j.ms, j.fbo, j.tex, j.w, j.h, 4);
+        a.rpStadium = true;   // (a clip keeps its stadium: it goes to YouTube and the like)
+        drawReplayView(a, sf.eye, j.w, j.h, j.tall ? 74.f : 58.f, j.m.np);
+        a.rpStadium = false;
+        msResolve(j.ms, j.fbo, j.w, j.h, false);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, j.pbo[j.drawn % 2]);
+        glReadPixels(0, 0, j.w, j.h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        dropDepth();
+        std::swap(a.game, g);
+        ++j.drawn;
+    } else if (j.read == j.drawn) {   // (all of them handed over: the worker finishes the file)
+        {
+            std::lock_guard<std::mutex> lk(j.mu);
+            j.last = true;
+        }
+        j.cv.notify_one();
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)keepFbo);
+    glViewport(keepVp[0], keepVp[1], keepVp[2], keepVp[3]);
+}
+
 // SELFIE in the headset: 30 times a second, a camera 0.85 m in front of your face looking back at you draws the arena
 // behind you and your own avatar (no one else sees it: it's for your cast) into its own picture
 static const int kHsSize = 384;
@@ -8904,7 +12124,8 @@ static void drawOwnAvatar(App& a, int pass) {   // the spectator's avatar as the
         DrawParams hp;
         hp.mirrored = (h == 0);
         if (!a.avModels.empty()) applyLook(hp, lk);
-        drawGauntlet(a, in.avatar, Mat4::fromPose(in.hand[h].grip) * mirror, hp, pass, in.hand[h].trigger, h);
+        drawGauntlet(a, in.avatar, Mat4::fromPose(in.hand[h].grip) * mirror, hp, pass, in.hand[h].trigger, h,
+                     in.hand[h].squeeze, true);
     }
 }
 static void headSelfieRender(App& a) {
@@ -9140,6 +12361,63 @@ static void updateQueueKiosk(App& a, const PlayerInput& in) {
     a.prevQueuePoke = poked;
 }
 
+// THE DUGOUT'S VIEWS: a panel where the JOIN QUEUE kiosk is at a waiting spot (in front of you; at a view, a little
+// right and lower, out of the look down at the court), its CHANGE VIEW button pointed at or pressed by hand
+static Pose dugoutPanelPose(const App& a) {
+    const Pose w = dugoutStand(a);
+    const Vec3 s = w.p, f = w.q.rotate({0, 0, -1});
+    if (a.outView > 0) {
+        const Vec3 right = cross(f, Vec3{0, 1, 0});
+        return {yawToward(f), Vec3{s.x, s.y + 0.85f, s.z} + f * 0.5f + right * 0.42f};
+    }
+    return {yawToward(f), Vec3{s.x, s.y + 0.95f, s.z} + f * 0.55f};
+}
+static bool dugoutPanelShown(const App& a) { return inDugout(a) && a.game.match == MatchState::InProgress; }
+
+static void updateDugoutPanel(App& a, const PlayerInput& in) {
+    a.dugoutHover = -1;
+    if (!dugoutPanelShown(a) || (a.menuOpen && a.menuHitValid) || !a.aimValid[a.pointerHand]) {
+        a.prevDugoutTrig = true;
+        a.prevDugoutPoke = false;
+        return;
+    }
+    const Pose k = dugoutPanelPose(a);
+    const Vec3 o = a.aim[a.pointerHand].p, d = a.aim[a.pointerHand].q.rotate({0, 0, -1});
+    const Vec3 nz = k.q.rotate({0, 0, 1});
+    const float den = dot(d, nz);
+    if (den < -1e-3f) {
+        const float t = dot(k.p - o, nz) / den;
+        const Vec3 lp = k.q.conj().rotate(o + d * t - k.p);
+        if (t > 0 && t < 3 && std::fabs(lp.x) < 0.25f && std::fabs(lp.y) < 0.08f) a.dugoutHover = 0;
+    }
+    bool poked = false;
+    for (int h = 0; h < 2; ++h) {
+        if (!in.hand[h].tracked) continue;
+        const Vec3 lp = k.q.conj().rotate(in.hand[h].grip.p - k.p);
+        if (std::fabs(lp.x) < 0.22f && std::fabs(lp.y) < 0.08f && lp.z < 0.04f && lp.z > -0.10f) poked = true;
+    }
+    const bool trig = a.rawTrigger[a.pointerHand] > 0.7f;
+    if ((trig && !a.prevDugoutTrig && a.dugoutHover == 0) || (poked && !a.prevDugoutPoke)) {
+        cycleOutView(a);
+        haptic(a, a.pointerHand, 0.4f, 0.03f);
+    }
+    a.prevDugoutTrig = trig;
+    a.prevDugoutPoke = poked;
+}
+
+static void drawDugoutPanel(App& a) {
+    const Pose k = dugoutPanelPose(a);
+    const float bg[4] = {0.02f, 0.02f, 0.03f, 0.9f}, btn[4] = {0.03f, 0.06f, 0.10f, 0.95f}, hov[4] = {0.10f, 0.45f, 0.80f, 0.98f};
+    const float white[4] = {1, 1, 1, 1}, grey[4] = {0.55f, 0.6f, 0.68f, 1}, gold[4] = {1.0f, 0.85f, 0.3f, 1};
+    a.gfx.drawPanel(Mat4::fromPose(k * Pose{Quat{}, {0, 0.05f, -0.002f}}, {0.46f, 0.24f, 1}), bg);
+    a.gfx.drawPanel(Mat4::fromPose(k, {0.40f, 0.09f, 1}), a.dugoutHover == 0 ? hov : btn);
+    a.gfx.drawText("CHANGE VIEW", k * Pose{Quat{}, {0, 0, 0.004f}}, 0.04f, white);
+    a.gfx.drawText(std::string("WATCHING FROM: ") + (a.outView ? waitViewName(a, a.outView) : "THE DUGOUT"),
+                   k * Pose{Quat{}, {0, 0.085f, 0.004f}}, 0.022f, grey);
+    a.gfx.drawText("OR PRESS " + readyName(a) + " - BACK IN PLAY NEXT MATCH", k * Pose{Quat{}, {0, -0.055f, 0.004f}}, 0.016f, grey);
+    a.gfx.drawText("YOU'RE OUT: WATCH FROM ANOTHER ANGLE", k * Pose{Quat{}, {0, 0.135f, 0.004f}}, 0.018f, gold);
+}
+
 // ---------------------------------------------------------------- the lobby
 static void startLobbyMatch(App& a) {
     a.game.tun.players = 2;   // (the lobby's match is always two bots on the classic court)
@@ -9214,7 +12492,8 @@ static void drawLobby(App& a, int pass) {
     const PlayerInput mine = handsApart(a, a.localIn, a.myAvatar);
     for (int h = 0; h < 2; ++h)
         if (mine.hand[h].tracked)
-            drawLancerAt(a, Mat4::fromPose(mine.hand[h].grip), h, look, pass, Mat4::identity(), false, a.myAvatar, mine.hand[h].trigger);
+            drawLancerAt(a, Mat4::fromPose(mine.hand[h].grip), h, look, pass, Mat4::identity(), false, a.myAvatar,
+                         mine.hand[h].trigger, mine.hand[h].squeeze, true);
     // the balcony: a dark deck with glowing edges and a front rail. The deck and the rail sign's backing solid, drawn
     // with the opaque things (2026-11-21, the start screen at 11.6 ms a frame of its 11.1: 92% opaque, they were blended
     // over the court below, which the graphics chip drew in full underneath them)
@@ -9462,7 +12741,7 @@ static void drawRoomPeople(App& a, int pass) {
             for (int h = 0; h < 2; ++h)
                 if (shown.hand[h].tracked && !insideTank(m.in.hand[h].grip.p))
                     drawLancerAt(a, Mat4::fromPose(shown.hand[h].grip), h, look, pass, Mat4::identity(), false, m.in.avatar,
-                                 shown.hand[h].trigger);
+                                 shown.hand[h].trigger, 1.f);   // (their grip isn't sent with a waiting player's pose: held)
             if (pass == 1 && m.queuePos >= 0) {
                 Vec3 f = normalize(Vec3{a.viewHead.p.x - m.in.head.p.x, 0, a.viewHead.p.z - m.in.head.p.z});
                 static const char* kPlace[4] = {"NEXT", "2ND", "3RD", "4TH"};
@@ -9490,9 +12769,10 @@ static void drawRoomPeople(App& a, int pass) {
         const PlayerInput mine = handsApart(a, a.localIn, a.myAvatar);
         for (int h = 0; h < 2; ++h)
             if (mine.hand[h].tracked)
-                drawLancerAt(a, Mat4::fromPose(mine.hand[h].grip), h, look, pass, Mat4::identity(), false, a.myAvatar, mine.hand[h].trigger);
+                drawLancerAt(a, Mat4::fromPose(mine.hand[h].grip), h, look, pass, Mat4::identity(), false, a.myAvatar,
+                             mine.hand[h].trigger, mine.hand[h].squeeze, true);
     }
-    if (pass == 1 && a.showNames) {   // PLAYERS' NAMES: the players in the match, not yourself
+    if (pass == 1 && a.showNames && !a.rpPass) {   // PLAYERS' NAMES: the players in the match, not yourself
         const int L = a.watchIp != 0 ? -1 : a.net.localSlot();
         for (int p = 0; p < a.game.np; ++p)
             if (p != L && a.game.pl[p].in.headTracked) drawNameTag(a, playerLabel(a, p), a.game.pl[p].in.head.p + Vec3{0, 0.36f, 0});
@@ -9617,7 +12897,8 @@ static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q,
             DrawParams hp2 = bp;
             if (!a.avModels.empty()) { hp2 = DrawParams(); applyLook(hp2, look); }
             hp2.mirrored = (h == 0);
-            drawGauntlet(a, ps.in.avatar, M(Mat4::fromPose(pin.hand[h].grip) * mirror), hp2, pass, pin.hand[h].trigger, h);
+            drawGauntlet(a, ps.in.avatar, M(Mat4::fromPose(pin.hand[h].grip) * mirror), hp2, pass, pin.hand[h].trigger, h,
+                         ps.isBot ? 1.f : pin.hand[h].squeeze);   // (a bot holds on: botsHoldOn)
         }
         const Ball& b = ps.ball;
         if (pass == 1 && b.state != BallState::Dead && b.pos.y > 0.f && (rmini == nullptr || rmini->slot[p] || rmini->isBot(p))) {
@@ -9926,6 +13207,14 @@ static Pose blendPose(const Pose& from, const Pose& to, float k) { return {nlerp
 
 // Remote players arrive at the network's packet rhythm; draw them eased toward the latest update (~35 ms) so
 // their avatars move smoothly. The local player and the bot are drawn as simulated. Big jumps snap.
+// a bot's grip, as drawn: held (THE CONTROLLER's fingers round its handle, as at rest). A bot's own grip stays 0 in the
+// game, where a grip counts as a fist (the meeting point's, the fist bump's); drawn from it, every bot's three fingers
+// stood off the handle (review, 2026-12-03). The replay keeps what is drawn, so its bots hold on too
+static void botsHoldOn(const Game& g, PlayerInput* drawn) {
+    for (int p = 0; p < g.np && p < kMaxPlayers; ++p)
+        if (g.pl[p].isBot)
+            for (int h = 0; h < 2; ++h) drawn[p].hand[h].squeeze = 1.f;
+}
 static void smoothPlayers(App& a, float dt) {
     const int L = a.net.localIndex();
     const Net::Mode m = a.net.mode();
@@ -9943,6 +13232,7 @@ static void smoothPlayers(App& a, float dt) {
                 s.hand[h].grip = blendPose(v.hand[h].grip, t.hand[h].grip, k);
         v = s;
     }
+    botsHoldOn(a.game, a.viewIn);
 }
 
 // The Crowd in the stands. Places for each end (tools/blender/make_arena.py: tiers 0.95 m deep and 0.62 m higher each,
@@ -10557,6 +13847,62 @@ static void drawTrainVideo(App& a, int pass) {
     text(fresh ? a.film.caption : std::string(L.tip1), 0, -0.29f, 0.024f, fresh ? white : grey);
 }
 
+// the REPLAYS page's screen: to the right of the menu, turned to you (TRAINING's video screen's place), the replay on it
+static void drawReplayScreen(App& a, int pass) {
+    if (pass != 1 || !a.menuOpen || !a.replaysOpen || a.nameEdit) return;
+    const Vec3 local{1.02f, -0.04f, 0.22f};
+    const Vec3 eyeLocal = a.menuPose.q.conj().rotate(a.viewHead.p - a.menuPose.p);
+    const Quat q = a.menuPose.q * Quat::axisAngle({0, 1, 0}, std::atan2(eyeLocal.x - local.x, eyeLocal.z - local.z));
+    const Vec3 center = a.menuPose.transform(local);
+    const float frame[4] = {0.05f, 0.35f, 0.60f, 1}, deck[4] = {0.006f, 0.01f, 0.022f, 0.95f}, img[4] = {1, 1, 1, 0.999f};
+    a.gfx.drawPanel(Mat4::fromPose({q, center + q.rotate({0, 0, -0.012f})}, {0.98f, 0.70f, 1}), frame);
+    a.gfx.drawPanel(Mat4::fromPose({q, center + q.rotate({0, 0, -0.01f})}, {0.96f, 0.68f, 1}), deck);
+    const float white[4] = {1, 1, 1, 1}, cyan[4] = {0.3f, 0.85f, 1.0f, 1}, grey[4] = {0.62f, 0.68f, 0.76f, 1};
+    auto text = [&](const std::string& t, float x, float y, float h, const float* c) {
+        const float w = 0.75f * h * (float)t.size();
+        if (w > 0.9f) h *= 0.9f / w;
+        a.gfx.drawText(t, {q, center + q.rotate({x, y, 0.005f})}, h, c);
+    };
+    const App::ReplayView& r = a.rv;
+    if (a.clipJob.on) {   // (CLIPS: the screen waits while one is made; it says how far)
+        const ClipJob& cj = a.clipJob;
+        char cb[64];
+        std::snprintf(cb, sizeof cb, "MAKING YOUR CLIP: %d%%", cj.frames.empty() ? 0 : (int)(100 * cj.read / cj.frames.size()));
+        text(cb, 0, 0.06f, 0.03f, cyan);
+        text(cj.tall ? "TALL, 1080 X 1920" : "WIDE, 1920 X 1080", 0, -0.01f, 0.022f, grey);
+        text("KEEP THE MENU OPEN UNTIL IT IS DONE", 0, -0.08f, 0.02f, grey);
+        return;
+    }
+    if (a.cardTex && nowSeconds() < a.cardShowUntil) {   // (SCORE CARD: the one just saved, a moment)
+        text("SCORE CARD SAVED", 0, 0.30f, 0.026f, cyan);
+        a.gfx.drawTexturedPanel(Mat4::fromPose({q, center + q.rotate({0, 0.02f, 0.002f})}, {0.88f, 0.495f, 1}), a.cardTex, img);
+        return;
+    }
+    if (!r.on || !a.rpTex || r.m.frames.empty()) {
+        text("REPLAY", 0, 0.30f, 0.026f, cyan);
+        text(!a.replaysOn ? "TURN REPLAYS ON TO KEEP THE MATCHES YOU PLAY HERE" : a.keeper.last() ? "PICK REPLAY MY LAST MATCH"
+                                                                                       : "PLAY A MATCH, THEN WATCH IT HERE", 0, 0.02f, 0.024f, white);
+        return;
+    }
+    const float t0 = r.m.frames[r.from].t;
+    const float len = r.clipPath.empty() ? r.m.frames[r.to - 1].t - t0 : (r.clipPath.size() - 1) / (float)clip::kFps;
+    const float now = r.clipPath.empty() ? std::min(len, r.m.frames[std::min(r.frame, r.to - 1)].t - t0) : std::min(len, r.t);
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "REPLAY - %s - %d:%02d / %d:%02d%s", r.title.c_str(), (int)now / 60, (int)now % 60, (int)len / 60,
+                  (int)len % 60, r.paused ? " - PAUSED" : r.speed == 1 ? " - 1/2 SPEED" : r.speed == 2 ? " - 1/4 SPEED" : "");
+    text(buf, 0, 0.30f, 0.026f, cyan);
+    a.gfx.drawTexturedPanel(Mat4::fromPose({q, center + q.rotate({0, 0.02f, 0.002f})}, {0.88f, 0.495f, 1}), a.rpTex, img);
+    const rec::KeptFrame& x = r.m.frames[std::min(r.frame, r.to - 1)];
+    std::string score;
+    for (int p = 0; p < r.m.np && p < kMaxPlayers; ++p) {
+        if (p) score += "   ";
+        score += r.m.name[p][0] ? r.m.name[p] : (p == 0 ? "BLUE" : p == 1 ? "ORANGE" : "PLAYER");
+        std::snprintf(buf, sizeof buf, " %d", x.score[p]);
+        score += buf;
+    }
+    text(score, 0, -0.29f, 0.022f, grey);
+}
+
 // ------------------------------------------------------------------ FIREBALL BLITZ
 // The octagon (it closes in as players are knocked out: its walls follow the game's), its floor level with yours, the
 // glass behind each player in their colour, a neon grid; the fireballs with their flames and the puffs as they fizzle;
@@ -10640,7 +13986,6 @@ static void drawOctArena(App& a, int pass, float now) {
 // get hit, and how to avoid it?"): a glowing figure of where a fireball hits, and the ways out
 static void drawBlitzHelp(App& a, int pass) {
     const Game& g = a.game;
-    const int L = a.net.localIndex();
     // (owner, 2026-11-02: only where you'd want it: in the room's waiting area, in front of your spot)
     if (pass != 1 || a.spectating || a.viewing || !a.net.localWaiting()) return;
     const Pose spotPose = holdingPose(a, a.net.localSpot());
@@ -11007,7 +14352,7 @@ static void drawWorld(App& a, int pass) {
         a.gfx.reflFadeAll[0] = g_fx.reflDepth > 0.f ? g_fx.reflDepth : 100.f;
         a.gfx.reflFadeAll[1] = g_fx.reflDepth > 0.f ? g_fx.reflDown : 1.f;
         for (int p = 0; p < g.np; ++p) {
-            if (!a.spectating && !a.net.slotFilled(p)) continue;
+            if (!a.rpPass && !a.spectating && !a.net.slotFilled(p)) continue;   // (a replay: everyone in it, as above)
             if (only >= 0 && p != only) continue;
             if (p == 1 && a.trainer.active() && !a.trainer.coachThere()) continue;
             // (not your own: your gauntlets, nearest, were the most of its cost, and your body isn't drawn: the GPU
@@ -11026,7 +14371,8 @@ static void drawWorld(App& a, int pass) {
                 applyLook(hp, lk);
                 hp.mirrored = h != 0;   // (the floor's mirror flips each hand's own)
                 hp.distant = true;
-                drawGauntlet(a, look, R * Mat4::fromPose(vin.hand[h].grip) * mirror, hp, pass, vin.hand[h].trigger, h);
+                drawGauntlet(a, look, R * Mat4::fromPose(vin.hand[h].grip) * mirror, hp, pass, vin.hand[h].trigger, h,
+                             vin.hand[h].squeeze);
             }
         }
         a.gfx.reflFadeAll[0] = a.gfx.reflFadeAll[1] = 0.f;
@@ -11039,7 +14385,7 @@ static void drawWorld(App& a, int pass) {
         rp.reflFade[0] = g_fx.reflDepth; rp.reflFade[1] = g_fx.reflDown;
         if (reflect && !minimal) drawCourtModel(a, a.floorReflect, Mat4::identity(), rp, 1);   // (MINIMAL: no stadium in the floor either)
         if (cutOn) a.gfx.setCut(0, nullptr, 0, 0, 0);
-        if (reflect && !a.mrView && !minimal && a.floorReflectEnv.valid()) a.gfx.draw(a.floorReflectEnv, Mat4::identity(), rp, 1);
+        if (reflect && !a.mrView && !minimal && a.floorReflectEnv.valid() && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.floorReflectEnv, Mat4::identity(), rp, 1);
         const Vec3 eye = a.viewHead.p;
         const float (*tcol)[3] = pcol;
         for (int p = 0; p < g.np; ++p) {
@@ -11078,7 +14424,10 @@ static void drawWorld(App& a, int pass) {
         if (!drop(PROF_FLOOR)) drawCourtModel(a, a.floor, Mat4::identity(), fp, 1);
     }
     if (!a.mrView && !minimal && !keyBg && !drop(PROF_ENV)) drawDeck(a, pass);   // THE DECK: solid out to the stands
-    if (!a.mrView && !minimal && !drop(PROF_ENV)) a.gfx.draw(a.environment, outside, dp, pass);   // PASSTHROUGH: your room instead
+    // (a replay's picture: no stadium, the court and its players only, so the headset keeps its frame rate and the picture
+    // its sharpness; the owner, 2026-12-01, "try the stadium change": watched, it dropped to 86 a second and the
+    // picture to its lowest step)
+    if (!a.mrView && !minimal && !drop(PROF_ENV) && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.environment, outside, dp, pass);   // PASSTHROUGH: your room instead
     if (cutOn) a.gfx.setCut(cutN, cutPl, cutY0, 1.f, 0.14f, cutRoof);
     if (keyBg || drop(PROF_ARENA)) {
         // (nothing of the court)
@@ -11112,9 +14461,10 @@ static void drawWorld(App& a, int pass) {
         a.gfx.drawSpriteFlat({kLobbySpot.x, kLobbySpot.y + 0.004f, kLobbySpot.z}, 1.8f, pc, {0, 1, 0}, 0);
         a.gfx.drawSpriteFlat({kLobbySpot.x, kLobbySpot.y + 0.006f, kLobbySpot.z}, 2.0f, rc, {0, 1, 0}, 1);
     }
-    if (pass == 1 && (a.net.localWaiting() || a.shotQueue >= 0) && a.waitView > 0 && !isDesktop(a)) {   // VIEWS WHILE WAITING: a floor under you
+    const int standView = a.net.localWaiting() || a.shotQueue >= 0 ? a.waitView : inDugout(a) ? a.outView : 0;   // (the dugout's too)
+    if (pass == 1 && standView > 0 && !isDesktop(a)) {   // VIEWS WHILE WAITING: a floor under you
         const float pc[4] = {0.03f, 0.08f, 0.12f, 1}, rc[4] = {0.15f, 0.5f, 0.75f, 1};
-        const Vec3 st = waitViewFloor(a, a.waitView).p;
+        const Vec3 st = waitViewFloor(a, standView).p;
         a.gfx.drawSpriteFlat(st + Vec3{0, 0.004f, 0}, 1.8f, pc, {0, 1, 0}, 0);
         a.gfx.drawSpriteFlat(st + Vec3{0, 0.006f, 0}, 2.0f, rc, {0, 1, 0}, 1);
     }
@@ -11126,7 +14476,7 @@ static void drawWorld(App& a, int pass) {
         a.gfx.drawSpriteFlat(st + Vec3{0, 0.004f, 0}, 1.8f, pc, {0, 1, 0}, 0);
         a.gfx.drawSpriteFlat(st + Vec3{0, 0.006f, 0}, 2.0f, rc, {0, 1, 0}, 1);
     }
-    if (pass == 1 && a.nationsOn && !minimal && !a.mrView && !exp && !drop(PROF_CROWD)) {   // (EXPERIMENTAL: the stadium is widened; no wall flags yet)
+    if (pass == 1 && a.nationsOn && !minimal && !a.mrView && !exp && !drop(PROF_CROWD) && !a.rpPass) {   // (EXPERIMENTAL: the stadium is widened; no wall flags yet)
         // NATIONS: each country's flag on the walls outside the tank: the end wall (13.6 m out, behind the end cameras)
         // and one on each side wall on its half (owner, 2026-10-20: one flag a wall, none in front of the tank). Drawn
         // before the court's glow layers, so the rings and lines in front of a flag show over it (owner, 2026-10-21:
@@ -11143,7 +14493,7 @@ static void drawWorld(App& a, int pass) {
     if (pass == 1 && !drop(PROF_GLOWS)) {
         DrawParams xp;
         xp.uvOff[0] = wrapUV(now * 0.035);   // crowd lights twinkle (env_fx = crowd lights only; they sample a scrolling twinkle strip)
-        if (!a.mrView && !minimal) a.gfx.draw(a.envFx, outside, xp, 1);
+        if (!a.mrView && !minimal && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.envFx, outside, xp, 1);   // (a replay: no stadium)
         DrawParams cp;   // static glow layers: light halos, holographic rings, end-zone energy, light beams
         DrawParams cg = cp;   // (the court's: the PC spectator's ARENA GLASS fades its hexagons and end-zone rings)
         if (isDesktop(a) || a.shotGlass) cg.glowMul = a.dcGlass;
@@ -11153,7 +14503,7 @@ static void drawWorld(App& a, int pass) {
         if (cutOn) a.gfx.setCut(cutN, cutPl, cutY0, 1.f, 0.14f, cutRoof);
         if (!outline && !minimal && !exp) drawCourtModel(a, a.courtFx, Mat4::identity(), cg, 1);
         if (cutOn) a.gfx.setCut(0, nullptr, 0, 0, 0);
-        if (!a.mrView && !minimal && a.stadiumFx.valid()) a.gfx.draw(a.stadiumFx, outside, cp, 1);
+        if (!a.mrView && !minimal && a.stadiumFx.valid() && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.stadiumFx, outside, cp, 1);
         DrawParams pp;   // energy pulses racing along the neon outline, moved with it (FOUL LINE moved: drawn where the
         pp.uvOff[1] = wrapUV(-now * 0.9);   // line had been, they ran down empty air beside it: the owner's "streamers", 2026-11-18)
         if (cutOn) a.gfx.setCut(cutN, cutPl, cutY0, 1.f, 0.14f, cutRoof);
@@ -11162,8 +14512,8 @@ static void drawWorld(App& a, int pass) {
     }
     float teamCol[kMaxPlayers][4];   // (each player's colour, for its ball, spawner, ring and trail)
     for (int p = 0; p < kMaxPlayers; ++p) { for (int k = 0; k < 3; ++k) teamCol[p][k] = pcol[p][k]; teamCol[p][3] = 1; }
-    if (pass == 1 && !a.marks.empty() && !drop(PROF_FX)) drawMarks(a);   // BALL MARKS where the balls bounced
-    if (pass == 1 && !minimal && !a.mrView && !drop(PROF_CROWD))   // The Crowd: flags waving in the stands, the cheers pouring out of them (the
+    if (pass == 1 && !a.marks.empty() && !drop(PROF_FX) && !a.rpPass) drawMarks(a);   // BALL MARKS where the balls bounced
+    if (pass == 1 && !minimal && !a.mrView && !drop(PROF_CROWD) && !a.rpPass)   // The Crowd: flags waving in the stands, the cheers pouring out of them (the
         drawFanFlags(a, now, corners || oct ? 1.35f : 1.f,   // EXPERIMENTAL arenas: in their widened, lowered stadium)
                      corners ? exparena::kFloor - 0.4f : oct ? -0.4f : 0.f);
     // SCOREBOARD (the PC spectator watching a match): one in view. The arena's own boards only as its choice: the
@@ -11203,12 +14553,14 @@ static void drawWorld(App& a, int pass) {
     bool anyoneWatched = a.watchRoom.botMask != 0 || !a.watchRoom.members.empty();
     for (int p = 0; p < kMaxPlayers; ++p) anyoneWatched |= a.watchRoom.slot[p] != 0;
     for (int p = 0; p < g.np; ++p) {
-        if (!a.spectating && !a.net.slotFilled(p)) continue;
+        // (a replay: everyone who played in it, whoever has their place in the room now; the owner, 2026-12-03, a
+        // hosted room's match replayed after it, out of the tank: "no bodies, no balls, names at the bottom were there")
+        if (!a.rpPass && !a.spectating && !a.net.slotFilled(p)) continue;
         if (only >= 0 && p != only) continue;
         // (TRAINING: nobody at the far end, or the coach's own game shows it there)
         if (p == 1 && a.trainer.active() && !a.trainer.coachThere()) continue;
         // (an empty place left out; the close-ups (VS, the win screen) picked their player themselves: always drawn)
-        if (only < 0 && a.spectating && a.watchIp && !a.watchRoom.slot[p] && !a.watchRoom.isBot(p) && anyoneWatched) continue;
+        if (only < 0 && !a.rpPass && a.spectating && a.watchIp && !a.watchRoom.slot[p] && !a.watchRoom.isBot(p) && anyoneWatched) continue;
         if (oct && g.match != MatchState::WaitingForPlayers && !((g.startMask >> p) & 1)) continue;   // (FIREBALL BLITZ: not in this match)
         if (oct && !g.alive(p) && g.match != MatchState::WaitingForPlayers) {   // (knocked out: a faint ghost where they watch from)
             const PlayerState& ps0 = g.pl[p];
@@ -11238,7 +14590,10 @@ static void drawWorld(App& a, int pass) {
             hp.distant = length(vin.hand[h].grip.p - a.viewHead.p) > kFarAway;   // (FAR AWAY: another player's gauntlets)
             if (!a.avModels.empty()) applyLook(hp, lk);
             else { hp.tintMul[0] = 0.6f + 0.4f * teamCol[p][0]; hp.tintMul[1] = 0.6f + 0.4f * teamCol[p][1]; hp.tintMul[2] = 0.6f + 0.4f * teamCol[p][2]; }
-            drawGauntlet(a, look, grip * mirror, hp, pass, vin.hand[h].trigger, h);
+            // (your own hand as the headset poses it, live only: a replay of you is drawn as it was, never with your
+            // fingers of now, and so is a clip made from it; review 2026-12-03)
+            drawGauntlet(a, look, grip * mirror, hp, pass, vin.hand[h].trigger, h, vin.hand[h].squeeze,
+                         p == L && !a.viewing && !a.rpPass);
             if (ps.hands[h].shieldUp) {
                 DrawParams sp;
                 sp.tintMul[0] = teamCol[p][0]; sp.tintMul[1] = teamCol[p][1]; sp.tintMul[2] = teamCol[p][2];
@@ -11246,7 +14601,7 @@ static void drawWorld(App& a, int pass) {
                 sp.alphaMul = 0.7f;
                 a.gfx.draw(a.shield, grip * Mat4::fromPose(g.shieldLocal(h)) * shieldSizeM(g) * g_plateLocal, sp, pass);
             }
-            if (ps.hands[h].knuckleUp) {
+            if (ps.hands[h].knuckleUp || a.shotKnuckles) {   // (pictures, --knuckles: the glass on, outside a match too)
                 // clear glass shell over the front of the fist (KnuckleShield_01 / Glass_SingleSided2), faint team tint
                 DrawParams kp;
                 kp.mirrored = (h == 0);
@@ -11254,7 +14609,22 @@ static void drawWorld(App& a, int pass) {
                 kp.tintMul[0] = 0.75f + 0.25f * teamCol[p][0]; kp.tintMul[1] = 0.75f + 0.25f * teamCol[p][1]; kp.tintMul[2] = 0.75f + 0.25f * teamCol[p][2];
                 kp.emissiveAdd[0] = teamCol[p][0] * 0.06f; kp.emissiveAdd[1] = teamCol[p][1] * 0.06f; kp.emissiveAdd[2] = teamCol[p][2] * 0.06f;
                 kp.alphaMul = 0.35f;
-                a.gfx.draw(a.knuckle, grip * mirror * knuckleShift(g) * g_knuckleLocal, kp, pass);
+                // (THE KNUCKLE SHIELD: round the front of whichever fist drawGauntlet draws; the left mirrored)
+                const int gk = avatar::gauntletOf(look);
+                Mat4 mx = Mat4::identity();
+                if (h == 0) mx.m[0] = -1;
+                const bool round = roundGauntlet(a, gk, h);   // (a plate round the controller: as the CONTROLLER's)
+                if (!round && avatar::plateGauntlet(gk) && a.gauntletHand[gk].valid() && a.gauntletCuff[gk].valid() &&
+                    a.plateShield.valid()) {
+                    a.gfx.draw(a.plateShield, grip * mirror, kp, pass);
+                } else if ((round || (gk == 3 && a.ctlModel[h].valid() && a.ctlHand.valid())) && a.ctlShield.valid()) {
+                    a.gfx.draw(a.ctlShield, grip * mirror * ctlInHand(a, h) * mx, kp, pass);
+                } else if (&gauntletOf(a, look) == &a.lancer && a.ctlShield.valid()) {   // (THE LANCER: a little back)
+                    a.gfx.draw(a.ctlShield, grip * mirror * ctlInHand(a, h) * mx *
+                                   Mat4::fromPose({Quat{}, normalize(kCtlShieldD) * -kLancerShieldBack}), kp, pass);
+                } else {
+                    a.gfx.draw(a.knuckle, grip * mirror * knuckleShift(g) * g_knuckleLocal, kp, pass);
+                }
             }
             if (a.shotHitboxes && pass == 1) {   // (pictures: what hits, over what is drawn)
                 static const float green[4] = {0.0f, 0.5f, 0.1f, 1.f}, red[4] = {0.6f, 0.05f, 0.0f, 1.f};
@@ -11475,13 +14845,14 @@ static void drawWorld(App& a, int pass) {
         }
         a.gfx.draw(a.strikezone, Mat4::fromPose({rq, g.strikeZoneCenter(p)}, {zs, zs, zs}), zp, pass);
     }
-    if (!minimal && !drop(PROF_REST)) drawRoomPeople(a, pass);
+    if (!minimal && !drop(PROF_REST) && !a.rpPass) drawRoomPeople(a, pass);   // (a replay: only who played in it)
     if (pass == 1 && a.shotQueue >= 0) {   // (--scene queue: a waiting spot's kiosk and queue screen, sample names)
         const std::string next[2] = {"YOU", "SPARKY"};
         drawQueueStation(a, 0, 2, next);
     }
-    if (!minimal && !drop(PROF_REST)) drawLobby(a, pass);
-    if (!minimal && !drop(PROF_REST)) drawTraining(a, pass);
+    if (pass == 1 && !a.rpPass && !a.rttPass && dugoutPanelShown(a)) drawDugoutPanel(a);   // (THE DUGOUT'S VIEWS)
+    if (!minimal && !drop(PROF_REST) && !a.rpPass) drawLobby(a, pass);
+    if (!minimal && !drop(PROF_REST) && !a.rpPass) drawTraining(a, pass);
     if (pass == 1 && !a.rttPass) drawVoiceHud(a);
     if (pass == 1 && !a.rttPass) drawReadyUp(a);
     if (pass == 1 && !a.rttPass && a.headSelfie && a.spectating && !isDesktop(a) && a.hsTex) {   // SELFIE: in the lower right
@@ -11496,7 +14867,7 @@ static void drawWorld(App& a, int pass) {
         const float red[4] = {1.0f, 0.25f, 0.2f, 1};
         a.gfx.drawSprite(c + h.q.rotate({-0.5f * sz + 0.012f, 0.5f * sz - 0.012f, 0.001f}), 0.012f, red, h.p, 0);   // (a "live" light)
     }
-    if (pass == 1 && only < 0 && !drop(PROF_FX)) drawFx(a);
+    if (pass == 1 && only < 0 && !drop(PROF_FX) && !a.rpPass) drawFx(a);
     if (pass == 1 && !minimal && !a.trainer.active()) {
         // Holographic scoreboard over centre court, facing the local player (mirrored for the far-end player)
         char buf[96];
@@ -11693,7 +15064,40 @@ static void drawWorld(App& a, int pass) {
     if (!a.rttPass) drawTuning(a, pass);
     if (!a.rttPass && !drop(PROF_SHOWCASE)) drawTitleShowcase(a, pass);
     if (!a.rttPass) drawTrainVideo(a, pass);
+    if (!a.rttPass) drawReplayScreen(a, pass);
     if (pass == 1) drawDirector(a);
+    if (pass == 1 && !a.rttPass && !a.profNote.empty()) {   // GPU PROFILE: HOLD STILL, the seconds left; DONE
+        const float plate[4] = {0.01f, 0.02f, 0.045f, 0.85f}, amber[4] = {1.0f, 0.8f, 0.3f, 1};
+        const float h = 0.045f, w = 0.75f * h * (float)a.profNote.size() + h * 1.2f;
+        a.gfx.drawPanel(Mat4::fromPose({a.profNoteAt.q, a.profNoteAt.p + a.profNoteAt.q.rotate({0, 0, -0.01f})},
+                                       {w, h * 2.0f, 1}), plate);
+        a.gfx.drawText(a.profNote, a.profNoteAt, h, amber);
+    }
+}
+
+// REPLAYS (0.3.28; rec::Keeper, record.h): with REPLAYS on, the hosted room's match this headset's player plays in,
+// kept on it to watch after, every player as it draws them (after smoothPlayers), with their names; never with a bot in
+// it (the room's own bot fill too), never waiting, spectating, practice or TRAINING; erased when the next match starts
+static void replayStep(App& a) {
+    const bool inRoom = a.net.inRoom();
+    // (out of the room: what was kept there goes, as it always did; a match still being kept too: it had stayed, kept
+    // as you left, there to replay after; one of MY REPLAYS being watched plays on)
+    if (a.rpInRoom && !inRoom) {
+        a.keeper.clear();
+        if (!a.rv.saved) { a.rv.on = false; a.rv.m = rec::KeptMatch{}; }
+    }
+    a.rpInRoom = inRoom;
+    // (practice, RECORD MY BOT PLAY: the player's own slot while they play; not in the lobby, nor watching)
+    const bool practicing = !inRoom && !a.viewing && !inLobby(a) && a.net.mode() != Net::Mode::Spectate;
+    const int local = inRoom ? a.net.localSlot() : practicing ? a.net.localIndex() : -1;
+    const rec::RoomKeep k = rec::roomKeep(a.replaysOn, inRoom, local, a.spectating, a.trainer.active(), a.net.room(),
+                                          a.net.name(), a.game, a.replaysBots);
+    const bool was = a.keeper.current() != nullptr;
+    a.keeper.step(a.game, k.on, k.keep, local, a.viewIn, k.names);
+    const bool is = a.keeper.current() != nullptr;
+    if (is && !was) LOGI("replays: keeping a match (in a room %d, local %d, %d players, clock %.1f)", inRoom, local, a.game.np, a.game.now);
+    if (was && !is && a.keeper.last()) replayDiag("kept", *a.keeper.last());
+    else if (was && !is) LOGI("replays: the match being kept went (in a room %d, local %d)", inRoom, local);
 }
 
 // One frame of the game for the local viewer: menus, rooms, spectating, the match, voice, events and effects.
@@ -11709,7 +15113,7 @@ static void recordStep(App& a, float dt) {
     // (TRAINING: a recording a lesson, from its GO to its end)
     if (a.trainer.active() && a.trainer.phase != training::Phase::Play && a.trainer.phase != training::Phase::Countdown) over = true;
     if (over && a.game.tun.botAdapt) saveSettings(a);
-    const bool playing = a.recordOn && !a.viewing && !inLobby(a) && a.net.mode() != Net::Mode::Spectate;
+    const bool playing = a.recordOn && a.devMode && !a.viewing && !inLobby(a) && a.net.mode() != Net::Mode::Spectate;
     if (a.recorder.active() && (!playing || a.game.match == MatchState::WaitingForPlayers || a.game.match == MatchState::Meet)) {
         a.recorder.end(a.game);
         LOGI("record: stopped (%s)", a.recorder.path().c_str());
@@ -11941,8 +15345,9 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
         const Game& g = a.game;
         const bool out = g.octagon() && !a.spectating && !a.viewing && !a.net.localWaiting() && !g.alive(L) &&
                          ((g.startMask >> L) & 1) && g.match != MatchState::WaitingForPlayers;
-        if (out != a.wasOut) {
+        if (out != a.wasOut || (out && a.outView != a.outViewWas)) {   // (THE DUGOUT'S VIEWS: a view chosen, there too)
             a.wasOut = out;
+            a.outViewWas = a.outView;
             Vec3 pos, fwd;
             viewTarget(a, L, pos, fwd);
             startBlink(a, {yawToward(fwd), pos + Vec3{0, a.viewHead.p.y, 0}});
@@ -12078,6 +15483,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
         a.game.pl[0].in.avatar = a.botLooks[0];   // (a bot in the host's corner, after MOVE PLAYERS)
     updateHub(a, in[L]);
     updateQueueKiosk(a, in[L]);
+    updateDugoutPanel(a, in[L]);   // (THE DUGOUT'S VIEWS)
     updateLobby(a, in[L]);
     if (a.net.mode() == Net::Mode::Spectate) {
         if (!a.spectating) { a.savedGame = a.game; a.spectating = true; }
@@ -12212,6 +15618,9 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
         a.clockTick = left;
     }
     smoothPlayers(a, dt);
+    replayStep(a);
+    scoreCardStep(a);   // (SCORE CARD: a match that ends here)
+    replayViewStep(a, dt);
     a.fadeT = std::max(0.f, a.fadeT - dt);
     if (a.darkOut > 0 && (a.darkOut -= dt) <= 0) { a.darkOut = 0; a.fadePending = true; }   // dark: move now
     a.darkIn = std::max(0.f, a.darkIn - dt);
@@ -12361,11 +15770,15 @@ static bool renderFrame(App& a) {
     if (fs.shouldRender) {   // GRAPHICS: the frame-rate guard, FOVEATION's level, COLOR GRADING for all drawn this frame
         graphicsGuard(a, t, fs.predictedDisplayPeriod > 0 ? 1e9f / (float)fs.predictedDisplayPeriod : 0.f);
         gpuProfile(a, t);   // (developer: only with gpu_profile pushed)
+        a.gfx.setCharacterLighting(a.profSkip != PROF_CHARLIGHT);   // (its step: the 0.3.27 lighting, to time the new)
         applyFoveation(a);
         a.gfx.setGrade(useGrade(a)); a.gfx.setGradeK(g_fx.gradeExp, g_fx.gradeSat);
     }
     if (fs.shouldRender) renderInfoPreview(a);
     if (fs.shouldRender) filmRender(a);
+    a.rpHz = fs.predictedDisplayPeriod > 0 ? 1e9f / (float)fs.predictedDisplayPeriod : 0.f;   // (REPLAY GUARD)
+    if (fs.shouldRender) replayRender(a);
+    if (fs.shouldRender) clipStep(a);   // (CLIPS: one being made)
     if (fs.shouldRender) headSelfieRender(a);
     if (fs.shouldRender) {
         XrViewLocateInfo vl{XR_TYPE_VIEW_LOCATE_INFO};
@@ -12500,6 +15913,92 @@ static bool renderFrame(App& a) {
     return true;
 }
 
+// THE CONTROLLER IN YOUR HAND: the headset's own controller models (XR_FB_render_model, Quest: each a glTF binary
+// whose origin is the grip pose, like the stand-in the glove was fitted round). Asked for once the session runs, then
+// every 3 s while a hand's is missing (its controller asleep, or the hands in use: XR_RENDER_MODEL_UNAVAILABLE_FB), at
+// most 40 times. Read by gltf_model.cpp; a picture it can't read leaves the model's own colours. A copy of each goes
+// to the game's folder (ctl_left.glb, ctl_right.glb), once, to be looked at on a PC.
+static void headsetControllers(App& a) {
+    if (!a.hasRenderModel || a.session == XR_NULL_HANDLE || a.ctlAsks >= 40 || (a.ctlModel[0].valid() && a.ctlModel[1].valid()))
+        return;
+    const double now = nowSeconds();
+    if (now < a.ctlNextAsk) return;
+    a.ctlNextAsk = now + 3.0;
+    // The functions found and the paths listed again in each session: the game relaunched from the headset's library
+    // can run in the process the last one ran in, with a new instance and session; asked for without the list, every
+    // model was XR_ERROR_CALL_ORDER_INVALID and the hands round the controller the plain fists (the owner, 2026-12-03:
+    // "the hands were different").
+    if (a.ctlPathsSession != a.session) {
+        a.ctlPathsSession = a.session;
+        a.ctlPaths = nullptr; a.ctlProps = nullptr; a.ctlLoad = nullptr;
+        xrGetInstanceProcAddr(a.instance, "xrEnumerateRenderModelPathsFB", (PFN_xrVoidFunction*)&a.ctlPaths);
+        xrGetInstanceProcAddr(a.instance, "xrGetRenderModelPropertiesFB", (PFN_xrVoidFunction*)&a.ctlProps);
+        xrGetInstanceProcAddr(a.instance, "xrLoadRenderModelFB", (PFN_xrVoidFunction*)&a.ctlLoad);
+        if (!a.ctlProps || !a.ctlLoad) { LOGW("controller models: XR_FB_render_model's functions missing"); a.ctlAsks = 40; return; }
+        PFN_xrEnumerateRenderModelPathsFB paths = a.ctlPaths;
+        uint32_t n = 0;
+        if (paths && XR_SUCCEEDED(paths(a.session, 0, &n, nullptr)) && n) {
+            std::vector<XrRenderModelPathInfoFB> pi(n, {XR_TYPE_RENDER_MODEL_PATH_INFO_FB});
+            if (XR_SUCCEEDED(paths(a.session, n, &n, pi.data())))
+                for (uint32_t k = 0; k < n; ++k) {
+                    char s[XR_MAX_PATH_LENGTH] = "";
+                    uint32_t len = 0;
+                    xrPathToString(a.instance, pi[k].path, sizeof s, &len, s);
+                    LOGI("controller models: the headset has %s", s);
+                }
+        }
+    }
+    const int ask = ++a.ctlAsks;
+    PFN_xrGetRenderModelPropertiesFB props = a.ctlProps;
+    PFN_xrLoadRenderModelFB load = a.ctlLoad;
+    for (int h = 0; h < 2; ++h) {
+        if (a.ctlModel[h].valid()) continue;
+        const char* side = h ? "right" : "left";
+        XrRenderModelCapabilitiesRequestFB cap{XR_TYPE_RENDER_MODEL_CAPABILITIES_REQUEST_FB};
+        cap.flags = XR_RENDER_MODEL_SUPPORTS_GLTF_2_0_SUBSET_1_BIT_FB | XR_RENDER_MODEL_SUPPORTS_GLTF_2_0_SUBSET_2_BIT_FB;
+        XrRenderModelPropertiesFB pr{XR_TYPE_RENDER_MODEL_PROPERTIES_FB};
+        pr.next = &cap;
+        XrResult r = props(a.session, path(a, h ? "/model_fb/controller/right" : "/model_fb/controller/left"), &pr);
+        if (r != XR_SUCCESS || pr.modelKey == XR_NULL_RENDER_MODEL_KEY_FB) {
+            if (ask <= 2 || ask % 10 == 0) LOGI("controller model %s: not yet (%d, ask %d)", side, (int)r, ask);
+            continue;
+        }
+        XrRenderModelLoadInfoFB li{XR_TYPE_RENDER_MODEL_LOAD_INFO_FB};
+        li.modelKey = pr.modelKey;
+        XrRenderModelBufferFB buf{XR_TYPE_RENDER_MODEL_BUFFER_FB};
+        r = load(a.session, &li, &buf);
+        std::vector<uint8_t> glb(XR_SUCCEEDED(r) ? buf.bufferCountOutput : 0);
+        if (!glb.empty()) {
+            buf.bufferCapacityInput = (uint32_t)glb.size();
+            buf.buffer = glb.data();
+            r = load(a.session, &li, &buf);
+        }
+        if (r != XR_SUCCESS || glb.empty()) {
+            LOGW("controller model %s (%s): not loaded (%d)", side, pr.modelName, (int)r);
+            continue;
+        }
+        LOGI("controller model %s: %s (vendor %u, version %u, glTF subset flags %llx), %u bytes", side, pr.modelName,
+             pr.vendorId, pr.modelVersion, (unsigned long long)pr.flags, buf.bufferCountOutput);
+        if (const char* dir = dataDir(a)) {   // (a copy, once, for a look on a PC)
+            const std::string f = std::string(dir) + "/ctl_" + side + ".glb";
+            if (FILE* fp = fopen(f.c_str(), "rb")) fclose(fp);
+            else if (FILE* out = fopen(f.c_str(), "wb")) { fwrite(glb.data(), 1, glb.size(), out); fclose(out); }
+        }
+        std::string err;
+        if (!gltfToModel(a.gfx, glb.data(), glb.size(), a.ctlModel[h], h ? "controller right" : "controller left", &err,
+                         &a.ctlRig[h])) {
+            LOGW("controller model %s: unreadable (%s)", side, err.c_str());
+            continue;
+        }
+        a.ctlFix[h] = ctlFit(pr.modelName, h);
+        ctlPosedHandFor(a, pr.modelName);
+        avatar::setControllerWrist(h, ctlWrist(a, h));
+        setRoundWrist(a, h);
+        LOGI("controller model %s: %d moving parts, at the grip pose, the glove %s", side, a.ctlRig[h].count,
+             a.ctlFix[h].m[14] != 0.f ? "fitted round it" : "round it as round the stand-in");
+    }
+}
+
 static void pollXrEvents(App& a) {
     XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
     while (xrPollEvent(a.instance, &ev) == XR_SUCCESS) {
@@ -12571,6 +16070,7 @@ static void pollXrEvents(App& a) {
         }
         ev = {XR_TYPE_EVENT_DATA_BUFFER};
     }
+    if (a.running) headsetControllers(a);   // (THE CONTROLLER IN YOUR HAND: until both are in)
 }
 
 #ifdef __ANDROID__
@@ -12705,6 +16205,8 @@ static void saveSettings(App& a) {
                 R.oneTurns ? 1 : 0, R.health,
                 R.fireBalls, R.octPlayers, a.discordOn ? 1 : 0,
                 a.net.privateTalk() ? 1 : 0, a.headSelfie ? 1 : 0, a.selfieOn ? 1 : 0, a.selfieCorner, a.selfieSize, a.selfieRound ? 1 : 0, a.selfieCam);
+        fprintf(fp, "replays=%d\nreplaybots=%d\ncliptall=%d\nclipauto=%d\n", a.replaysOn ? 1 : 0,
+                a.replaysBots ? 1 : 0, a.clipTall ? 1 : 0, a.clipAuto ? 1 : 0);   // (REPLAYS, 0.3.28)
         fprintf(fp, "lookahead=%d\n", a.net.lookAhead() ? 1 : 0);
         fprintf(fp, "trainmine=%d\n", a.trainMine ? 1 : 0);   // (CUSTOM TRAINING: the lessons page's mode)
         fprintf(fp, "strikespeed=%d\n", R.strikeSpeed);
@@ -12727,8 +16229,10 @@ static void saveSettings(App& a) {
         fprintf(fp, "buttons=%s\n", controls::save(a.btnMap).c_str());   // (BUTTONS)
         fprintf(fp, "dcglass=%.2f\n", a.dcGlass);   // (the PC spectator's ARENA GLASS)
         fprintf(fp, "dcscore=%d\n", a.dcScore);     // (... and its SCOREBOARD: banner, corner, jumbotron)
+        fprintf(fp, "dcpip=%d\n", a.dcPip);         // (... and its PLAYER CAMS: off, thrower, both)
         fprintf(fp, "foveation=%d\nmsaa=%d\ngrade=%d\nbloom=%d\nreflect=%d\n", a.gfxFoveation, a.gfxMsaa,
                 a.gfxGrade, a.gfxBloom, a.gfxReflect);   // (GRAPHICS: older versions skip these lines)
+        fprintf(fp, "msaachosen=%d\n", a.gfxMsaaChosen ? 1 : 0);   // (SMOOTH EDGES set by the player)
         fprintf(fp, "dcmsaa=%d\ndcgrade=%d\ndcbloom=%d\ndcao=%d\ndcvignette=%d\n", a.dcMsaa,
                 a.dcGrade ? 1 : 0, a.dcBloom ? 1 : 0, a.dcAo ? 1 : 0, a.dcVignette ? 1 : 0);   // (the PC spectator's GRAPHICS)
         fprintf(fp, "dcreflect=%d\n", a.dcReflect ? 1 : 0);
@@ -12742,6 +16246,18 @@ static void saveSettings(App& a) {
             }
         fclose(fp);
     }
+}
+
+// SMOOTH EDGES' default: 4X on a Quest 3 or 3S, OFF elsewhere (the owner, 2026-12-03, after Meta's dashboard: Quest 3
+// and 3S at 81-90 fps with the GPU 75-90% busy, a Quest 2 at 68-70 of its 72 with it 93-96% busy; on MOJO, a Quest 3,
+// the title page 90 throughout at 4X with FOVEATION HIGH, the builder 73-76 as at OFF). A player who sets it keeps theirs
+static int defaultMsaa() {
+#ifdef __ANDROID__
+    char model[92] = "";
+    __system_property_get("ro.product.model", model);
+    if (std::strstr(model, "Quest 3")) return 2;
+#endif
+    return 0;
 }
 
 static void loadSettings(App& a) {
@@ -12779,6 +16295,10 @@ static void loadSettings(App& a) {
             a.serverAddr = line + 7;
             while (!a.serverAddr.empty() && (a.serverAddr.back() == '\n' || a.serverAddr.back() == '\r' || a.serverAddr.back() == ' '))
                 a.serverAddr.pop_back();
+            // (one saved empty: the community server, as at first. The owner, 2026-12-01, back from a test server on a PC:
+            // "where's my default for the community server setting": SERVER said NOT SET, and a build without the default
+            // in it had no USE DEFAULT to press)
+            if (a.serverAddr.empty()) a.serverAddr = PA_DEFAULT_SERVER;
             continue;
         }
         char key[32];
@@ -12803,8 +16323,10 @@ static void loadSettings(App& a) {
         else if (k == "discord") a.discordOn = v != 0;
         else if (k == "dcglass") a.dcGlass = clampf(v, 0.1f, 1.f);
         else if (k == "dcscore") a.dcScore = std::max(0, std::min(2, (int)v));
+        else if (k == "dcpip") a.dcPip = std::max(0, std::min(2, (int)v));
         else if (k == "foveation") a.gfxFoveation = std::max(0, std::min(3, (int)v));
         else if (k == "msaa") a.gfxMsaa = std::max(0, std::min(2, (int)v));
+        else if (k == "msaachosen") a.gfxMsaaChosen = v != 0;
         else if (k == "grade") a.gfxGrade = std::max(1, std::min(2, (int)v));   // (0.3.27: an older OFF is OFF, on while watching)
         else if (k == "bloom") a.gfxBloom = std::max(1, std::min(2, (int)v));   // (0.3.27: an older OFF is OFF, on while watching)
         else if (k == "reflect") a.gfxReflect = std::max(1, std::min(2, (int)v));   // (0.3.27: an older OFF is OFF, on while watching)
@@ -12837,6 +16359,10 @@ static void loadSettings(App& a) {
         else if (k == "botadapt") a.game.tun.botAdapt = v != 0;
         else if (k == "botmatch") a.game.tun.botMatch = clampf(v, 0.f, kBotLevels - 1.f);
         else if (k == "record") a.recordOn = v != 0;
+        else if (k == "replays") a.replaysOn = v != 0;      // (REPLAYS, 0.3.28)
+        else if (k == "replaybots") a.replaysBots = v != 0;   // (RECORD MY BOT PLAY)
+        else if (k == "cliptall") a.clipTall = v != 0;        // (CLIPS: TALL)
+        else if (k == "clipauto") a.clipAuto = v != 0;        // (CLIPS: AUTO)
         else if (k == "botmeet") a.game.tun.botMeet = v != 0;
         else if (k == "shields") a.game.tun.shields = v != 0;   // MATCH OPTIONS (the last ones chosen)
         else if (k == "knuckles") a.game.tun.knuckleMode = std::max(-1, std::min(1, (int)v));
@@ -12964,6 +16490,7 @@ static void startUp(App& a) {
     loadStatsKey(a);
     a.game.tun.advanced = true;   // the default rules (owner: Advanced is the most played); settings.cfg advanced= wins
     loadSettings(a);
+    if (!a.gfxMsaaChosen) a.gfxMsaa = defaultMsaa();   // (SMOOTH EDGES: the headset's default until set)
     // (SIMPLE SETUP, 0.3.26: a settings.cfg from before it, with rules that are none of their room's presets: someone
     // who plays their own settings, so their room's page opens CUSTOM, as they know it)
     if (!a.customSetupRead) a.customSetup = !sameRules(a.game.tun, simpleRules(a.game.tun));
@@ -13039,6 +16566,8 @@ static void startUp(App& a) {
 static void shutDown(App& a) {
     a.net.shutdown();
     a.audio.shutdown();
+    for (int h = 0; h < 2; ++h)   // (THE LIVE HAND)
+        if (a.handTracker[h] != XR_NULL_HANDLE) { a.xrDestroyHandTrackerEXT_(a.handTracker[h]); a.handTracker[h] = XR_NULL_HANDLE; }
     if (a.session) xrDestroySession(a.session);
     if (a.instance) xrDestroyInstance(a.instance);
 }
@@ -13099,6 +16628,8 @@ struct ShotView {
     std::string title; float titleH = 0.12f, titleY = 0;   // title height (fraction of the image) and offset (-1..1)
     std::string menu;   // --menu title|xp: draw that menu page in front of the camera (layout checks)
     bool mirrorBack = false;   // --back: --scene builder with SEE BACK on (you from behind in the mirror's place)
+    int mirrorDetail = -1;     // --mirrorlight / --mirrorfull: the mirror's figure in its lighter triangles, or full
+    int showcaseDetail = -1;   // --showcaselight / --showcasefull: the title's figure's lower body lighter (as played), or full
     std::string hover;  // --hover LABEL: the option whose label starts so under the pointer, its HOVER TEXT shown
     std::vector<std::string> press;   // --press LABEL (any number): those buttons pressed, in order, before the picture
     std::string buttons;   // --buttons DIGITS: BUTTONS as settings.cfg has them (controls::save)
@@ -13137,6 +16668,8 @@ struct ShotView {
     bool depthOut = false;   // --depth: also OUT.depth (float32 depth, W x H rows bottom-up) for the AO mock-up
     int winStyle = 0;           // --winscreen split|winner|camera (or 0-2): its WIN SCREEN
     int score = -1;             // --scoreboard banner|corner|jumbotron (or 0-2): its SCOREBOARD
+    int pipcam = -1;            // --pipcam 0|1|2: its PLAYER CAMS (off, the thrower's, both players')
+    bool dcHelp = false;        // --dchelp: its help bar (F2)
     int gutter = -1;            // --gutter 0-3: THE GUTTER in the room (0.3.27: OFF, 12, 25, 40 CM)
     bool fresh = false;         // --fresh: pictures without this PC's saved settings, name and avatar (a new install's)
     bool handsOut = false;   // --handsout: blue's hands held straight out in front, palms down (the gauntlets' wrists)
@@ -13153,6 +16686,7 @@ struct ShotView {
     std::string rig;            // --rig k=v,k=v: RigTuning values for the picture (elbowHang, hangFrom, hangAt, elbowBehind,
                                 // behindFrom, behindAt, clearInCost)
     bool hitboxes = false;   // --hitboxes: the knuckle guards' and shields' hit boxes over them (green, red)
+    bool knuckles = false;   // --knuckles: the knuckle glass on every hand, outside a match too
     float punchT = -1.f;     // --punch T: blue's ball as punched T s ago (THE PUNCH LANDS: its flash and squash)
     std::string ballFeel;    // --ballfeel ctsw: BALL FEEL (TEST): c CORE SOLID, t GLOW TRUE SIZE, s SPIN VISIBLE, w WEIGHT HEAVY
     float swish[3] = {0, 0, 0};   // --swish X Z TWIST: every skirt swung this much (m, m, rad; a picture has no motion)
@@ -13160,7 +16694,17 @@ struct ShotView {
     float armScale = -1.f;   // --armscale X: the avatars' arms sized X (ARM SIZING; a picture has no time to measure them)
     bool swingTest = false;   // --swingtest: the head snaps round just before the picture (the hair mid-swing)
     float armsUp = -1;        // --armsup DEG: the tuning scene's hands raised this far (0 forward, 90 overhead)
+    float armsIn = 0;         // --armsin M (--scene builder with --armsup, or --pose reach): the hands M metres further in
+    float blink = -1.f;   // --blink V: every avatar's eyelids held V shut (0 open .. 1 shut; BLINKING checks)
     float swingDeg = 60.f, swingHold = 0.1f;   // --swingdeg D, --swinghold S: how far it turned, how long ago (action scene)
+    float headPitch = 0.f;   // --headpitch D (the action scenes): blue's head tilted D degrees up (THE BODY: hair on the back)
+    float headYaw = 0.f;     // --headyaw D (--scene meet): the left player's head turned D degrees to their left, the body
+                             // kept (hair over the shoulders, as in the builder's mirror looking at a menu)
+    std::string pose;        // --pose flex|out|up|chest|punch|reach (--scene meet): the left player's arms: fists up beside
+                             // the head, elbows out at the shoulders (the owner's flex in the mirror, 2026-11-30); straight
+                             // out to the sides; straight up overhead; fists together at the chest (the suits at the
+                             // armpits); a punch; the right hand up over the head and across it
+    int poseWho = 0;         // --posewho 1: --pose on the right (blue) player instead, in blue's colours
     bool passthrough = false;   // --passthrough MODE (1 ARENA, 2 WINDOW, 3 OUTLINE): drawn over a stand-in room (a checkerboard)
     int ptMode = 1;
     float ptRoom = 1.f;         // --ptroom: ROOM BRIGHTNESS in the picture
@@ -13213,10 +16757,13 @@ static Pose trailerCamera(const App& a, float tt) {
 
 static bool dcFollowView(int v);                                // (THE FOLLOW VIEWS: the desktop spectator, below)
 static Pose dcFollowPose(App& a, int v, double t, float dt);
+static void dcThrowerStep(App& a, double t, float dt);
+static Pose dcPipPose(App& a, int p, float dt);
 static int selfTest(App& a, const char* out, const ShotView& v) {
     if (!initGraphics(a) || !initContent(a)) return 2;
     for (int i = 0; i < 500 && !a.handShapesReady.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));   // (HANDS APART)
     a.noOnline = true;
+    a.shotShowcaseDetail = v.showcaseDetail;
     if (v.fresh) a.dataPath.clear();   // (--fresh: nothing of this PC's read, nothing written)
     startUp(a);
     a.lobby = v.lobby;
@@ -13242,6 +16789,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
     a.noApart = v.noApart;   // (--noapart: the hands drawn as tracked, HANDS APART off)
     a.noTwist = v.noTwist;   // (--notwist: FOREARM TWIST off)
     a.shotHitboxes = v.hitboxes;   // (--hitboxes)
+    a.shotKnuckles = v.knuckles;   // (--knuckles)
     if (!v.ballFeel.empty()) {   // (--ballfeel)
         const std::string& f = v.ballFeel;   // (letters c t s w; "-": none)
         a.game.tun.ballFeel = (f.find('c') != std::string::npos ? BALL_CORE : 0) | (f.find('t') != std::string::npos ? BALL_TRUE : 0) |
@@ -13276,6 +16824,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         else LOGE("--rig: no %s", k.c_str());
     }
     a.shotArmScale = v.armScale;   // (--armscale: ARM SIZING as given)
+    a.shotEyesOpen = true;   // (BLINKING: a picture's eyes open)
+    a.shotBlink = v.blink;   // (... or, --blink V, held that far shut)
     a.game.tun.foulShift = std::max(-2, std::min(2, v.foul));         // (--foul: the FOUL LINE moved)
     if (v.queue >= 0) a.shotQueue = v.queue & 7;   // (--queue: the queue screen)
     if (v.queue >= 0) a.waitView = std::max(0, std::min(kWaitViews - 1, v.waitView));   // (--waitview: from a view)
@@ -13300,7 +16850,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         }
         (void)in;
     }
-    if (v.scene == "blitz" || v.scene == "blitz3" || v.scene == "blitzrapid" || v.scene == "blitzwait" || v.scene == "blitz3v1") {   // FIREBALL BLITZ: four bots mid-match (blitz3: one
+    if (v.scene == "blitz" || v.scene == "blitz3" || v.scene == "blitzrapid" || v.scene == "blitzwait" || v.scene == "blitz3v1" ||
+        v.scene == "blitzout") {   // (blitzout: you, player 1, knocked out: the dugout, its CHANGE VIEW; --waitview V its view V)   // FIREBALL BLITZ: four bots mid-match (blitz3: one
         Game& g = a.game;                                                          // out, the room closed in; rapid: RAPID FIRE)
         g.tun.experimental = true; g.tun.expRoom = ROOM_BLITZ; g.tun.players = 4; g.tun.meetTime = 0; g.tun.botLevel = 3;
         g.tun.health = 5; g.tun.fireBalls = v.scene == "blitzrapid" ? 4 : 1; g.tun.basicMatchTime = 0;
@@ -13315,6 +16866,16 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             g.step(1.f / 72, tmp);
             if (v.scene == "blitz3" && g.aliveCount() == 3 && g.ringCloseAt < 0 && g.match == MatchState::InProgress) break;
             if (v.scene == "blitz3" && i == 72 * 5) g.pl[2].health = 1;   // (so someone goes out soon)
+            if (v.scene == "blitzout" && i == 72 * 2) g.pl[0].health = 1;
+            if (v.scene == "blitzout" && !g.alive(0) && g.match == MatchState::InProgress) break;
+        }
+        if (v.scene == "blitzout") {
+            a.viewing = false;
+            g.pl[0].isBot = false;
+            a.outView = std::max(0, std::min(kWaitViews - 1, v.waitView));
+            const Pose st = dugoutStand(a), k = dugoutPanelPose(a);
+            LOGI("blitzout picture: out %d, standing at %.2f %.2f %.2f (yaw %.0f), the panel at %.2f %.2f %.2f", (int)inDugout(a),
+                 st.p.x, st.p.y, st.p.z, std::atan2(-(st.q.rotate({0, 0, -1})).x, -(st.q.rotate({0, 0, -1})).z) * 57.2958f, k.p.x, k.p.y, k.p.z);
         }
         a.octWallR = g.ringApothem;
         if (v.scene == "blitzwait") { a.viewing = false; g.pl[0].isBot = false; }   // (you, at your place: the card in front of you)
@@ -13428,12 +16989,33 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             PlayerInput in;
             in.headTracked = true;
             const Quat q = Quat::axisAngle({0, 1, 0}, p ? kPi * 0.5f : -kPi * 0.5f);
-            in.head = {q, Vec3{g.tun.meetSpot * side, 1.64f, 0.f}};
+            in.head = {p == 0 && v.headYaw != 0.f ? Quat::axisAngle({0, 1, 0}, deg2rad(v.headYaw)) * q : q,
+                       Vec3{g.tun.meetSpot * side, 1.64f, 0.f}};
             in.avatar = looks[p];
             for (int h = 0; h < 2; ++h) in.hand[h].tracked = true;
             in.hand[1].grip = {q, in.head.p + q.rotate({0.10f, -0.42f, -0.36f})};
             // the other arm hangs by the side, the hand pointing down (at the hip, pointing forward, it folded into the body)
             in.hand[0].grip = {q * Quat::axisAngle({1, 0, 0}, deg2rad(-88.f)), in.head.p + q.rotate({-0.20f, -0.85f, -0.02f})};
+            if (p == v.poseWho && !v.pose.empty())   // (--pose: the arms raised, both alike; the controller along the forearm)
+                for (int h = 0; h < 2; ++h) {
+                    const float sd = h ? 1.f : -1.f;
+                    if (v.pose == "flex")      // (fists up beside the head, the forearms upright)
+                        in.hand[h].grip = {q * Quat::axisAngle({1, 0, 0}, deg2rad(80.f)), in.head.p + q.rotate({sd * 0.34f, 0.02f, -0.04f})};
+                    else if (v.pose == "out")  // (straight out to the sides, palms down)
+                        in.hand[h].grip = {q * Quat::axisAngle({0, 0, 1}, sd * deg2rad(-90.f)), in.head.p + q.rotate({sd * 0.72f, -0.30f, -0.02f})};
+                    else if (v.pose == "up")   // (straight up overhead)
+                        in.hand[h].grip = {q * Quat::axisAngle({1, 0, 0}, deg2rad(90.f)), in.head.p + q.rotate({sd * 0.16f, 0.36f, -0.02f})};
+                    else if (v.pose == "chest")   // (the fists together in front of the chest, elbows in)
+                        in.hand[h].grip = {q * Quat::axisAngle({0, 1, 0}, sd * deg2rad(-30.f)) * Quat::axisAngle({1, 0, 0}, deg2rad(40.f)),
+                                           in.head.p + q.rotate({sd * 0.05f, -0.40f, -0.28f})};
+                    else if (v.pose == "punch")   // (the right fist punched out level, the forearm behind it; the left up on guard)
+                        in.hand[h].grip = {q * Quat::axisAngle({1, 0, 0}, deg2rad(31.5f)),
+                                           in.head.p + q.rotate(h ? Vec3{0.10f, -0.30f, -0.45f} : Vec3{-0.16f, -0.26f, -0.22f})};
+                    else if (v.pose == "reach" && h)   // (the right hand up over the head and across it; the left hangs:
+                        // the owner's builder screenshot, 2026-12-03, the underarm seen from behind)
+                        in.hand[h].grip = {q * Quat::axisAngle({0, 0, 1}, deg2rad(20.f)) * Quat::axisAngle({1, 0, 0}, deg2rad(75.f)),
+                                           in.head.p + q.rotate({-0.04f - v.armsIn, 0.30f, -0.14f})};
+                }
             a.viewIn[p] = in;
             a.viewInValid[p] = true;
             g.pl[p].in = in;
@@ -13469,6 +17051,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         in.avatar = avatar::preset(10);
         if (v.suit >= 0) { in.avatar.suit = (uint8_t)v.suit; in.avatar.pattern = 0; }
         if (v.hair >= 0) { in.avatar.hair = (uint8_t)v.hair; in.avatar.headgear = 0; }
+        if (!v.look.empty()) { std::string t = v.look; for (char& c : t) if (c == ',') c = '\n'; avatar::fromText(t, in.avatar); }   // (--look)
         a.myAvatar = in.avatar;
         const Quat q = Quat::axisAngle({0, 1, 0}, -1.5707963f);
         for (int h = 0; h < 2; ++h) {
@@ -13513,7 +17096,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             PlayerInput in;
             in.headTracked = true;
             const Quat q = Quat::axisAngle({0, 1, 0}, p ? kPi * 0.5f : -kPi * 0.5f) * Quat::axisAngle({1, 0, 0}, -0.08f);
-            in.head = {q, Vec3{-6.85f * side, 1.64f, p ? -0.15f : 0.12f}};
+            in.head = {p == 0 && v.headPitch != 0.f ? q * Quat::axisAngle({1, 0, 0}, deg2rad(v.headPitch)) : q,
+                       Vec3{-6.85f * side, 1.64f, p ? -0.15f : 0.12f}};
             in.avatar = looks[p];
             for (int h = 0; h < 2; ++h) in.hand[h].tracked = true;
             if (p == 0) {   // follow-through of a throw: right arm reaching down the court, left arm back
@@ -13833,6 +17417,19 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         }
         if (!v.looks.empty()) loadLooks(a, v.looks.c_str());   // (MY LOOKS and the COUNTRY order from a test file)
         in.avatar = a.myAvatar;
+        if (v.armsUp >= 0) {   // (--armsup DEG: both arms swung up as the tuning scene's, the underarms in the mirror)
+            const Vec3 f = eye.q.rotate({0, 0, -1});
+            const Quat q = Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z));
+            const float up = deg2rad(v.armsUp);
+            for (int h = 0; h < 2; ++h) {
+                const float s = h ? 1.f : -1.f;
+                const Vec3 sh{s * 0.18f, -0.29f, 0.04f};
+                in.hand[h].tracked = true;
+                in.hand[h].grip = {q * Quat::axisAngle({1, 0, 0}, up),
+                                   eye.p + q.rotate(sh + Vec3{s * (0.04f - v.armsIn), std::sin(up) * 0.62f,
+                                                              -std::cos(up) * 0.62f})};
+            }
+        }
         a.localIn = in;
         a.viewHead = eye;
         if (v.motionFile.empty()) openBuilder(a, in);
@@ -13903,6 +17500,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             }
         }
         a.mirrorBack = v.mirrorBack;   // (--back: SEE BACK on)
+        a.shotMirrorDetail = v.mirrorDetail;
     }
     if (v.menu == "careers") {   // the jumbotron's career lines (made-up, wide numbers); no menu
         a.careersOk = true;
@@ -13921,6 +17519,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         a.dcView = v.dcview >= 1 ? v.dcview : 1;
         a.shotDesk = true;   // (the arena's own scoreboards as the PC spectator's SCOREBOARD has them)
         if (v.score >= 0) a.dcScore = v.score;
+        if (v.pipcam >= 0) a.dcPip = v.pipcam % 3;   // (--pipcam: PLAYER CAMS)
+        a.dcHelp = v.dcHelp;
         if (a.dcView == 6 || a.dcView == 7) a.dcEyesOf = a.dcView - 6;   // (a player's eyes: their body left out, as the window does)
         Game& g = a.game;
         if (v.dcshot == "win" && v.scene.rfind("botwin", 0) == 0) {   // (a bot's victory, staged by --scene: its win)
@@ -13966,9 +17566,12 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         a.dcKeyCol = v.keyCol % 4;
         a.dcWinStyle = v.winStyle % 3;
         if (v.custom && (v.dcshot == "play" || v.dcshot == "round")) a.dcView = 0;   // (the given camera, no broadcast moment)
-        else for (int f = 0; f <= 90; ++f)   // (a follow view: its springs settled on the staged moment)
+        else for (int f = 0; f <= 90; ++f) {   // (a follow view: its springs settled on the staged moment)
+            dcThrowerStep(a, 1000.0 + f / 60.0, 1.f / 60.f);
+            if (a.dcPip) for (int p = 0; p < a.game.np && p < kMaxPlayers; ++p) if (a.viewInValid[p]) dcPipPose(a, p, 1.f / 60.f);
             eye = eventCamera(a, dcFollowView(a.dcView) ? dcFollowPose(a, a.dcView, 1000.0 + f / 60.0, 1.f / 60.f) : desktopPreset(a, a.dcView),
                               1000.0 + f / 60.0, 1.f / 60.f, false);
+        }
         a.viewHead = eye;
         a.dcFov = v.fovY;
         desktopRender(a, eye, W, H, 1.f / 60.f);
@@ -13995,11 +17598,13 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             auto bench = [&](const char* what) {
                 glFinish();
                 const int n = 200;
+                const uint64_t tris0 = a.gfx.trisDrawn;
                 const double t0 = nowSeconds();
                 for (int k = 0; k < n; ++k) { drawWorld(a, 0); drawWorld(a, 1); }
                 const double cpu = nowSeconds() - t0;
                 glFinish();
-                LOGI("bench: %-28s %.3f ms a draw on the CPU (%.3f with the GPU's)", what, cpu * 1000.0 / n, (nowSeconds() - t0) * 1000.0 / n);
+                LOGI("bench: %-28s %.3f ms a draw on the CPU (%.3f with the GPU's), %llu triangles", what, cpu * 1000.0 / n,
+                     (nowSeconds() - t0) * 1000.0 / n, (unsigned long long)((a.gfx.trisDrawn - tris0) / n));
             };
             bench("all");
             for (int part = 1; part < PROF_COUNT; ++part) {
@@ -14036,11 +17641,22 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 for (int k = 0; k < n; ++k) { list.clear(); avatar::drawList(r, pin, pin.avatar, list, false); }
                 LOGI("bench: drawList                     %.4f ms (%d parts)", (nowSeconds() - t0) * 1000.0 / n, (int)list.size());
             }
+            // (the picture drawn again, clean: the bench's draws went over it, its figures stepped on between them; a
+            // mirror's figure came out as several at once, 2026-12-02)
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            drawWorld(a, 0);
+            drawWorld(a, 1);
         }
         if (v.gfx >= 0) desktopPost(a, W, H, tx, ty);   // (--gfx: GRAPHICS' passes over the world, as the spectator's)
     }
     if (!v.menu.empty() && v.menu != "careers") {
         a.menuOpen = true;
+        if (!v.look.empty()) {   // (--look: the title's figure in that look, from CIRCUIT, not this computer's avatar.cfg)
+            a.myAvatar = avatar::preset(10);
+            std::string t = v.look;
+            for (char& c : t) if (c == ',') c = '\n';
+            avatar::fromText(t, a.myAvatar);
+        }
         a.customSetup = v.menu.rfind("simple", 0) != 0;   // (SIMPLE SETUP, 0.3.26: the room pages' pictures as they were)
         if (v.menu.rfind("simple", 0) == 0 || v.menu == "roomsaves") {   // --menu simplesquare / simplecorners / simpleblitz /
             a.rulesOpen = true; a.rulesForHost = v.menu == "simplecorners"; a.rulesStep = 1;   // simpleown / roomsaves
@@ -14061,8 +17677,13 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             }
         }
         a.titleOpen = v.menu == "title" || v.menu == "titlebests";
-        if (v.menu == "titlebests")   // (MY BESTS with some lessons passed; "title": none, a first start)
+        if (v.menu == "titlebests") {   // (MY BESTS with some lessons passed, and match stats; "title": none, a first start)
             a.trainBests.load("1 1 14.2 5 5\n2 1 25.3 8 11\n3 1 16.0 5 7\n4 1 21.7 4 9\n");
+            a.myCareerOk = true;
+            Net::CareerStats& c = a.myCareer;
+            c.known = true; c.matches = 24; c.wins = 15; c.throws = 410; c.onTarget = 262; c.hits = 120; c.blocks = 88;
+            c.faced = 160; c.catches = 31; c.returnHits = 14; c.topSpeed = 24.8f;
+        }
         a.xpOpen = v.menu == "xp";
         a.settingsOpen = v.menu == "settings" || v.menu == "voice" || v.menu == "graphics" || v.menu == "controllers" ||
                          v.menu == "muted";
@@ -14105,14 +17726,6 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 for (int i = 0; i < 6; ++i) { Net::BoardRow r{}; std::snprintf(r.name, sizeof r.name, "%s", nm[i]); r.value = ms[i]; b.rows.push_back(r); }
                 a.net.boardForPictures(b);
             }
-        }
-        if (!v.hover.empty()) {   // (--hover: that option under the pointer for a while, its HOVER TEXT up)
-            const std::vector<MenuItem> items = menuItems(a);
-            for (size_t i = 0; i < items.size(); ++i)
-                if (items[i].label.rfind(v.hover, 0) == 0) {
-                    a.menuHover = (int)i; a.tipKey = (int)items[i].act * 4096 + (int)(items[i].ip & 4095); a.tipSince = -100;
-                    break;
-                }
         }
         if (v.menu == "studio" || v.menu == "studiomatch" || v.menu == "studiohits") {   // SOUND STUDIO with a made-up library: SHIELD (MATCH, HITS)
             beginLesson(a, training::lessonById(v.menu == "studiohits" ? 23 : 21), true);
@@ -14174,6 +17787,169 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             a.trainer.phase = training::Phase::Done;
             a.trainer.result = training::Result{a.trainer.lesson, true, 5, 6, 15.2f};
             a.trainNewBest = true;
+        }
+        if (v.menu == "scorecard" || v.menu == "scorecard4") {   // SCORE CARD: a sample result saved (%TEMP%\pa_cards), shown
+            a.replaysOpen = true;
+            App::ScoreCard c;
+            c.have = true;
+            c.at = time(nullptr);
+            const bool four = v.menu == "scorecard4";
+            Tunables t = a.game.tun;
+            if (four) { t.experimental = true; t.expRoom = ROOM_CORNERS; t.players = 4; t.teamMode = 1; }
+            else { t.advanced = true; }
+            c.np = four ? 4 : 2;
+            c.advanced = !four;
+            c.room = roomName(t);
+            c.by = "MOJO";
+            static const char* kNames[4] = {"MOJO", "RIVAL", "SPARKY", "BOT"};
+            static const int kScore[4] = {3, 2, 7, 5}, kRounds[4] = {2, 1, 0, 0};
+            for (int q = 0; q < c.np; ++q) {
+                c.name[q] = kNames[q];
+                c.score[q] = kScore[q];
+                c.rounds[q] = kRounds[q];
+                c.team[q] = four ? (q == 0 || q == 2 ? 0 : 1) : q;
+                const float* rgb = playerRGB(a, q);
+                for (int k = 0; k < 3; ++k) c.rgb[q][k] = rgb[k];
+            }
+            for (int q = 0; q < c.np; ++q) {
+                MatchTally& st = c.stats[q];
+                st.throws = (uint16_t)(31 + 4 * q); st.onTarget = (uint16_t)(19 + 2 * q); st.hits = (uint16_t)(kScore[q] + 1);
+                st.strikes = (uint16_t)(6 + q); st.blocks = (uint16_t)(14 - q); st.catches = (uint16_t)(5 + q); st.topSpeed = 22.4f + q;
+                c.fouls[q] = q == 1 ? 2 : 0;
+            }
+            if (!four) c.roundPoints = {{4, 2, 0, 0}, {3, 4, 0, 0}, {4, 1, 0, 0}};
+            c.winner = 0;
+            c.seconds = 191;
+            a.card = c;
+            const char* tmp = std::getenv("TEMP");
+            a.cardDirOverride = std::string(tmp ? tmp : ".") + "\\pa_cards";
+            CreateDirectoryA(a.cardDirOverride.c_str(), nullptr);
+            scoreCardSave(a);
+        }
+        if (v.menu == "myempty" || v.menu == "myclipsempty" || v.menu == "cliphelp" ||
+            v.menu == "cliphelppc") {   // MY REPLAYS with nothing saved (a folder of the picture's own)
+            const char* tmp = std::getenv("TEMP");
+            a.dataPath = std::string(tmp ? tmp : ".") + "\\pa_picture_empty";
+            CreateDirectoryA(a.dataPath.c_str(), nullptr);
+            a.replaysOpen = true;
+            a.replaysOn = true;
+            a.myReplaysOpen = true;
+            a.myClipsTab = v.menu == "myclipsempty" || v.menu == "cliphelp" || v.menu == "cliphelppc";
+            a.clipHelpOpen = v.menu == "cliphelp" || v.menu == "cliphelppc";   // (GET CLIPS OFF HEADSET's page)
+            a.shotClipsOnHeadset = v.menu == "cliphelp";   // (cliphelppc: the PC's)
+            myRefresh(a);
+            clipRefresh(a);
+        }
+        if (v.menu == "replays" || v.menu == "replaysoff" || v.menu == "myreplays" || v.menu == "clipwide" || v.menu == "cliptall" ||
+            v.menu == "myclips" || v.menu.rfind("clipauto", 0) == 0) {
+            // REPLAYS (0.3.28): a short match kept (the practice bot against you, standing), the page open, the match some
+            // seconds in on its screen; replaysoff: the page as it starts; myreplays: MY REPLAYS with three saved (in a
+            // folder of the picture's own, %TEMP%: never the player's), the first starred, one watched
+            a.replaysOpen = true;
+            if (v.menu != "replaysoff") {
+                a.replaysOn = true;
+                const Pose keepMenu = a.menuPose;
+                const bool keepOpen = a.menuOpen;
+                Game g = a.game;   // (a copy: the picture's own game untouched)
+                g.tun.basicMatchTime = 25; g.tun.meetTime = 0; g.tun.botLevel = 4; g.tun.advanced = false; g.reset(true);
+                PlayerInput in{};
+                in.headTracked = true;
+                in.head = {Quat::axisAngle({0, 1, 0}, deg2rad(-90.f)), g.tun.start[0] + Vec3{0, 1.65f, 0}};
+                for (int h = 0; h < 2; ++h) {
+                    in.hand[h].tracked = true;
+                    in.hand[h].grip = {in.head.q, in.head.p + in.head.q.rotate({h ? 0.27f : -0.27f, -0.78f, 0.05f})};   // (at the sides: no blocks)
+                }
+                in.avatar = a.myAvatar;
+                const char* names[kMaxPlayers] = {"YOU", "THE BOT", nullptr, nullptr};
+                PlayerInput drawn[kMaxPlayers];
+                for (int k = 0; k < 72 * 120 && !a.keeper.last(); ++k) {   // (a match won: the next one, kept from its start)
+                    in.buttonA = g.match == MatchState::MatchSummary;
+                    PlayerInput tmp[kMaxPlayers] = {in, g.pl[1].in};
+                    g.step(1.f / 72, tmp);
+                    for (int p = 0; p < 2; ++p) drawn[p] = g.pl[p].in;
+                    drawn[0].avatar = a.myAvatar;
+                    drawn[1].avatar = a.botAvatar;
+                    a.keeper.step(g, true, true, 0, drawn, names);   // (the bot standing in for a person: a picture only)
+                }
+                a.clipAuto = v.menu.rfind("clipauto", 0) == 0;   // (AUTO: the 20 s up to there, cut by the game; clipauto5: 5 s)
+                const rec::KeptMatch* km = a.keeper.last();
+                LOGI("replays picture: kept %s, %.1f s", km ? "a match" : "nothing", km ? km->seconds() : 0.f);
+                a.menuOpen = true;   // (for the replay's steps; as it was after)
+                replayStart(a);
+                if (v.menu == "clipwide" || v.menu == "cliptall" || v.menu == "myclips" || a.clipAuto) {   // CLIPS: 8 s watched (OVER THE
+                    // SHOULDER, then HIGH SIDE from 4 s), then SAVE A CLIP, made here to the end: %TEMP%\pa_clips\ProjectArena_*.mp4,
+                    // its recipe in %TEMP%\pa_picture_data\clips (never the player's own folder); myclips: then MY CLIPS, it playing
+                    const char* tmp = std::getenv("TEMP");
+                    a.dataPath = std::string(tmp ? tmp : ".") + "\\pa_picture_data";
+                    CreateDirectoryA(a.dataPath.c_str(), nullptr);
+                    a.clipDirOverride = std::string(tmp ? tmp : ".") + "\\pa_clips";
+                    CreateDirectoryA(a.clipDirOverride.c_str(), nullptr);
+                    a.clipTall = v.menu == "cliptall";
+                    a.rv.cam = 0;
+                    for (int k = 0; k <= 30 * (v.menu == "clipauto5" ? 5 : a.clipAuto ? 20 : 8); ++k) {
+                        if (k == 30 * 4) { a.rv.cam = 1; a.rv.camT = -1; }
+                        a.clipClock = k / 30.0;
+                        replayViewStep(a, 1.f / 30);
+                        a.rv.renderedAt = 0;
+                        replayRender(a);
+                    }
+                    a.clipClock = -1;
+                    LOGI("clips picture: watched %.1f s", a.clipSeen.watched());
+                    clipStart(a);
+                    const double t0 = nowSeconds();
+                    while (a.clipJob.on && nowSeconds() - t0 < 300) {
+                        clipStep(a);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    a.rv.cam = 0;
+                    if (v.menu == "myclips") {
+                        a.myReplaysOpen = true;
+                        a.myClipsTab = true;
+                        clipRefresh(a);
+                        clipWatch(a, 0);
+                        for (int k = 0; k < 72 * 3; ++k) replayViewStep(a, 1.f / 72);
+                        LOGI("myclips picture: %d clips, playing %s", (int)a.clipFiles.size(), a.rv.title.c_str());
+                    }
+                }
+                if (v.menu == "myreplays") {
+                    const char* tmp = std::getenv("TEMP");
+                    a.dataPath = std::string(tmp ? tmp : ".") + "\\pa_picture_data";
+                    CreateDirectoryA(a.dataPath.c_str(), nullptr);
+                    for (const std::string& n : rec::listSaved(replaysDir(a))) std::remove((replaysDir(a) + "/" + n).c_str());
+                    for (int k = 0; k < 3; ++k) {   // (three saved a minute apart; the oldest starred)
+                        const rec::KeptMatch* m = a.keeper.last();
+                        rec::SavedRoom room;
+                        room.players = 2;
+                        room.rules = saveOfRules(m->rules);
+                        char nm[64];
+                        std::snprintf(nm, sizeof nm, "/replay_20261201_13%02d00%s.parp", 40 + k, k == 0 ? "_star" : "");
+                        rec::saveMatch(replaysDir(a) + nm, *m, (int64_t)(1764596400 + 60 * k), room);
+                    }
+                    a.myReplaysOpen = true;
+                    myRefresh(a);
+                    myWatch(a, 1);
+                }
+                for (int k = 0; k < (int)(72 * v.filmSeconds); ++k) replayViewStep(a, 1.f / 72);
+                for (int k = 0; k < 10; ++k) { a.rv.renderedAt = 0; replayRender(a); }   // (its picture)
+                if (a.rpFbo) {   // (the replay's own picture as well: OUT.film.ppm, its size)
+                    GLint keep = 0;
+                    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &keep);
+                    glBindFramebuffer(GL_FRAMEBUFFER, a.rpFbo);
+                    const int kRpW = a.rpW, kRpH = a.rpH;
+                    std::vector<uint8_t> px((size_t)kRpW * kRpH * 4);
+                    glReadPixels(0, 0, kRpW, kRpH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)keep);
+                    if (FILE* ff = fopen((std::string(out) + ".film.ppm").c_str(), "wb")) {
+                        fprintf(ff, "P6\n%d %d\n255\n", kRpW, kRpH);
+                        for (int yy = kRpH - 1; yy >= 0; --yy) for (int xx = 0; xx < kRpW; ++xx) fwrite(&px[((size_t)yy * kRpW + xx) * 4], 1, 3, ff);
+                        fclose(ff);
+                    }
+                }
+                a.menuOpen = keepOpen;
+                a.menuPose = keepMenu;
+                // (the picture's own eye again: the replay's camera drew its picture)
+                a.gfx.beginEye(Mat4::viewFromPose(eye), Mat4::projection(-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty), 0.05f, 2000.f), eye.p);
+            }
         }
         if (v.menu == "stats") {   // MY STATS with a made-up career
             a.statsOpen = true; a.myCareerOk = true;
@@ -14237,6 +18013,14 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             a.reportOpen = true; a.reportWho = 0x1001u; std::snprintf(a.reportName, sizeof a.reportName, "SPARKY"); a.reportWhy = 0;
             a.reportNote = "SHOUTING INSULTS IN THE WAITING AREA"; a.mutedIds.push_back(0x1001u);
         }
+        if (!v.hover.empty()) {   // (--hover, after every page's set up: that option under the pointer for a while, its HOVER TEXT up)
+            const std::vector<MenuItem> items = menuItems(a);
+            for (size_t i = 0; i < items.size(); ++i)
+                if (items[i].label.rfind(v.hover, 0) == 0) {
+                    a.menuHover = (int)i; a.tipKey = (int)items[i].act * 4096 + (int)(items[i].ip & 4095); a.tipSince = -100;
+                    break;
+                }
+        }
         a.menuPose = {eye.q, eye.transform({0, 0.09f, -0.95f})};
         if (v.lobby) { PlayerInput pi; pi.head = eye; openMenu(a, pi); a.menuOpen = true; }
         for (const std::string& lab : v.press) {   // (--press: as a trigger on it would)
@@ -14257,6 +18041,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         drawTitleShowcase(a, 1);
         drawTrainVideo(a, 0);
         drawTrainVideo(a, 1);
+        drawReplayScreen(a, 0);
+        drawReplayScreen(a, 1);
         glClear(GL_DEPTH_BUFFER_BIT);
         drawMenu(a);
     }
@@ -14334,18 +18120,14 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
 
 // PC: ProjectArena.exe, the "assets" folder beside it; player files in %APPDATA%\ProjectArena
 // ------------------------------------------------------------------ desktop spectator
-static Pose lookFrom(const Vec3& pos, const Vec3& target) {
-    Vec3 f = target - pos;
-    f = length(f) > 1e-5f ? normalize(f) : Vec3{0, 0, -1};
-    const float yaw = std::atan2(-f.x, -f.z), pitch = std::asin(clampf(f.y, -1.f, 1.f));
-    return {Quat::axisAngle({0, 1, 0}, yaw) * Quat::axisAngle({1, 0, 0}, pitch), pos};
-}
 
 // 1-5 the views; 6, 7 blue's and orange's own eyes (owner, 2026-11-02: first person, from their headset, smoothed);
-// 8 corner, 9 courtside; 10-12 THE FOLLOW VIEWS (dcFollowPose); kDcMine MY CAMERA (dcMy); 0 the free camera
-static const int kDcViews = 13;   // (0 the free camera, then the views 1-12)
+// 8 corner, 9 courtside; 10-13 THE FOLLOW VIEWS (dcFollowPose; 13 THROWER, 2026-12-01); kDcMine MY CAMERA (dcMy); 0 the
+// free camera
+static const int kDcViews = 14;   // (0 the free camera, then the views 1-13)
 static const char* kDcViewName[kDcViews] = {"FREE CAMERA", "SIDE", "HIGH SIDE", "BLUE END", "ORANGE END", "TOP", "BLUE'S EYES", "ORANGE'S EYES",
-                                            "CORNER", "COURTSIDE", "TRACKING", "BALL CAM", "UNDER FIRE"};
+                                            "CORNER", "COURTSIDE", "TRACKING", "BALL CAM", "UNDER FIRE", "THROWER"};
+static const char* kDcPipName[3] = {"OFF", "THROWER", "BOTH PLAYERS"};   // PLAYER CAMS
 static const int kDcMine = 20;   // (8 until the CORNER and COURTSIDE presets, 2026-11-19: the views are numbered only here)
 static const int kDcFollow0 = 10;   // the first follow view
 static bool dcFollowView(int v) { return v >= kDcFollow0 && v < kDcViews; }
@@ -14425,34 +18207,7 @@ static std::string dcViewName(const App& a) {
 }
 static Pose desktopPreset(const App& a, int v) {
     if (a.watchIp == 0) return lookFrom({-1.3f, 1.75f, 0.f}, {1.4f, 0.85f, 0.f});   // the hub of live miniatures
-    if (cornersRoom(a)) {   // FOUR CORNERS (0.3.12): outside its glass, the whole room in view
-        if (v == 2) return lookFrom({0, 12.5f, 3.f}, {0, -0.5f, 0});
-        if (v == 8) return lookFrom({-11.5f, 6.5f, 4.0f}, {1.0f, -0.5f, -1.0f});   // CORNER: high behind blue's corner
-        if (v == 9) return lookFrom({-7.8f, 1.3f, 7.8f}, {0, 0.2f, 0});           // COURTSIDE: outside the wall between two
-        if (v != 3 && v != 4 && v != 5) return lookFrom({-8.2f, 5.2f, 8.2f}, {0, 0.2f, 0});
-    }
-    // FIREBALL BLITZ: the places are on the axes (four: one stands where the SQUARE's side camera is; the owner, 11-19:
-    // "move the camera especially if the player is blocking the view"), and the screen hangs over the middle, 7.2 to
-    // 8.8 m up. Its side cameras between two places, on the diagonals no place comes near with four, three or two left
-    // (the waiting row and the gallery seat are on the other two); TOP under the screen
-    if (a.game.octagon()) {
-        if (v == 1) return lookFrom({8.6f, 3.4f, -8.6f}, {0, 0.5f, 0});   // SIDE: across from COURTSIDE
-        if (v == 5) return lookFrom({0, 6.8f, 8.2f}, {0, 0, 0.8f});        // TOP (the near place still in view)
-        if (v == 9) return lookFrom({-8.2f, 1.6f, 8.2f}, {0, 0.8f, 0});    // COURTSIDE
-    }
-    switch (v) {
-    case 2: return lookFrom({0, 5.2f, 6.6f}, {0, 0.6f, 0});   // above the near glass (further back is in the stands)
-    // the ends: inside the glass, above and behind the near player, looking down the court (astrobleem, 2026-11-19:
-    // "the shot from the rear of the tank should be more inside of the tank"; until then above the end's glass, 12.5 m
-    // out: at head height behind it the near player stood inside the end's rings, owner, 2026-11-14)
-    case 3: return lookFrom({-9.25f, 3.3f, 0}, {-0.5f, 0.3f, 0});
-    case 4: return lookFrom({9.25f, 3.3f, 0}, {0.5f, 0.3f, 0});
-    case 5: return lookFrom({0, 11.f, 5.5f}, {0, 0, 0});   // steep, off-centre (the scoreboard hangs over the middle)
-    // (astrobleem, 2026-11-19: "there are two new preset camera angles that we don't have")
-    case 8: return lookFrom({-11.0f, 6.0f, 5.0f}, {1.0f, 0.0f, -1.2f});   // CORNER: high over the blue end's near corner
-    case 9: return lookFrom({0, 1.25f, 7.2f}, {0, 1.0f, 0});              // COURTSIDE: low at the side, straight across
-    default: return lookFrom({0, 2.7f, 7.3f}, {0, 1.0f, 0});   // (the hall wall is just behind)
-    }
+    return courtCamera(a, v);
 }
 
 // THE FOLLOW VIEWS (the owner, 2026-11-21: "custom camera angles where the camera follows actions"), 10-12:
@@ -14463,12 +18218,7 @@ static Pose desktopPreset(const App& a, int v) {
 //             only when the play has gone their way for a moment, and never sooner than 2.5 s: a cut, not a swoop).
 // The action is the ball that matters: one flying at a player (the fastest), else one on its way home, else one in a
 // hand; whom it flies at is found by its direction, so it works in every arena. Every move is eased by a critically
-// damped spring (no overshoot, and the network's small corrections don't shake the picture).
-static void dcSpring(Vec3& x, Vec3& v, const Vec3& target, float w, float dt) {   // w: how quickly it follows (1/s)
-    const int n = std::max(1, std::min(20, (int)std::ceil(dt / 0.008f)));   // (small steps: steady at any frame rate)
-    const float h = dt / n, k = w * w, c = 2.f * w;
-    for (int i = 0; i < n; ++i) { v += ((target - x) * k - v * c) * h; x += v * h; }
-}
+// damped spring (no overshoot, and the network's small corrections don't shake the picture): dcSpring, with REPLAYS.
 static bool dcAction(App& a, Vec3& pos, Vec3& vel, int& target) {
     const Game& g = a.game;
     int best = -1, kind = 0;   // 3 flying at someone, 2 on its way home, 1 in a hand
@@ -14516,6 +18266,84 @@ static bool dcAction(App& a, Vec3& pos, Vec3& vel, int& target) {
     }
     return true;
 }
+// THE THROWER: who is throwing now, each frame. A player whose ball is still near them on its way out (thrown: under
+// 4.5 m from their head) comes first, then one winding up (the hand holding their ball moving faster than 2.2 m/s,
+// eased: a twitch or a block is not a wind-up); nobody: the one before stays (dcThrNow -1). Another player takes over
+// only 1.2 s after the last change, and only when it has been them for 0.1 s: a cut, never a flicker between two
+// players throwing at once. Whom it is at: the player most nearly ahead of the thrown ball (dcAction's way).
+static void dcThrowerStep(App& a, double t, float dt) {
+    const Game& g = a.game;
+    const int np = std::min(g.np, kMaxPlayers);
+    float score[kMaxPlayers] = {};
+    for (int p = 0; p < np; ++p) {
+        if (!a.viewInValid[p] || !g.alive(p)) { a.dcHandSpd[p] = 0; a.dcHandSeen[p] = false; continue; }
+        const PlayerInput& in = a.viewIn[p];
+        const Ball& own = g.pl[p].ball;
+        const int h = own.state == BallState::Held ? own.heldHand : -1;
+        float spd = 0;
+        if (h >= 0 && h < 2 && a.dcHandSeen[p] && dt > 1e-4f) spd = length(in.hand[h].grip.p - a.dcHandPrev[p][h]) / dt;
+        for (int k = 0; k < 2; ++k) a.dcHandPrev[p][k] = in.hand[k].grip.p;
+        a.dcHandSeen[p] = true;
+        a.dcHandSpd[p] += (std::min(spd, 20.f) - a.dcHandSpd[p]) * std::min(1.f, dt * 12.f);
+        if (h == 0 || h == 1) a.dcThrowSide[p] = h ? 1 : -1;
+        if (a.dcHandSpd[p] > 2.2f) score[p] = 1.f + a.dcHandSpd[p] * 0.05f;   // (winding up)
+    }
+    int thrownAt = -1;
+    auto thrown = [&](const Ball& b, int owner) {   // (just thrown: still near the one who threw it)
+        if (b.state != BallState::Flying) return;
+        const int i = b.instigator >= 0 ? b.instigator : owner;
+        if (i < 0 || i >= np || !a.viewInValid[i]) return;
+        const float d = length(b.pos - a.viewIn[i].head.p);
+        if (d >= 4.5f || 3.f + (4.5f - d) <= score[i]) return;
+        score[i] = 3.f + (4.5f - d);
+        Vec3 dir{b.vel.x, 0, b.vel.z};
+        if (length(dir) < 0.5f) return;
+        dir = normalize(dir);
+        float bd = 0.3f;
+        thrownAt = -1;
+        for (int p = 0; p < np; ++p) {
+            if (p == i || !a.viewInValid[p] || !g.alive(p) || g.friendly(p, i)) continue;
+            Vec3 to = a.viewIn[p].head.p - b.pos;
+            to.y = 0;
+            const float L = length(to);
+            if (L < 0.05f) continue;
+            const float dd = dot(to * (1.f / L), dir);
+            if (dd > bd) { bd = dd; thrownAt = p; }
+        }
+    };
+    for (int p = 0; p < np; ++p) thrown(g.pl[p].ball, p);
+    if (g.octagon())   // (FIREBALL BLITZ: the thrown balls are fireballs)
+        for (int p = 0; p < np; ++p)
+            for (int k = 0; k < Game::kMaxFire; ++k) thrown(g.fire[p][k], p);
+    int want = -1;
+    float best = 0;
+    for (int p = 0; p < np; ++p) if (score[p] > best) { best = score[p]; want = p; }
+    a.dcThrNow = want;
+    if (thrownAt >= 0 && want >= 0 && score[want] >= 3.f) a.dcThrAtWho = thrownAt;
+    if (a.dcThr >= np || (a.dcThr >= 0 && !a.viewInValid[a.dcThr])) a.dcThr = -1;
+    if (want < 0) return;
+    if (want != a.dcThrWant) { a.dcThrWant = want; a.dcThrWantAt = t; }
+    if (a.dcThr < 0 || (want != a.dcThr && t - a.dcThrAt > 1.2 && t - a.dcThrWantAt >= 0.1)) { a.dcThr = want; a.dcThrAt = t; }
+}
+
+// a PLAYER CAMS camera on player p: 1.15 m in front of them (toward the middle of the room: steadier than where they
+// look), a little to the side they throw from and above, on their head and chest, eased
+static Pose dcPipPose(App& a, int p, float dt) {
+    const Pose hd = a.viewIn[p].head;
+    Vec3 fwd{-hd.p.x, 0, -hd.p.z};
+    if (length(fwd) < 0.5f) { fwd = hd.q.rotate({0, 0, -1}); fwd.y = 0; }
+    fwd = length(fwd) > 1e-3f ? normalize(fwd) : Vec3{p ? -1.f : 1.f, 0, 0};
+    const Vec3 right = cross(fwd, Vec3{0, 1, 0});
+    const Vec3 aim = hd.p - Vec3{0, 0.2f, 0};
+    const Vec3 cam = aim + fwd * 1.15f + right * (a.dcThrowSide[p] * 0.4f) + Vec3{0, 0.12f, 0};
+    if (!a.dcPipSet[p] || length(cam - a.dcPipCam[p]) > 4.f) {
+        a.dcPipCam[p] = cam; a.dcPipAim[p] = aim; a.dcPipCamV[p] = a.dcPipAimV[p] = {}; a.dcPipSet[p] = true;
+    }
+    dcSpring(a.dcPipCam[p], a.dcPipCamV[p], cam, 4.f, dt);
+    dcSpring(a.dcPipAim[p], a.dcPipAimV[p], aim, 6.f, dt);
+    return lookFrom(a.dcPipCam[p], a.dcPipAim[p]);
+}
+
 static Pose dcFollowPose(App& a, int v, double t, float dt) {
     const Game& g = a.game;
     Vec3 mid{0, 1.2f, 0}, sum;
@@ -14548,7 +18376,38 @@ static Pose dcFollowPose(App& a, int v, double t, float dt) {
         aimWant = {F.x + d.x * 0.8f, clampf(F.y, 0.8f, 1.8f), square ? F.z * 0.3f : F.z};
         wCam = 3.f;
         wAim = 5.f;
-    } else {   // UNDER FIRE
+    }
+    bool onThrower = false;
+    if (v == 13) {   // THROWER: face-on while they wind up and let go, then UNDER FIRE's (not back sooner than 0.6 s on
+                     // the thrower; not on to a thrower sooner than 1.2 s on UNDER FIRE): two cuts a throw, no swoops
+        const int p = a.dcThr;
+        const bool want = a.dcThrNow >= 0 && p >= 0 && p < g.np && a.viewInValid[p];
+        if (want != a.dcThrPhase && t - a.dcThrPhaseAt > (a.dcThrPhase ? 0.6 : 1.2)) {
+            a.dcThrPhase = want;
+            a.dcThrPhaseAt = t;
+            cut = a.dcCamSet;
+            if (!want && a.dcThrAtWho >= 0 && a.dcThrAtWho < g.np) {   // (over the shoulder of the one it is thrown at)
+                a.dcFire = a.dcFireWant = a.dcThrAtWho;
+                a.dcFireAt = a.dcFireWantAt = t;
+            }
+        }
+        if (a.dcThrPhase && p >= 0 && p < g.np && a.viewInValid[p]) {
+            if (p != a.dcThrShown) cut = a.dcCamSet;   // (from one thrower straight to another: a cut, not across the court)
+            a.dcThrShown = p;
+            const Vec3 H = a.viewIn[p].head.p;
+            Vec3 fwd{-H.x, 0, -H.z};   // (toward the middle of the room)
+            fwd = length(fwd) > 0.5f ? normalize(fwd) : Vec3{p ? -1.f : 1.f, 0, 0};
+            const Vec3 right = cross(fwd, Vec3{0, 1, 0});
+            const float side = (float)a.dcThrowSide[p];   // (the throwing arm's side, toward the camera)
+            camWant = H + fwd * 2.0f + right * (side * 0.8f) + Vec3{0, -0.08f, 0};
+            aimWant = H + Vec3{0, -0.28f, 0} + fwd * 0.3f;
+            wCam = 3.f;
+            wAim = 5.f;
+            onThrower = true;
+        }
+    }
+    if (!onThrower) a.dcThrShown = -1;
+    if (v == 12 || (v == 13 && !onThrower)) {   // UNDER FIRE
         int wantP = tgt >= 0 ? tgt : a.dcFire;
         if (wantP < 0 || wantP >= g.np) wantP = 0;
         if (wantP != a.dcFireWant) { a.dcFireWant = wantP; a.dcFireWantAt = t; }
@@ -14567,7 +18426,8 @@ static Pose dcFollowPose(App& a, int v, double t, float dt) {
         wCam = 3.f;
         wAim = 5.f;
     }
-    const float camLead = v == 11 ? 1.f : v == 10 && square ? 0.7f : 0.f, aimLead = v == 11 ? 1.f : v == 10 ? 0.85f : 0.45f;
+    const float camLead = v == 11 ? 1.f : v == 10 && square ? 0.7f : 0.f;
+    const float aimLead = v == 11 ? 1.f : v == 10 ? 0.85f : onThrower ? 0.f : 0.45f;
     camWant += Vec3{Fv.x, 0, square ? 0.f : Fv.z} * (camLead * 2.f / wCam);   // (what the camera's spring loses, given back;
     aimWant += Vec3{Fv.x, 0, Fv.z} * (aimLead * 2.f / wAim);                   //  never up and down: bounces)
     if (!a.dcCamSet || cut) { a.dcCamP = camWant; a.dcCamV = {}; a.dcAim = aimWant; a.dcAimV = {}; a.dcCamSet = true; }
@@ -14757,7 +18617,7 @@ static void desktopFullscreen(App& a, bool on) {
 enum { DC_VIEW = 100, DC_AUTO = 110, DC_FREE, DC_NEXT, DC_HUB, DC_FULL, DC_HELP, DC_PANEL, DC_LAYER, DC_LAYERBACK, DC_KEYCOL, DC_WINSTYLE, DC_MATCHUP,
        DC_MYSAVE, DC_MYHOLD, DC_MYTRANS, DC_MYTRIG, DC_MYCLEAR, DC_DISCORD, DC_SELFIE, DC_SELFIECORNER, DC_SELFIESIZE,
        DC_SELFIESHAPE, DC_SELFIECAM, DC_UPDATE, DC_GLASS, DC_AUTOLIST, DC_AUTOHOLD, DC_AUTOUP, DC_AUTODOWN, DC_SCORE, DC_MYGO = 140, DC_MYSET = 150,
-       DC_GFX = 170, DC_VIEWX = 200 };   // (DC_MYGO / DC_MYSET + n: camera n; DC_GFX + n: GRAPHICS' switch n;
+       DC_GFX = 170, DC_VIEWX = 200, DC_PIP = 240 };   // (DC_MYGO / DC_MYSET + n: camera n; DC_GFX + n: GRAPHICS' switch n;
                                           //  DC_VIEWX + n: follow view 10 + n)
 static int dcViewCmd(int v) { return v <= 9 ? DC_VIEW + v : DC_VIEWX + v - kDcFollow0; }
 static int dcCmdView(int cmd) {   // the view a command shows (-1: not a view)
@@ -14859,8 +18719,8 @@ static void desktopPanel(App& a) {
     cell(L"4 Orange", 3, 5, y, DC_VIEW + 4); cell(L"5 Top", 4, 5, y, DC_VIEW + 5); y += B + 6;
     button(L"6  Blue's eyes", 0, 2, y, DC_VIEW + 6); button(L"7  Orange's eyes", 1, 2, y, DC_VIEW + 7); y += B + 6;
     button(L"8  Corner", 0, 2, y, DC_VIEW + 8); button(L"9  Courtside", 1, 2, y, DC_VIEW + 9); y += B + 6;
-    cell(L"T Tracking", 0, 3, y, dcViewCmd(10)); cell(L"B Ball cam", 1, 3, y, dcViewCmd(11));   // (THE FOLLOW VIEWS)
-    cell(L"U Under fire", 2, 3, y, dcViewCmd(12)); y += B + 6;
+    cell(L"T Tracking", 0, 4, y, dcViewCmd(10)); cell(L"B Ball cam", 1, 4, y, dcViewCmd(11));   // (THE FOLLOW VIEWS)
+    cell(L"U Under fire", 2, 4, y, dcViewCmd(12)); cell(L"P Thrower", 3, 4, y, dcViewCmd(13)); y += B + 6;
     button(L"F  Free camera", 0, 2, y, DC_FREE); button(L"A  Auto on / off", 1, 2, y, DC_AUTO); y += B + 10;
     heading(L"My cameras (Ctrl + number saves)", y); y += 22;
     for (int i = 0; i < 8; ++i) { wchar_t t[4] = {wchar_t(L'1' + i), 0}; cell(t, i, 8, y, DC_MYGO + i); }
@@ -14868,7 +18728,8 @@ static void desktopPanel(App& a) {
     button(L"Save this view", 0, 2, y, DC_MYSAVE); button(L"V  Next view layer", 1, 2, y, DC_LAYER); y += B + 10;
     heading(L"Show", y); y += 22;
     button(L"Tab  Next live match", 0, 2, y, DC_NEXT); button(L"H  Spectator hub", 1, 2, y, DC_HUB); y += B + 6;
-    button(L"C  Selfie on / off", 0, 2, y, DC_SELFIE); button(L"F11  Full screen", 1, 2, y, DC_FULL); y += B + 12;
+    button(L"C  Selfie on / off", 0, 2, y, DC_SELFIE); button(L"F11  Full screen", 1, 2, y, DC_FULL); y += B + 6;
+    button(L"I  Player cams: off / thrower / both", 0, 1, y, DC_PIP); y += B + 12;
     // ---- the tabs: set up before going live, and the keys
     g_dcTabs = CreateWindowW(WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 6, y, W - 12, 26, a.dcPanel, nullptr, wc.hInstance, nullptr);
     SendMessageW(g_dcTabs, WM_SETFONT, (WPARAM)bold, TRUE);
@@ -14930,7 +18791,7 @@ static void desktopPanel(App& a) {
     page = 3;
     y = top;
     heading(L"Keyboard", y); y += 22;
-    note(L"1-9 views (6, 7 the players' eyes), T / B / U follow\nthe action, F free (right mouse looks, W A S D\nmoves, Q / E down and up, Shift faster), A auto, Tab\nnext match, H hub, V view layer, R win screen, M VS,\nC selfie, F11 full screen, F2 help. Ctrl + 1-8 saves\nmy camera, Shift + 1-8 shows it. Wheel zooms.", y, 6); y += 110;
+    note(L"1-9 views (6, 7 the players' eyes), T / B / U / P\nfollow the action, I player cams, F free (right mouse\nlooks, W A S D moves, Q / E down and up, Shift\nfaster), A auto, Tab next match, H hub, V view layer,\nR win screen, M VS, C selfie, F11 full screen, F2\nhelp. Ctrl + 1-8 saves my camera, Shift + 1-8 shows\nit. Wheel zooms.", y, 7); y += 127;
     heading(L"Controller (Xbox or PlayStation 4)", y); y += 22;
     note(L"A next match, B hub, X auto, Y free camera, D-pad\nleft / right cameras, up / down layers, triggers zoom.", y, 2); y += 40;
     note(L"Stream only the \"Project Arena - Spectator\" window;\nthis one stays off it. F1 shows or hides it.", y, 2);
@@ -14977,7 +18838,7 @@ static void loadAutoList(App& a) {
 static void dcAutoRefresh(App& a, int select = -1) {
     if (!a.dcAutoView) return;
     static const wchar_t* kName[kDcViews] = {L"", L"Side", L"High side", L"Blue end", L"Orange end", L"Top", L"Blue's eyes", L"Orange's eyes",
-                                             L"Corner", L"Courtside", L"Tracking", L"Ball cam", L"Under fire"};
+                                             L"Corner", L"Courtside", L"Tracking", L"Ball cam", L"Under fire", L"Thrower"};
     std::vector<std::wstring> name, hold;
     std::wstring sig;
     for (const autorot::Item& it : a.dcAutoList) {
@@ -15030,6 +18891,8 @@ static Pose desktopControls(App& a, double t, float dt) {
     if (dcPressed(a, 'T')) cmd = dcViewCmd(10);   // THE FOLLOW VIEWS: T tracking, B ball cam, U under fire
     if (dcPressed(a, 'B')) cmd = dcViewCmd(11);
     if (dcPressed(a, 'U')) cmd = dcViewCmd(12);
+    if (dcPressed(a, 'P')) cmd = dcViewCmd(13);   // THROWER
+    if (dcPressed(a, 'I')) cmd = DC_PIP;          // PLAYER CAMS
     const bool freeKey = dcPressed(a, 'F'), zeroKey = dcPressed(a, '0');
     if (freeKey || zeroKey) cmd = DC_FREE;
     if (a.dcView != 0 && dcPressed(a, 'A')) cmd = DC_AUTO;   // (A moves left in the free camera)
@@ -15191,6 +19054,12 @@ static Pose desktopControls(App& a, double t, float dt) {
         a.dcMatchup = a.dcMatchupForce ? 1 : 0;
         LOGI("desktop: VS screen %s", a.dcMatchupForce ? "on" : "off");
     }
+    if (cmd == DC_PIP) {   // PLAYER CAMS: OFF, THROWER, BOTH PLAYERS, round again; saved on this PC
+        a.dcPip = (a.dcPip + 1) % 3;
+        saveSettings(a);
+        a.net.noticeLocal((std::string("PLAYER CAMS: ") + kDcPipName[a.dcPip]).c_str());
+        LOGI("desktop: player cams %s", kDcPipName[a.dcPip]);
+    }
     if (cmd == DC_SCORE) {   // SCOREBOARD: BANNER, CORNER, JUMBOTRON, round again; saved on this PC
         a.dcScore = (a.dcScore + 1) % 3;
         saveSettings(a);
@@ -15263,6 +19132,7 @@ static Pose desktopControls(App& a, double t, float dt) {
             else { a.dcView = L[r].id; a.dcAutoAt = t + L[r].hold; a.dcCamSet = false; }
         }
     }
+    if (a.watchIp) dcThrowerStep(a, t, dt);   // (THE THROWER: view 13 and PLAYER CAMS)
     a.dcFov = clampf(a.dcFov - a.dcWheel * 4.f, 25.f, 100.f);
     a.dcWheel = 0;
     POINT m;
@@ -15573,8 +19443,8 @@ static void desktopHud(App& a, const Pose& eye, float ty, float tx) {
     if (!a.dcHelp && nowSeconds() < a.dcHintUntil) txt("F1: CONTROLS", 0.82f, 0.93f, 0.028f, grey);
     if (a.dcHelp) {
         panel(0, -0.80f, 1.96f, 0.13f);
-        txt("1-9 CAMERAS   T B U FOLLOW   CTRL+1-8 SAVE   SHIFT+1-8 MINE   A AUTO   F FREE (RMB + WASD / Q E)   WHEEL ZOOM   V LAYERS   TAB NEXT   H HUB   F11 FULL   F2 HIDE",
-            0, a.dcPadOk ? -0.775f : -0.80f, 0.026f, white);
+        txt("1-9 CAMERAS   T B U P FOLLOW   I PLAYER CAMS   CTRL+1-8 SAVE   SHIFT+1-8 MINE   A AUTO   F FREE (RMB + WASD / Q E)   WHEEL ZOOM   V LAYERS   TAB NEXT   H HUB   F11 FULL   F2 HIDE",
+            0, a.dcPadOk ? -0.775f : -0.80f, 0.024f, white);
         if (a.dcPadOk)
             txt("CONTROLLER:  A NEXT MATCH   B HUB   X AUTO   Y FREE (STICKS, LB / RB)   D-PAD CAMERAS   TRIGGERS ZOOM   VIEW HIDE",
                 0, -0.825f, 0.026f, white);
@@ -15597,6 +19467,87 @@ static void desktopPost(App& a, int W, int H, float tx, float ty) {
     if (ao > 0 || vig > 0) a.gfx.darken(f.col, f.depth, W, H, f.fbo, 1.f / tx, 1.f / ty, 0.05f, 2000.f, ao, vig);
     if (useBloom(a)) a.gfx.bloom(f.col, W, H, f.fbo, g_fx.bloomThr, g_fx.bloomStr, keyed || a.mrView);
     glViewport(0, 0, W, H);
+}
+
+// PLAYER CAMS (1 the thrower's, 2 both players'; key I): in the lower corners, each player alone on their end's colour
+// as the VS screen's portraits, their name under them; the thrower's in the corner of their end (blue's left), one in
+// the selfie's corner up under the scoreboard. Only while a match is on (the VS and win screens have their own), and
+// the thrower's not over THROWER (the same picture). Rooms of three or four: BOTH is the thrower and whom it's at
+static void dcPlayerCams(App& a, const Pose& eye, int W, int H, float tx, float ty, float dt) {
+    const Game& g = a.game;
+    if (!a.dcPip || !a.watchIp || (g.match != MatchState::InProgress && g.match != MatchState::RoundSummary)) return;
+    int who[2] = {-1, -1};
+    const int thr = a.dcThr >= 0 && a.dcThr < g.np ? a.dcThr : 0;
+    if (a.dcPip == 1) { if (a.dcView != 13) who[thr == 0 ? 0 : 1] = thr; }
+    else if (g.np <= 2) { who[0] = 0; who[1] = 1; }
+    else {
+        const int at = a.dcThrAtWho >= 0 && a.dcThrAtWho < g.np && a.dcThrAtWho != thr ? a.dcThrAtWho : (thr + 1) % g.np;
+        who[0] = std::min(thr, at); who[1] = std::max(thr, at);
+    }
+    const int ih = H * 22 / 100, iw = ih * 4 / 3, m = std::max(8, H / 60);
+    struct Box { int p, x0, y0; };
+    Box box[2];
+    int n = 0;
+    for (int k = 0; k < 2; ++k) {
+        const int p = who[k];
+        if (p < 0 || p >= g.np || !a.viewInValid[p]) continue;
+        const bool right = k == 1;
+        bool top = false;
+#ifdef _WIN32
+        top = a.selfieOn && (a.selfieCorner & 2) && ((a.selfieCorner & 1) != 0) == right;   // (the selfie's corner)
+#endif
+        box[n++] = {p, right ? W - m - iw : m, top ? H * 84 / 100 - ih : H * (a.dcHelp ? 14 : 9) / 100};   // (over the help bar, F2)
+    }
+    if (!n) return;
+    const int keepEyes = a.dcEyesOf;
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    a.dcEyesOf = -1;   // (the players' eyes view: their body is in their own camera)
+    for (int i = 0; i < n; ++i) {
+        const int p = box[i].p;
+        const Pose e = dcPipPose(a, p, dt);
+        glViewport(box[i].x0, box[i].y0, iw, ih);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(box[i].x0, box[i].y0, iw, ih);
+        const float* pc = playerRGB(a, p);   // (their colour: their end's, or FOUR CORNERS' four)
+        glClearColor(0.07f * pc[0] + 0.005f, 0.07f * pc[1] + 0.005f, 0.07f * pc[2] + 0.005f, 1);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        const float hty = std::tan(deg2rad(44.f) * 0.5f), htx = hty * iw / ih;
+        a.gfx.beginEye(Mat4::viewFromPose(e), Mat4::projection(-std::atan(htx), std::atan(htx), std::atan(hty), -std::atan(hty), 0.05f, 200.f), e.p);
+        a.viewHead = e;
+        a.onlyPlayer = p;
+        drawWorld(a, 0);
+        drawWorld(a, 1);
+        a.onlyPlayer = -1;
+    }
+    a.dcEyesOf = keepEyes;
+    glViewport(0, 0, W, H);
+    a.gfx.beginEye(Mat4::viewFromPose(eye), Mat4::projection(-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty), 0.05f, 2000.f), eye.p);
+    a.viewHead = eye;
+    glDisable(GL_DEPTH_TEST);
+    for (int i = 0; i < n; ++i) {   // the frame in the player's colour, a dark bar and their name along its foot
+        const int p = box[i].p;
+        const float cx = ((box[i].x0 + iw * 0.5f) / W) * 2.f - 1.f, cy = ((box[i].y0 + ih * 0.5f) / H) * 2.f - 1.f;
+        const float ew = 2.f * iw / W * tx, eh = 2.f * ih / H * ty, t = 0.006f * ty;
+        const Vec3 c = eye.transform({cx * tx, cy * ty, -1.f});
+        const float* pc = playerRGB(a, p);
+        const float col[4] = {0.65f * pc[0] + 0.35f, 0.65f * pc[1] + 0.35f, 0.65f * pc[2] + 0.35f, 1};
+        const float bar[4] = {0.0f, 0.01f, 0.03f, 0.72f};
+        a.gfx.drawPanel(Mat4::fromPose({eye.q, c + eye.q.rotate({0, 0.5f * eh, 0.0005f})}, {ew + t, t, 1}), col);
+        a.gfx.drawPanel(Mat4::fromPose({eye.q, c + eye.q.rotate({0, -0.5f * eh, 0.0005f})}, {ew + t, t, 1}), col);
+        a.gfx.drawPanel(Mat4::fromPose({eye.q, c + eye.q.rotate({0.5f * ew, 0, 0.0005f})}, {t, eh + t, 1}), col);
+        a.gfx.drawPanel(Mat4::fromPose({eye.q, c + eye.q.rotate({-0.5f * ew, 0, 0.0005f})}, {t, eh + t, 1}), col);
+        const float barH = eh * 0.17f;
+        a.gfx.drawPanel(Mat4::fromPose({eye.q, c + eye.q.rotate({0, -0.5f * eh + 0.5f * barH, 0.0004f})}, {ew, barH, 1}), bar);
+        std::string nm = g.np == 4 ? std::string("PLAYER ") + char('1' + p) : std::string(sideName(a, p));   // (as the scoreboard)
+        if (a.watchRoom.isBot(p) || (p == 1 && a.watchRoom.bot)) nm = "BOT";
+        else if (const char* rn = a.watchRoom.nameOf(a.watchRoom.slot[p])) nm = rn;
+        for (char& ch : nm) ch = (char)std::toupper((unsigned char)ch);
+        const float fit = std::min(1.f, 12.f / float(std::max<size_t>(1, nm.size())));
+        a.gfx.drawText(nm, {eye.q, c + eye.q.rotate({0, -0.5f * eh + 0.5f * barH, 0.001f})}, barH * 0.62f * fit, col);
+    }
+    glEnable(GL_DEPTH_TEST);
 }
 
 static void desktopRender(App& a, const Pose& eye, int W, int H, float dt) {
@@ -15709,6 +19660,7 @@ static void desktopRender(App& a, const Pose& eye, int W, int H, float dt) {
         drawWorld(a, 1);
         a.dcCut = false;
         desktopPost(a, W, H, tx, ty);   // (GRAPHICS over the world, under the scores and names)
+        dcPlayerCams(a, eye, W, H, tx, ty, dt);
         desktopHud(a, eye, ty, tx);
         return;
     }
@@ -15827,9 +19779,10 @@ static void desktopFrame(App& a) {
         else snprintf(selfie, sizeof selfie, "%s, %s, %s%s%s", kCorner[a.selfieCorner & 3], kSize[a.selfieSize % 3], a.selfieRound ? "round" : "square",
                       ws.empty() ? "" : " - ", ws.c_str());
         const char* glass = a.dcGlass > 0.9f ? "normal" : a.dcGlass > 0.3f ? "faint (35%)" : "fainter (20%)";
-        snprintf(b, sizeof b, "Now: %s\nCamera: %s%s, layers: %s%s\nMy cameras: %s\nWin screen: %s, scoreboard: %s\nArena glass: %s\nDiscord status: %s\nSelfie: %s\nVersion: %s", w ? (w->name[0] ? w->name : "live match") : "the spectator hub",
+        snprintf(b, sizeof b, "Now: %s\nCamera: %s%s, layers: %s%s\nMy cameras: %s\nWin screen: %s, scoreboard: %s\nPlayer cams: %s\nArena glass: %s\nDiscord status: %s\nSelfie: %s\nVersion: %s", w ? (w->name[0] ? w->name : "live match") : "the spectator hub",
                  w ? dcViewName(a).c_str() : "the hub's", a.dcAuto ? " (auto)" : "", kDcLayerName[a.viewLayer & 3],
-                 a.viewLayer == 3 ? " (transparent)" : "", mine, kDcWinName[a.dcWinStyle % 3], kDcScoreName[a.dcScore % 3], glass, a.discordOn ? "on" : "off", selfie, kAppVersion);
+                 a.viewLayer == 3 ? " (transparent)" : "", mine, kDcWinName[a.dcWinStyle % 3], kDcScoreName[a.dcScore % 3],
+                 kDcPipName[a.dcPip % 3], glass, a.discordOn ? "on" : "off", selfie, kAppVersion);
         SetWindowTextA(a.dcStatus, b);
         for (int i = 0; i < 8; ++i)   // (my cameras' buttons: only the saved ones can be clicked)
             if (HWND c = GetDlgItem(a.dcPanel, DC_MYGO + i)) EnableWindow(c, i < (int)a.warps.size());
@@ -15946,6 +19899,10 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(argv[i], "--menu") && i + 1 < argc) view.menu = argv[++i];
         else if (!strcmp(argv[i], "--back")) view.mirrorBack = true;   // (--scene builder: SEE BACK)
+        else if (!strcmp(argv[i], "--mirrorlight")) view.mirrorDetail = 1;   // (the mirror's figure in its lighter triangles)
+        else if (!strcmp(argv[i], "--mirrorfull")) view.mirrorDetail = 0;    // (... at full detail)
+        else if (!strcmp(argv[i], "--showcaselight")) view.showcaseDetail = 1;   // (the title's figure's lower body lighter)
+        else if (!strcmp(argv[i], "--showcasefull")) view.showcaseDetail = 0;    // (... at full detail, as before)
         else if (!strcmp(argv[i], "--hover") && i + 1 < argc) view.hover = argv[++i];
         else if (!strcmp(argv[i], "--press") && i + 1 < argc) view.press.push_back(argv[++i]);   // (a button by its label)
         else if (!strcmp(argv[i], "--buttons") && i + 1 < argc) view.buttons = argv[++i];
@@ -15973,6 +19930,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--rig") && i + 1 < argc) view.rig = argv[++i];
         else if (!strcmp(argv[i], "--notwist")) view.noTwist = true;
         else if (!strcmp(argv[i], "--hitboxes")) view.hitboxes = true;
+        else if (!strcmp(argv[i], "--knuckles")) view.knuckles = true;
         else if (!strcmp(argv[i], "--ballfeel") && i + 1 < argc) view.ballFeel = argv[++i];
         else if (!strcmp(argv[i], "--punch") && i + 1 < argc) view.punchT = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--swish") && i + 3 < argc) {
@@ -15981,6 +19939,7 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(argv[i], "--armscale") && i + 1 < argc) view.armScale = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--armsup") && i + 1 < argc) view.armsUp = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--armsin") && i + 1 < argc) view.armsIn = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--dcshot") && i + 1 < argc) view.dcshot = argv[++i];
         else if (!strcmp(argv[i], "--dcview") && i + 1 < argc) view.dcview = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--glass") && i + 1 < argc) view.glass = (float)atof(argv[++i]);   // ARENA GLASS in the picture
@@ -15992,6 +19951,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--layer") && i + 1 < argc) view.layer = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--keycol") && i + 1 < argc) view.keyCol = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--nations") && i + 2 < argc) { view.nations[0] = argv[++i]; view.nations[1] = argv[++i]; }
+        else if (!strcmp(argv[i], "--ctlglb") && i + 1 < argc) g_ctlGlb = argv[++i];   // (a controller's models, for pictures)
+        else if (!strcmp(argv[i], "--ctlpose") && i + 2 < argc) {   // (the CONTROLLER gloves' trigger and grip, for pictures)
+            g_ctlPose[0] = (float)std::atof(argv[++i]);
+            g_ctlPose[1] = (float)std::atof(argv[++i]);
+        }
         else if (!strcmp(argv[i], "--opts") && i + 1 < argc) view.opts = argv[++i];
         else if (!strcmp(argv[i], "--looks") && i + 1 < argc) view.looks = argv[++i];   // --scene builder: MY LOOKS from this file
         else if (!strcmp(argv[i], "--record") && i + 2 < argc) { view.recordDir = argv[++i]; view.recordSeconds = (float)atof(argv[++i]); }
@@ -16042,6 +20006,8 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(argv[i], "--fresh")) view.fresh = true;
         else if (!strcmp(argv[i], "--gutter") && i + 1 < argc) view.gutter = std::max(0, std::min(3, atoi(argv[++i])));
+        else if (!strcmp(argv[i], "--pipcam") && i + 1 < argc) view.pipcam = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dchelp")) view.dcHelp = true;
         else if (!strcmp(argv[i], "--scoreboard") && i + 1 < argc) {
             const char* w = argv[++i];
             view.score = !strcmp(w, "corner") ? 1 : !strcmp(w, "jumbotron") ? 2 : !strcmp(w, "banner") ? 0 : std::max(0, atoi(w)) % 3;
@@ -16052,6 +20018,12 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(argv[i], "--swingdeg") && i + 1 < argc) view.swingDeg = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--swinghold") && i + 1 < argc) view.swingHold = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--headpitch") && i + 1 < argc) view.headPitch = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--headyaw") && i + 1 < argc) view.headYaw = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--pose") && i + 1 < argc) view.pose = argv[++i];
+        else if (!strcmp(argv[i], "--posewho") && i + 1 < argc) view.poseWho = atoi(argv[++i]) ? 1 : 0;
+        else if (!strcmp(argv[i], "--nohairbody")) g_noHairBody = true;
+        else if (!strcmp(argv[i], "--blink") && i + 1 < argc) view.blink = std::max(0.f, std::min(1.f, (float)atof(argv[++i])));   // (the lids held)
         else if (!strcmp(argv[i], "--look") && i + 1 < argc) view.look = argv[++i];
         else if (!strcmp(argv[i], "--motion") && i + 3 < argc) {   // MOTION LOG: FILE TAKE SECONDS
             view.motionFile = argv[++i];

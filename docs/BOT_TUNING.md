@@ -6,7 +6,8 @@ They started as estimates; recordings of real matches show what real players do,
 
 ## 1. Record
 
-On the headset (or PC): **MENU → MY STATS → RECORD MY MATCHES: ON**. Every match you play is then saved, from the
+On the headset (or PC), in developer mode (a file named `dev_mode` in the game's folder; from 0.3.28 the button is
+hidden without it): **MENU → MY STATS → RECORD MY MATCHES: ON**. Every match you play is then saved, from the
 3-2-1 to the end, in the game's folder: `recordings/match_YYYYMMDD_HHMMSS.par` (about 5 MB for 3 minutes; the newest
 20 are kept). Only your own movement is kept (with a bot opponent, its movement too); `app/src/record.h` has the
 file's layout. A tester who wants to help sends their files by hand (the privacy policy says how they are used).
@@ -60,3 +61,30 @@ The other way the bot meets real players: on the practice MATCH OPTIONS page, **
 follow the player (`Tunables::botAdapt`, `botMatch`): up 0.15 of a level each time the player scores against it, down
 each time it scores, between ROOKIE and UNBEATABLE, blending the levels' numbers in between (`botSkillAt`). It settles
 where both score about as often. The level is kept in `settings.cfg` (`botmatch`).
+
+## The shapes of its throws (0.3.28)
+
+SPEKKIOCT, 2026-12-01: the bots "do not hit the walls and do curve shots as often or frequently as humans do"; the
+owner: "way less frequency on the straight shots". At a person, each level throws this share of its balls curved or
+off a side wall (`BotSkill::shaped`): ROOKIE and AMATEUR 70 %, PRO and ALL-STAR 80 %, CHAMPION and UNBEATABLE 85 %
+(theirs from their own shapes' table, `botChooseIntent`: a tenth straight for a strike, under a sixth at you). A bank
+is aimed at the player's mirror in the wall and a curve out to the side, spun to bend back in; neither goes through
+AIM ASSIST, which had turned the lower levels' banks back into straight throws (before, none of their curves or banks
+scored). Bots throwing at bots throw as before, so matches of bots alone score as they did.
+
+Measured with `PA_SHAPE_MEASURE=4 build/tests/test_game.exe app/assets_open/arena.col` (each level at a bot of its own
+level and at a player standing still, 4 seeds x 2 minutes). Straight throws at a player standing still, before and
+after: ROOKIE 32 % -> 25 %, AMATEUR 47 % -> 33 %, PRO 32 % -> 22 %, ALL-STAR 100 % -> 21 %, CHAMPION and UNBEATABLE
+about 43 % -> 24 %. Points on that player in 8 minutes: ROOKIE 25 -> 37, AMATEUR 43 -> 46, PRO 34 -> 53 (their banks
+now land), ALL-STAR 154 -> 108 (banks take longer and give strikes too), CHAMPION 51 -> 52, UNBEATABLE 56 -> 60.
+
+Then the owner, the same day, after playing it: "i did see more banks and walls but i want more, ceiling lobs or floor
+bounces too". At a person each ball also has its shape (`botPrefKind`: off a wall 35 %, curved 35 %, off the floor
+15 %, a lob off the ceiling 15 %): the lower levels throw it, ALL-STAR's tries favour it (then any other shape, then
+straight), and the hunting levels' table has lobs (`HUNT_CEILING`, aimed at the player's mirror in the classic court's
+ceiling, 4 m up) and the floor as often as a curved bank. When the hunting levels' chosen shape finds no way through,
+they try a bank, a curve, the floor and a lob before a straight throw (the owner's match that day: 4 of the room
+bot's 18 throws curved, the rest straight; 15 of the 18 landed, 9 strikes and 6 hits). At a player standing still,
+over 4 seeds x 2 minutes: ALL-STAR 32 straight, 42 off a wall, 30 off the floor, 28 off the ceiling, 6 curved; PRO 19
+straight, 41 off a wall, 36 curved, 12 off the ceiling, 5 off the floor (a throw is counted under each way it went).
+Bots at bots: as before, no lobs.

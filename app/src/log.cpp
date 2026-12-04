@@ -31,7 +31,7 @@ void logOpenFile(const char* dir) {
 }
 
 void logWrite(int prio, const char* fmt, ...) {
-    char buf[1024];
+    char buf[2048];   // (THE LIVE HAND's LIVEHAND line, 26 joints, is ~1.7 KB: at 1024 it was cut after 16, 2026-12-02)
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
@@ -50,7 +50,7 @@ void logWrite(int prio, const char* fmt, ...) {
 #else
     localtime_r(&now, &t);
 #endif
-    char line[1100];
+    char line[2048 + 16];
     snprintf(line, sizeof line, "%02d:%02d:%02d %c %s\n", t.tm_hour, t.tm_min, t.tm_sec, tag, buf);
     if (!g_file) {
         if (g_early.size() < 64 * 1024) g_early += line;

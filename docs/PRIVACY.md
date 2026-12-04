@@ -1,6 +1,6 @@
 # Project Arena privacy policy
 
-_Last updated: 22 November 2026. Contact: vrsportsfan@gmail.com._
+_Last updated: 3 December 2026. Contact: vrsportsfan@gmail.com._
 
 Project Arena is a free, open-source VR game. This policy explains what the game and the community servers do with
 information about you.
@@ -24,7 +24,9 @@ The game keeps these in its own folder on your headset or PC (`%APPDATA%\Project
 - a private random player key (made once; it is what your statistics are kept under, below);
 - MATCH MY LEVEL's level for the practice bot (one number);
 - your TRAINING bests (from version 0.3.12: each lesson's best time and accuracy, which lessons you passed);
-- your match recordings, only if you turn them on (below).
+- your match recordings, only if you turn them on (below);
+- from version 0.3.28, only if you use them: the match you just played (REPLAYS), the matches you save
+  (MY REPLAYS), and with each clip you save, the part of the match it shows (see Replays, clips and score cards).
 
 They are not sent to us, except in a bug report you choose to send (below). Uninstalling the game removes them on
 Quest; on PC you can delete the folder.
@@ -37,13 +39,51 @@ In the WINDOW mode on Quest 3 / 3S the game asks for access to **spatial data**:
 room, used frame by frame on the headset to hide real things inside the court. It is not stored or sent anywhere,
 and you can refuse it (WINDOW then works without hiding them).
 
-## Match recordings (only when you turn them on)
+## Hand tracking round the controller (Quest, from version 0.3.28)
 
-**MENU → MY STATS → RECORD MY MATCHES** is off unless you turn it on. When it is on, the game saves each match you
-play, frame by frame, in its folder on your headset or PC: how **your own** head and hands moved, the balls, and the
-game's events (throws, hits, blocks, points). Another person's movement is never saved, only their ball; when you
-play the practice bot, its movement is saved too (it is not a person). The newest 20 recordings are kept and older
-ones are deleted; turning it off stops recording.
+When you hold the controllers, the game asks the headset's **hand tracking** where your fingers are on them, so
+your own hands in the game sit on the controller as yours really do. It is used frame by frame on the headset to draw
+your own hands, and nothing else: it is not stored, not kept in replays or clips, and not sent anywhere. Other
+players see your hands posed from your trigger and grip buttons only. If the headset doesn't sense your fingers
+(hand tracking turned off, or controllers that don't report it), your hands are posed from the buttons instead.
+
+## Replays, clips and score cards (from version 0.3.28, only when you use them)
+
+**REPLAYS** (MULTIPLAYER > REPLAYS) is off unless you turn it on. When it is on, your headset keeps the match you just
+played in a hosted room: how every player in it moved (head and hands), their names and avatar looks, the balls and
+the game's events (throws, hits, blocks, points), so you can watch it again on your own headset. It is erased when
+your next match starts, 5 minutes after the match ended, or when you leave the room or turn REPLAYS off. With
+**RECORD MY BOT PLAY** on, matches with a bot are kept too (practice included, never TRAINING). A replay never has
+anyone's voice, and never camera or room images.
+
+**MY REPLAYS:** SAVE THIS MATCH keeps that match in the game's folder on your headset until you delete it. Up to 5
+are kept; a new one takes the place of the oldest one you haven't starred.
+
+**Clips:** SAVE CLIP TO HEADSET makes a video of up to 30 seconds of a replay, with the game's own sounds (never voice
+or music), and puts it in your headset's gallery (on a PC, your Videos folder). With it the game keeps, in its own
+folder, the part of the match the clip shows, so MY REPLAYS can play it again; deleting the clip in MY REPLAYS removes
+both. **SAVE SCORE CARD** puts a picture of the last match's result in the gallery (on a PC, your Pictures folder):
+the players' names, the score, each player's match statistics, and the date and time. What you do with a clip or a
+score card afterwards is up to you; the game doesn't send them anywhere.
+
+**Other players' replays of you.** Each player in your hosted-room match who has REPLAYS on keeps the match on their
+own headset in the same way, and can save it and make clips of it: your movement, your avatar's look and your name,
+never your voice. Their clips and score cards show the players' names, as the game does.
+
+Nothing of replays, clips or score cards is sent to our server, and replays never leave the headset on their own.
+Uninstalling the game removes its folder (the kept and saved matches); clips and score cards in the gallery stay
+until you delete them there.
+
+## Match recordings (a developer option, off for players)
+
+Match recording is a tool for tuning the practice bot. From version 0.3.28 it is not in the game's menus and does not
+record unless the game is in developer mode (on our own test devices); before 0.3.28 it was **MENU → MY STATS →
+RECORD MY MATCHES**, off unless you turned it on, and if you had turned it on it now records no more. When it records,
+the game saves each match, frame by frame, in its folder on the device: how **your own** head and hands moved, the
+balls, and the game's events (throws, hits, blocks, points). Another person's movement is never saved, only their
+ball; with the practice bot, its movement is saved too (it is not a person). The newest 20 recordings are kept and
+older ones are deleted. Recordings made before 0.3.28 stay in the game's folder until you uninstall the game.
+(REPLAYS, above, are a separate feature.)
 
 Recordings never leave your device on their own. You can choose to send one to us (for example by email to
 vrsportsfan@gmail.com) to help make the practice bot play more like real people; we use it only for that and delete
@@ -90,7 +130,7 @@ The server keeps nothing of it, and nothing about who you muted is sent.
 When you play online or on your local network, other players in the same arena receive:
 - your player name and avatar look;
 - your head and hand positions;
-- game events.
+- game events;
 
 They can also hear your **voice** while you talk, if voice chat is on and you are in a room with them:
 - push-to-talk is the default;
@@ -239,7 +279,7 @@ would; on Quest it opens the store page or the GitHub page in the headset's brow
   within 14 days. So that restoring a copy can't bring back statistics you deleted, the server keeps a note that a
   deletion happened (only its time and the scrambled form of your key: no name, nothing else) for 30 days, and applies
   it again whenever it starts. What you earn after deleting is kept.
-- Voice and passthrough images are never stored.
+- Voice, passthrough images and hand tracking are never stored.
 - Data travels unencrypted between the game and the server (like most small game servers). It holds nothing secret:
   your player name and game statistics are public in the game anyway, and there are no passwords, emails or payments.
 - The full technical list (what, where, who, how long) is `docs/DATA_AND_SECURITY.md` in the game's open-source
@@ -248,7 +288,9 @@ would; on Quest it opens the store page or the GitHub page in the headset's brow
 ## Your choices
 
 - Delete your statistics any time: **MENU → MY STATS → DELETE MY STATS**.
-- Match recordings are off unless you turn them on (**MENU → MY STATS → RECORD MY MATCHES**), and stay on your device.
+- REPLAYS is off unless you turn it on (**MULTIPLAYER > REPLAYS**).
+- Match recordings are a developer option, off for players (before 0.3.28: **MENU → MY STATS → RECORD MY MATCHES**),
+  and stay on your device.
 - Ask us to delete anything else we hold about you (reports naming you, old statistics from a game you reinstalled):
   email vrsportsfan@gmail.com with your player name. We answer within 30 days.
 - Play offline or on your home network (**MULTIPLAYER → ONLINE: OFF**): then nothing reaches our server.

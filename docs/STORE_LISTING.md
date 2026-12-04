@@ -50,12 +50,33 @@ Submit for Review until the public launch (ROADMAP 4c).
   > - Voice chat: push-to-talk or open mic, with mutes for spectators, players or one person.
   > - Make it yours: body types, outfits and full sets made with the community, hair, headgear, masks, team colours and gauntlets.
   > - Play for your country: a team kit or your own outfit in your flag's colours, over 200 to choose from.
-- **NEXT DESCRIPTION CHANGE** (the owner, 2026-11-20, with the block above approved and live that day: "fix it in the
+- **NEXT DESCRIPTION CHANGE** (in the 0.3.27 block below; the owner, 2026-11-20, with the block above approved and live that day: "fix it in the
   next app submission that we make where we add something significantly different"): in the block above, the country
   line becomes the one below (MY OUTFIT takes the country's team colours, not its flag's: the Netherlands in orange).
   1,451 characters with it. Add to it anything that release adds, and count again:
   > - Play for your country: a team kit or your own outfit in your country's colours, over 200 to choose from.
   > - Career statistics in MY STATS. Delete them any time.
+  > - Free and open source: no ads, no accounts, no tracking.
+
+- **For 0.3.27: the whole description to paste** (2026-11-28, the owner: "update the app submission"; with the
+  waiting country line below, and 0.3.23-0.3.27's faces, builds, facial hair, SIDE COLOR and bots that move like
+  players; 1,481 characters, 1,497 if line breaks count two):
+  > Project Arena is a free VR court sport. Stand at your end of a neon glass court and throw your ball at your opponent: bank it off the walls, curve it with a flick of the wrist, punch their shots away with your gauntlets, and raise your shield while you hold a charged ball. It's a real workout: you'll be ducking, leaning and sidestepping from the first point.
+  >
+  > - Real throwing physics: your hand speed, spin and aim decide the shot.
+  > - The SQUARE: the classic 1-v-1 court, a timed match or rounds.
+  > - FIREBALL BLITZ: up to four players, bouncing fireballs, last one standing.
+  > - FOUR CORNERS: free-for-all, 2 v 2 or 3 v 1.
+  > - DIAMOND: the court rolled 45 degrees.
+  > - TRAINING: lessons with worldwide leaderboards.
+  > - Practice bots from ROOKIE to UNBEATABLE that move like players, even offline.
+  > - Online play: Quest and PC VR players meet in the same rooms, or play on your home Wi-Fi.
+  > - Spectate any live match from any angle. Friends can cheer from their phones.
+  > - SOUND STUDIO: vote on the community's sounds or play your own.
+  > - Voice chat: push-to-talk or open mic, with mutes for spectators, players or anyone.
+  > - Make it yours: faces, builds, facial hair, outfits and full sets made with the community, hair, headgear, masks, gauntlets and your own side colour.
+  > - Play for your country: a team kit or your own outfit in your country's colours, over 200 to choose from.
+  > - Career statistics in MY STATS; delete them any time.
   > - Free and open source: no ads, no accounts, no tracking.
 
 ## Categorization
@@ -75,6 +96,8 @@ Submit for Review until the public launch (ROADMAP 4c).
 - **Play area:** Standing and Roomscale (players step and lean to dodge; about 2 x 2 m; Roomscale ticked 2026-11-08)
 - **Comfort:** Moderate (play is stationary; the optional spectator mode flies smoothly with the thumbsticks)
 - **Supported controllers / input:** Touch controllers (no hand tracking yet)
+  (0.3.27 plays with hands too, and 0.3.28 reads the fingers round the controllers: for the owner, whether the
+  dashboard's input field should now say Touch controllers and hand tracking)
 - **Internet:** Not required (the dashboard offers only Required or Not required, 2026-11-08; the bots, TRAINING and home Wi-Fi play work offline, and the description says online play needs a connection)
 - **Subscription:** No
 - **Purchase-blocked devices:** Quest (Quest 1) blocked
@@ -134,6 +157,28 @@ If the dashboard asks for a short comfort note:
 If it asks about movement or play area: **Standing, room-scale, about 2 x 2 m**; locomotion: **none while playing**;
 spectating: **smooth (thumbsticks) and teleport-style cuts**; turning: **snap (default), smooth optional**.
 
+- **For 0.3.28: the whole description to paste** (2026-12-03, for the owner's OK; the 0.3.27 block with REPLAYS
+  added, TEAM LOGO and EYE COLOR in, the voice line shorter to make room; 1,477 characters, 1,494 if line breaks count
+  two, of Meta's 1,500):
+  > Project Arena is a free VR court sport. Stand at your end of a neon glass court and throw your ball at your opponent: bank it off the walls, curve it with a flick of the wrist, punch their shots away with your gauntlets, and raise your shield while you hold a charged ball. It's a real workout: you'll be ducking, leaning and sidestepping from the first point.
+  >
+  > - Real throwing physics: your hand speed, spin and aim decide the shot.
+  > - The SQUARE: the classic 1-v-1 court, a timed match or rounds.
+  > - FIREBALL BLITZ: up to four players, bouncing fireballs, last one standing.
+  > - FOUR CORNERS: free-for-all, 2 v 2 or 3 v 1.
+  > - DIAMOND: the court rolled 45 degrees.
+  > - TRAINING: lessons with worldwide leaderboards.
+  > - Practice bots from ROOKIE to UNBEATABLE that move like players, even offline.
+  > - Online play: Quest and PC VR players meet in the same rooms, or play on your home Wi-Fi.
+  > - Spectate any live match from any angle. Friends can cheer from their phones.
+  > - REPLAYS: watch your last match again and save clips to your headset.
+  > - SOUND STUDIO: vote on the community's sounds or play your own.
+  > - Voice chat: push-to-talk or open mic, with mutes.
+  > - Make it yours: faces, builds, eye colours, outfits and full sets made with the community, hair, headgear, masks and gauntlets.
+  > - Play for your country or team: a kit in its colours, over 200 countries and 30 teams.
+  > - Career statistics in MY STATS; delete them any time.
+  > - Free and open source: no ads, no accounts, no tracking.
+
 ## Content rating (IARC questionnaire)
 
 - **Country of origin:** United States. **Developer contact email:** vrsportsfan@gmail.com. **Certificate:** create new.
@@ -177,9 +222,18 @@ and wording, which Meta changes from time to time:
 - **Diagnostics:** bug reports and player reports with the game's recent log, **only when the user sends one**.
   From 0.3.11: the game's version number is sent at each connection and written in the server's log next to the
   player name (to see who needs an update).
+  0.3.28: REPLAYS, MY REPLAYS, clips and score cards stay on the headset (the game's folder, and the gallery for the
+  clips and score cards the player saves); nothing is sent to us. Other players' movement, names and looks are kept on
+  a player's own headset only while REPLAYS is on; clips show the players' names, never voice. If the
+  dashboard asks about **user-generated content**: the clips and score cards are made by the player, saved on their own
+  device, never uploaded by the game.
+- **Hand tracking** (0.3.28; `com.oculus.permission.HAND_TRACKING`, the controller data source only): the fingers'
+  positions round the controller, used frame by frame on the headset to draw the player's own hands. Not stored, not
+  in replays or clips, not sent (others see the hands posed from the trigger and grip). If the dashboard asks whether
+  the app uses hand tracking or body data: yes, on the device only; not collected, not shared.
 - **Network:** IP addresses are processed to connect players and are kept only inside reports and the ban list.
 - **Not collected:** name, email, location, contacts, photos, payment, health, fitness or body data; passthrough
-  camera images and room depth stay on the headset.
+  camera images, room depth and hand tracking stay on the headset.
 - **Purpose:** app functionality (online play, statistics shown in the game), safety (reports, bans, abuse checks).
   **Not** advertising, analytics or sale; nothing is shared with third parties.
 - **Deletion:** in the app (MY STATS > DELETE MY STATS) and by email (vrsportsfan@gmail.com).
@@ -227,7 +281,7 @@ asks for a description of our own tool:
 Project Arena is free and has no account or login, so no test credentials are needed.
 
 Everything can be tested on one headset:
-- Title page > PLAY PRACTICE: a match against the bot (ROOKIE to UNBEATABLE). Works offline. In the match options, the EXPERIMENTAL rooms (DIAMOND, FOUR CORNERS, FIREBALL BLITZ) can be played against bots too.
+- Title page > PLAY PRACTICE: a match against the bot (ROOKIE to UNBEATABLE). Works offline. In the match options, the other rooms (DIAMOND, FOUR CORNERS, FIREBALL BLITZ) can be played against bots too.
 - TRAINING: throwing, blocking and dodging lessons. Results go to the online leaderboards when connected.
 - MULTIPLAYER: our community server. Host a room alone and the bot plays you; a second headset (Quest or PC VR) can join from the games list.
 - Voice chat is push-to-talk by default; the microphone permission is asked for it.
@@ -237,6 +291,14 @@ Everything can be tested on one headset:
 
 Play is standing or roomscale: you dodge with your body, so clear about 2 x 2 m. Contact: vrsportsfan@gmail.com
 ```
+
+- **0.3.27 (2026-11-28):** the Build tab takes 0.3.27 (versionCode 34) from ALPHA with "Change current build"; the
+  same two permissions (USE_SCENE, RECORD_AUDIO: the justifications above unchanged); 0.3.27 collects nothing new
+  (SOUNDS and SEE BACK are settings on the headset; the body tracking test was taken out before release).
+
+- **Submission v3 (2026-11-28, updated by the owner):** the 0.3.27 description and build, and five screenshots from
+  build/store_art/upload_0.3.27 (the SQUARE rally, the charged ball, the FIST BUMP kept from the 11-19 set, the
+  builder's FACE 6 with SHORT BEARD, the CHERRY POODLE SKIRT).
 
 ## Builds (not in the draft)
 

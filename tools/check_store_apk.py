@@ -51,6 +51,16 @@ def main():
     with zipfile.ZipFile(apk) as z:
         meta = 'lib/arm64-v8a/libovrplatformloader.so' in z.namelist()
         libs = sorted(n for n in z.namelist() if n.startswith('lib/'))
+        if release:   # (0.3.28's slimmer assets, all of them: a packing step that failed had shipped the raw ones; review 12-03)
+            mdl = [n for n in z.namelist() if n.startswith('assets/') and n.endswith('.mdl')]
+            tex = [n for n in z.namelist() if n.startswith('assets/tex/') and n.endswith('.tex')]
+            wav = [n for n in z.namelist() if n.startswith('assets/') and n.lower().endswith('.wav')]
+            slim = sum(z.open(n).read(4) == b'SMDQ' for n in mdl)
+            astc = sum(z.open(n).read(4) == b'STXA' for n in tex)
+            adpcm = sum(z.open(n).read(22)[20:22] == b'\x11\x00' for n in wav)   # (its fmt chunk's format: 0x11, IMA ADPCM)
+            need(mdl and slim == len(mdl), 'the models slim (SMDQ): %d of %d' % (slim, len(mdl)))
+            need(tex and astc >= len(tex) // 2, 'the textures as ASTC (STXA; a few stay raw): %d of %d' % (astc, len(tex)))
+            need(wav and adpcm >= len(wav) // 2, 'the sounds as IMA ADPCM: %d of %d' % (adpcm, len(wav)))
     extra = [n for n in libs if n.rsplit('/', 1)[-1] not in ('libprojectarena.so', 'libopenxr_loader.so', 'libovrplatformloader.so')]
     need(not extra, "only the game's own native libraries: %s" % (', '.join(extra) if extra else 'yes'))
     if '--store' in sys.argv:

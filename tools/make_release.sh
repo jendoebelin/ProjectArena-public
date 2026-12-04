@@ -20,6 +20,32 @@ GHKS="${PROJECTARENA_GITHUB_KEYSTORE:-$HOME/projectarena-github.jks}"
 BT="${ANDROID_HOME:-/c/Android/sdk}/build-tools/34.0.0"
 APK="$ROOT/build/ProjectArena-release-open.apk"              # GitHub / SideQuest: no entitlement check
 STOREAPK="$ROOT/build/ProjectArena-release-open-store.apk"    # the Meta store: with it
+# (review, 2026-12-03:) a release is never built with a developer's switches left on (raw textures: PICO's emulator; a
+# wrong app ID: the store's failure page), never with the game saying another version than its manifest, and never
+# over a version already released (the version not raised: its GitHub files there, SHA256SUMS last of all; again on
+# purpose: PA_RELEASE_AGAIN=1)
+unset PA_RAW_TEXTURES PROJECTARENA_STORE_FAILTEST
+CODEVER=$(sed -n 's/^static const char\* kAppVersion = "\([^"]*\)".*/\1/p' "$ROOT/app/src/main.cpp")
+if [ "$CODEVER" != "$VER" ]; then
+  echo "the manifest says $VER but the game says ${CODEVER:-nothing} (kAppVersion, app/src/main.cpp): raise both" >&2; exit 1
+fi
+# (only the runs that rewrite the GitHub files: a store-only run, and PICO's runs that add to the folder, still go)
+if { [ "$WHAT" = all ] || [ "$WHAT" = --github-only ]; } && [ -f "$OUT/SHA256SUMS.txt" ] && [ "${PA_RELEASE_AGAIN:-}" != 1 ]; then
+  echo "$VER's GitHub files were made already ($OUT): raise the version (AndroidManifest.xml and kAppVersion)," >&2
+  echo "or, to make $VER again on purpose, PA_RELEASE_AGAIN=1" >&2; exit 1
+fi
+# the signers (the same check): the GitHub copy by the anonymous GitHub key (its certificate, public in every GitHub
+# APK), the store's by yours: never the GitHub key, nor the debug key
+GITHUB_CERT=01dbffee575e06c3676435ad1dad6c49abbf5544844cb76628289a3d094b1477
+certOf() { "$BT/apksigner.bat" verify --print-certs "$1" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1; }
+checkSigner() {   # (file, github|store)
+  local c dn
+  c=$(certOf "$1"); dn=$("$BT/apksigner.bat" verify --print-certs "$1" | sed -n 's/.*certificate DN: //p' | head -1)
+  if [ "$2" = github ] && [ "$c" != "$GITHUB_CERT" ]; then echo "$1 is not signed by the GitHub key" >&2; exit 1; fi
+  if [ "$2" = store ] && { [ -z "$c" ] || [ "$c" = "$GITHUB_CERT" ] || [[ "$dn" == *"Android Debug"* ]]; }; then
+    echo "$1 is not signed by your release key" >&2; exit 1
+  fi
+}
 
 if [ "$WHAT" != --github-only ]; then   # your key
   export PROJECTARENA_KEYSTORE="${PROJECTARENA_KEYSTORE:-$HOME/projectarena-release.jks}"
@@ -51,6 +77,7 @@ if [ "$WHAT" = --store-only ]; then
   mkdir -p "$OUT"
   cp "$STOREAPK" "$OUT/ProjectArena-$VER-store.apk"
   "$BT/apksigner.bat" verify --print-certs "$OUT/ProjectArena-$VER-store.apk" | grep -i "certificate DN"
+  checkSigner "$OUT/ProjectArena-$VER-store.apk" store
   echo "store APK: $OUT/ProjectArena-$VER-store.apk (upload it in the Meta dashboard; not for GitHub)"
   exit 0
 fi
@@ -68,6 +95,8 @@ else
     --ks-key-alias projectarena-github --out "$OUT/ProjectArena-$VER.apk" "$ROOT/build/release-open/aligned.apk"
 fi
 "$BT/apksigner.bat" verify --print-certs "$OUT/ProjectArena-$VER.apk" | grep -i "certificate DN"
+checkSigner "$OUT/ProjectArena-$VER.apk" github
+if [ "$WHAT" = all ]; then checkSigner "$OUT/ProjectArena-$VER-store.apk" store; fi
 cp "$ROOT/docs/INSTALL.md" "$OUT/INSTALL.md"
 [ -f "$ROOT/docs/RELEASE_NOTES_v$VER.md" ] && cp "$ROOT/docs/RELEASE_NOTES_v$VER.md" "$OUT/RELEASE_NOTES.md"
 cp "$ROOT/docs/PC_README.txt" "$OUT/README-PC.txt"
@@ -83,5 +112,6 @@ rm -rf "$ROOT/build/pc/ProjectArena/streaming" && cp -r "$ROOT/streaming" "$ROOT
   "Compress-Archive -Path ProjectArena -DestinationPath '$(cygpath -w "$OUT")\ProjectArena-$VER-PC.zip'")
 # the streaming kit (OBS backgrounds and guide) as its own download, as in every release since 0.3.8
 powershell.exe -NoProfile -Command "Compress-Archive -Path '$(cygpath -w "$ROOT/streaming")' -DestinationPath '$(cygpath -w "$OUT")\ProjectArena-$VER-streaming-kit.zip' -Force"
-(cd "$OUT" && sha256sum ProjectArena-$VER.apk ProjectArena-$VER-PC.zip README-PC.txt README-Quest.txt > SHA256SUMS.txt)
+# (the streaming kit too: a download like the others; review 2026-12-03)
+(cd "$OUT" && sha256sum ProjectArena-$VER.apk ProjectArena-$VER-PC.zip ProjectArena-$VER-streaming-kit.zip README-PC.txt README-Quest.txt > SHA256SUMS.txt)
 echo "release folder: $OUT  (GitHub: ProjectArena-$VER.apk$([ "$WHAT" = all ] && echo "; Meta upload: ProjectArena-$VER-store.apk"))"

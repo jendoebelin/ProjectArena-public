@@ -4,6 +4,9 @@
 #include "../src/game.h"
 #include "../src/avatar.h"
 #include "../src/record.h"
+#include "../src/net.h"   // (RoomInfo: REPLAYS, roomKeep)
+#include "../src/clip.h"
+#include "../src/icons.h"
 #include "../src/training.h"
 #include "../src/controls.h"
 #include "../src/flight_sound.h"
@@ -291,6 +294,14 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
             avatar::sanitize(fs);
             CHECK(std::memcmp(&fs, &fh, sizeof fh) == 0 && avatar::fromText(avatar::toText(fh), ft) && std::memcmp(&ft, &fh, sizeof fh) == 0,
                   "FACIAL HAIR: sanitize (network) and avatar.cfg keep it");
+            {   // (VISOR TINT's bit 6: MY NAME IN CLIPS: HIDDEN from a test build of 0.3.28, taken out before it shipped.
+                // Dropped from a look sent on, so an older game never reads it as a tint)
+                AvatarDesc hid = fh;
+                hid.visorTint = (uint8_t)(hid.visorTint | 0x40);
+                avatar::sanitize(hid);
+                CHECK(std::memcmp(&hid, &fh, sizeof fh) == 0 && (hid.visorTint & 0x40) == 0,
+                      "a 0.3.28 test build's MY NAME IN CLIPS bit dropped by sanitize (network); the tint, face and beard as they were");
+            }
             AvatarDesc bad;
             avatar::set(bad, avatar::F_VISORTINT, 1);
             bad.visorTint = (uint8_t)(bad.visorTint | (7 << avatar::kFacialHairShift));   // (style 7: none such)
@@ -372,8 +383,8 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         CHECK(avatar::nationOf(d) == big && avatar::gauntletOf(d) == 0 && avatar::faceOf(d) == 1, "a country above 31 uses the gauntlet's spare bits");
         AvatarDesc c;
         CHECK(avatar::fromText(avatar::toText(d), c) && avatar::nationOf(c) == big, "avatar.cfg keeps the country");
-        {   // the builder's COUNTRY order (0.3.23): your most chosen first, then A-Z ("THE " left out)
-            const int N = avatar::nationCount();
+        {   // the builder's COUNTRY order (0.3.23): your most chosen first, then A-Z ("THE " left out); the countries only
+            const int N = std::min(avatar::nationCount(), avatar::kFirstTeam - 1);   // (TEAM LOGO's teams: their own list)
             auto name = [](int n) { const char* s = avatar::nation(n)->name; return std::strncmp(s, "THE ", 4) == 0 ? s + 4 : s; };
             std::vector<int> o = avatar::nationOrder(nullptr);
             std::vector<bool> seen(N + 1, false);
@@ -399,6 +410,19 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
                 const int at = (int)(std::find(o.begin(), o.end(), glx) - o.begin());
                 CHECK(at > 0 && at + 1 < N && std::strcmp(name(o[at - 1]), "GALAXY") < 0 && std::strcmp(name(o[at + 1]), "GALAXY") > 0,
                       "COUNTRY: THE GALAXY sorted under G");
+            }
+            {   // TEAM LOGO (0.3.28): the teams apart, every one once, A-Z without "THE "; a country never in it
+                const std::vector<int> t = avatar::nationOrder(nullptr, true);
+                bool teams = (int)t.size() == avatar::nationCount() - (avatar::kFirstTeam - 1), tAz = true;
+                for (int i = 0; i < (int)t.size(); ++i) {
+                    if (!avatar::isTeam(t[i])) teams = false;
+                    if (i && std::strcmp(name(t[i - 1]), name(t[i])) > 0) tAz = false;
+                }
+                CHECK(teams && tAz && t.size() >= 28, "TEAM LOGO: the teams, apart from the countries, A-Z");
+                AvatarDesc tl = avatar::preset(2), tb;
+                avatar::setNation(tl, t[0]);
+                CHECK(avatar::fromText(avatar::toText(tl), tb) && avatar::nationOf(tb) == t[0] && avatar::nation(t[0]),
+                      "a team keeps as a country does (avatar.cfg)");
             }
             AvatarDesc look = avatar::preset(3), back;   // MY LOOKS: a slot is avatar.cfg's lines (looks.cfg)
             avatar::setNation(look, std::min(45, N));
@@ -575,11 +599,33 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         };
         bool under = true;
         for (int g = 0; g < avatar::fieldCount(avatar::F_HEADGEAR); ++g)
-            if (hairParts(6, g) != "av_hair_6_m ") under = false;
-        CHECK(under, "the chosen hair is drawn under every headgear (the game tucks it in), the cap too");
+            if (hairParts(6, g) != (g == avatar::kGearScarab ? "av_gear_11a_m " : g == avatar::kGearHoplite ? "av_gear_12a_m av_hair_6_m " : "av_hair_6_m ")) under = false;   // (the HOPLITE HELM's horsehair swings as hair)   // (SCARAB: a whole head, no hair; its antennae swing as hair)
+        CHECK(under, "the chosen hair is drawn under every headgear (the game tucks it in), the cap too; none under SCARAB's head");
         CHECK(hairParts(3, 2) == "av_hair_3_m av_hair_3t_m ", "a ponytail under a helmet keeps its tail");
+        CHECK(hairParts(3, avatar::kGearHoplite) == "av_gear_12a_m av_hair_3_m ", "PONYTAIL: no tail under the HOPLITE HELM (its tassel hangs there)");
+        {   // HIGH PIGTAILS: their tails hidden under the helmets closed round the sides, kept under open headgear
+            bool ok = true;
+            for (int g = 0; g < avatar::fieldCount(avatar::F_HEADGEAR); ++g) {
+                if (g == avatar::kGearScarab) continue;
+                const bool closed = g == 1 || g == 2 || g == 3 || g == 4 || g == 7 || g == 8 || g == 12;
+                const std::string plume = g == avatar::kGearHoplite ? "av_gear_12a_m " : "";
+                ok &= hairParts(9, g) == plume + (closed ? "av_hair_9_m " : "av_hair_9_m av_hair_9t_m ");
+            }
+            CHECK(ok, "HIGH PIGTAILS: no tails under GRID, RACER, HOOD, CREST, HORNED, VECTOR or HOPLITE; tails under the rest");
+        }
+        {   // DREADLOCKS: none of them under those helmets (the owner's screenshot, 2026-11-30: kept inside, their free ends
+            // swung out over the back in broken pieces), all of them under open headgear
+            bool ok = true;
+            for (int g = 0; g < avatar::fieldCount(avatar::F_HEADGEAR); ++g) {
+                if (g == avatar::kGearScarab) continue;
+                const bool closed = g == 1 || g == 2 || g == 3 || g == 4 || g == 7 || g == 8 || g == 12;
+                const std::string plume = g == avatar::kGearHoplite ? "av_gear_12a_m " : "";
+                ok &= hairParts(10, g) == plume + (closed ? "" : "av_hair_10_m ");
+            }
+            CHECK(ok, "DREADLOCKS: none under GRID, RACER, HOOD, CREST, HORNED, VECTOR or HOPLITE; all of them under the rest");
+        }
         CHECK(hairParts(7, 0) == "av_hair_7_m av_hair_7t_m ", "the top knot's loose ends are a part of their own");
-        CHECK(hairParts(9, 2) == "av_hair_9_m av_hair_9t_m ", "the high pigtails' tails are a part of their own, under a helmet too");
+        CHECK(hairParts(9, 6) == "av_hair_9_m av_hair_9t_m ", "the high pigtails' tails are a part of their own, under the cap too");
         CHECK(hairParts(10, 0) == "av_hair_10_m ", "the dreadlocks are one part (their locs swing by region)");
         CHECK(hairParts(0, 1).empty(), "no hair: nothing drawn under the helmet");
         bool tails = true;
@@ -642,6 +688,29 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
                     own &= n == 1 && plain == 0;
                 }
             CHECK(own, "PELURU TUXEDO: every LOWER BODY its own, kept inside the coat (both bodies; NONE as ever)");
+            bool open = true;   // (the HOPLITE SKIRT: the coat without its skirt, the strips as ever; in a country's too)
+            for (int body = 0; body < 2; ++body)
+                for (int nat = 0; nat < 2; ++nat) {
+                    AvatarDesc d;
+                    d.suit = avatar::kSuitTuxedo;
+                    d.lower = avatar::kLowerHoplite;
+                    d.body = (uint8_t)body;
+                    if (nat) { avatar::setNation(d, 1); avatar::setOwnKit(d, true); }
+                    avatar::sanitize(d);
+                    std::vector<avatar::PartDraw> list;
+                    avatar::drawList(avatar::solveRig(in, d), in, d, list);
+                    char top[24], skirt[24];
+                    std::snprintf(top, sizeof top, "av_top_17s_%c", body ? 'f' : 'm');
+                    std::snprintf(skirt, sizeof skirt, nat ? "av_bottom_7c_%c" : "av_bottom_7_%c", body ? 'f' : 'm');
+                    int t = 0, k = 0, coat = 0;
+                    for (const avatar::PartDraw& p : list) {
+                        t += !std::strcmp(p.model, top);
+                        k += !std::strcmp(p.model, skirt);
+                        coat += !std::strncmp(p.model, "av_top_17_", 10);
+                    }
+                    open &= t == 1 && k == 1 && coat == 0;
+                }
+            CHECK(open, "PELURU TUXEDO with the HOPLITE SKIRT: the coat without its skirt, the strips as ever (both bodies, a country's too)");
         }
         {   // RONIN KABUTO (PR #27, 0.3.22): headgear 9, a helmet drawn on the head like the others, on both bodies
             bool drawn = true;
@@ -662,7 +731,7 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         {   // PELURU (PR #30, 0.3.22): SUIT 17 TUXEDO and 18 LAYERED DRESS, HEADGEAR 10 SOMBRERO, MASK 6 SUGAR SKULL
             CHECK(avatar::fieldCount(avatar::F_SUIT) >= 19 && !std::strcmp(avatar::optionName(avatar::F_SUIT, 17), "PELURU TUXEDO") &&
                       !std::strcmp(avatar::optionName(avatar::F_SUIT, 18), "PELURU LAYERED DRESS") &&
-                      avatar::fieldCount(avatar::F_HEADGEAR) == 11 && !std::strcmp(avatar::optionName(avatar::F_HEADGEAR, 10), "SOMBRERO") &&
+                      avatar::fieldCount(avatar::F_HEADGEAR) >= 11 && !std::strcmp(avatar::optionName(avatar::F_HEADGEAR, 10), "SOMBRERO") &&
                       avatar::fieldCount(avatar::F_MASK) == 7 && !std::strcmp(avatar::optionName(avatar::F_MASK, 6), "SUGAR SKULL"),
                   "PELURU: suits 17 and 18, headgear 10 SOMBRERO, mask 6 SUGAR SKULL (games before 0.3.22: GRID RUNNER, NONE, NONE)");
             auto has = [](const std::vector<avatar::PartDraw>& list, const char* prefix, uint8_t flags = 0) {
@@ -711,7 +780,7 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         }
         {   // 0.3.27: SUIT 19 DRAGON SILK QIPAO, 20 CHERRY POODLE SKIRT (the owner's outfit kits): dresses, their skirts in the
             // LOWER BODY's place; the poodle skirt sways (its .swish), the fitted qipao doesn't; older versions: GRID RUNNER
-            bool ok = avatar::fieldCount(avatar::F_SUIT) == 21 && !std::strcmp(avatar::optionName(avatar::F_SUIT, 19), "DRAGON SILK QIPAO") &&
+            bool ok = avatar::fieldCount(avatar::F_SUIT) >= 21 && !std::strcmp(avatar::optionName(avatar::F_SUIT, 19), "DRAGON SILK QIPAO") &&
                       !std::strcmp(avatar::optionName(avatar::F_SUIT, 20), "CHERRY POODLE SKIRT");
             for (int body = 0; body < 2; ++body)
                 for (int suit : {19, 20}) {
@@ -761,15 +830,62 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         {   // the full sets as presets (the owner, 2026-11-19), after the fourteen there were (bots and pictures use those)
             struct Set { const char* name; int suit, headgear, mask; };
             const Set sets[] = {{"RONIN", 16, 9, 4}, {"PELURU TUXEDO", 17, 10, 6}, {"PELURU DRESS", 18, 10, 6},
-                                {"VECTOR", 14, 8, 0}, {"NIGHTFORGE", 15, 7, 0}};
-            bool ok = avatar::presetCount() == 19 && !std::strcmp(avatar::presetName(13), "TRAINING KIT");
-            for (int i = 0; i < 5; ++i) {
+                                {"VECTOR", 14, 8, 0}, {"NIGHTFORGE", 15, 7, 0}, {"HOPLITE", 24, 12, 0}};
+            bool ok = avatar::presetCount() == 20 && !std::strcmp(avatar::presetName(13), "TRAINING KIT");
+            for (int i = 0; i < 6; ++i) {
                 AvatarDesc d = avatar::preset(14 + i), c = d;
                 avatar::sanitize(c);
                 ok &= !std::strcmp(avatar::presetName(14 + i), sets[i].name) && d.suit == sets[i].suit &&
                       d.headgear == sets[i].headgear && d.mask == sets[i].mask && std::memcmp(&c, &d, sizeof d) == 0;
             }
-            CHECK(ok, "the full sets are presets: RONIN, PELURU TUXEDO, PELURU DRESS, VECTOR, NIGHTFORGE (each its own pieces)");
+            CHECK(ok, "the full sets are presets: RONIN, PELURU TUXEDO, PELURU DRESS, VECTOR, NIGHTFORGE, HOPLITE (each its own pieces)");
+        }
+        {   // PR #32: the HOPLITE set, under the numbers after 0.3.28's machines; its strips a LOWER BODY of their own (7), which
+            // sways (3) under any suit; the cloak sways apart (capeKind 4); the helm's horsehair swings as hair does
+            bool ok = avatar::fieldCount(avatar::F_SUIT) >= 25 && !std::strcmp(avatar::optionName(avatar::F_SUIT, 23), "HOPLITE CUIRASS") &&
+                      !std::strcmp(avatar::optionName(avatar::F_SUIT, 24), "HOPLITE CLOAK") &&
+                      avatar::fieldCount(avatar::F_HEADGEAR) >= 13 && !std::strcmp(avatar::optionName(avatar::F_HEADGEAR, 12), "HOPLITE HELM") &&
+                      avatar::fieldCount(avatar::F_LOWER) >= 8 && !std::strcmp(avatar::optionName(avatar::F_LOWER, 7), "HOPLITE SKIRT");
+            for (int body = 0; body < 2; ++body)
+                for (int suit : {0, avatar::kSuitHoplite, avatar::kSuitHopliteCloak}) {
+                    AvatarDesc d = avatar::preset(0);
+                    d.body = (uint8_t)body; d.suit = (uint8_t)suit; d.headgear = (uint8_t)avatar::kGearHoplite;
+                    d.lower = (uint8_t)avatar::kLowerHoplite;
+                    ok &= avatar::swishKind(d) == 3 && avatar::capeKind(d) == (suit == avatar::kSuitHopliteCloak ? 4 : -1) &&
+                          !avatar::machineHead(d);
+                    d.lower = 1;
+                    ok &= avatar::swishKind(d) == -1;
+                    std::vector<avatar::PartDraw> list;
+                    avatar::drawList(avatar::solveRig(in, d), in, d, list);
+                    char bottom[24], plume[24];
+                    std::snprintf(bottom, sizeof bottom, "av_bottom_1_%c", body ? 'f' : 'm');
+                    std::snprintf(plume, sizeof plume, "av_gear_12a_%c", body ? 'f' : 'm');
+                    int nb = 0, nh = 0;
+                    for (const avatar::PartDraw& p : list) { nb += !std::strcmp(p.model, bottom); nh += !std::strcmp(p.model, plume) && (p.flags & avatar::PART_HAIR); }
+                    ok &= nb == 1 && nh == 1;
+                }
+            CHECK(ok, "the HOPLITE set: SUIT 23, 24, HEADGEAR 12, LOWER BODY 7 HOPLITE SKIRT (it sways under any suit), the cloak's own swing, the horsehair as hair");
+            // with a country: its flag versions (tools/import_hoplite.py), the suits under MY OUTFIT, the skirt and the
+            // helm under either kit; with none, as made
+            auto parts = [&](bool country, bool mine) {
+                AvatarDesc d;
+                d.suit = (uint8_t)avatar::kSuitHopliteCloak; d.body = 1;
+                d.lower = (uint8_t)avatar::kLowerHoplite; d.headgear = (uint8_t)avatar::kGearHoplite;
+                if (country) avatar::set(d, avatar::F_NATION, 7);
+                if (mine) d.pattern = (uint8_t)(d.pattern | avatar::kOwnKitBit);
+                avatar::sanitize(d);
+                std::vector<avatar::PartDraw> list;
+                avatar::drawList(avatar::solveRig(in, d), in, d, list);
+                std::string names;
+                for (const avatar::PartDraw& p : list)
+                    if (!std::strncmp(p.model, "av_top_", 7) || !std::strncmp(p.model, "av_bottom_", 10) || !std::strncmp(p.model, "av_gear_", 8))
+                        names += std::string(p.model) + " ";
+                return names;
+            };
+            CHECK(parts(false, false) == "av_top_24_f av_bottom_7_f av_gear_12_f av_gear_12a_f " &&
+                  parts(true, true) == "av_top_24c_f av_bottom_7c_f av_gear_12c_f av_gear_12ac_f " &&
+                  parts(true, false) == "av_top_1_f av_bottom_7c_f av_gear_12c_f av_gear_12ac_f ",
+                  "the HOPLITE set in a country's colours: the suits under MY OUTFIT, the skirt and the helm under either kit");
         }
     }
     {
@@ -821,7 +937,8 @@ static PlayerInput standingAt(const Game& g, int p, float z) {   // standing() m
 // points: the bot hit by the attacker's throws; rebounds: by a ball it had just blocked itself, bouncing back into it
 // (the game counts that as the attacker's point; since 2026-10-27 only after the self-hit grace, as after a throw)
 struct Attack { int throws = 0, points = 0, rebounds = 0, botPoints = 0, strikes = 0, blocks = 0, knuckles = 0; double slowest = 0; };
-static Attack attackBot(Game& g, int wanted, float hz, uint32_t seed, rec::Recorder* recorder = nullptr) {
+static Attack attackBot(Game& g, int wanted, float hz, uint32_t seed, rec::Recorder* recorder = nullptr,
+                        const std::function<void()>& after = nullptr) {
     Attack a;
     auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return (seed & 0xFFFF) / 65535.f; };
     PlayerInput in[2] = {standing(g, 0), {}};
@@ -834,6 +951,7 @@ static Attack attackBot(Game& g, int wanted, float hz, uint32_t seed, rec::Recor
         g.step(1.f / hz, tmp);
         a.slowest = std::max(a.slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         if (recorder) recorder->frame(g, 1.f / hz);
+        if (after) after();
         log.insert(log.end(), g.events.begin(), g.events.end());
         for (const GameEvent& e : g.events)   // (whose ball last touched it: the bot's own block coming back)
             if (e.type == EventType::HitPlayer && e.player == 1 && e.ball == 0 && g.pl[0].ball.instigator == 1) ++a.rebounds;
@@ -1632,6 +1750,7 @@ static void matchLevelTests(const std::vector<CollisionTri>& tris) {
     }
 }
 
+static constexpr float kKeepHzLow = 40.f;
 static void recordTests(const std::vector<CollisionTri>& tris) {
     std::printf("[RECORD MY MATCHES]\n");
     Game g; g.setArena(tris); g.tun.botLevel = 3; g.tun.basicMatchTime = 60; g.tun.meetTime = 0; g.reset(true);
@@ -1655,6 +1774,324 @@ static void recordTests(const std::vector<CollisionTri>& tris) {
     std::printf("       %s: %.1f MB\n", path.c_str(), bytes.size() / 1e6);
     CHECK(bytes.size() > 1000 && !std::memcmp(bytes.data(), "PAREC1", 6) && bytes[bytes.size() - 5] == 'X',
           "it starts with its name and ends with its end mark (tools/analyze_play.py reads it)");
+
+    std::printf("[ICONS: REPLAYS' pictures]\n");
+    {   // (the owner, 2026-12-01: "is there pictures to go with workding that would make more sense?"): each drawn, none
+        // bleeding into the next cell (its edge clear), none a blob
+        const std::vector<uint8_t> at = icons::atlas();
+        CHECK(at.size() == (size_t)icons::kW * icons::kH * 4, "the atlas is 512 x 256, RGBA");
+        bool drawn = true, clear = true;
+        for (int ic = 1; ic < icons::Count; ++ic) {
+            const int ox = (ic % icons::kCols) * icons::kCell, oy = (ic / icons::kCols) * icons::kCell;
+            long sum = 0, edge = 0;
+            for (int y = 0; y < icons::kCell; ++y)
+                for (int x = 0; x < icons::kCell; ++x) {
+                    const int al = at[((size_t)(oy + y) * icons::kW + (size_t)(ox + x)) * 4 + 3];
+                    sum += al;
+                    if (x == 0 || y == 0 || x == icons::kCell - 1 || y == icons::kCell - 1) edge += al;
+                }
+            const float cover = (float)sum / (255.f * icons::kCell * icons::kCell);
+            if (cover < 0.08f || cover > 0.7f) { drawn = false; std::printf("       icon %d covers %.2f of its cell\n", ic, cover); }
+            if (edge) { clear = false; std::printf("       icon %d touches its cell's edge\n", ic); }
+        }
+        CHECK(drawn, "every icon drawn, none a blob (8 to 70% of its cell)");
+        CHECK(clear, "no icon touches its cell's edge (nothing bleeds into the next)");
+        float u[4];
+        icons::uv(icons::Headset, u);
+        CHECK(std::fabs(u[2] - 1.f / 8) < 1e-6f && std::fabs(u[3] - 1.f / 4) < 1e-6f, "an icon's cell where the menu looks for it");   // (Headset, the 10th: MY NAME IN CLIPS' NameTag taken out before it)
+    }
+
+    std::printf("[CLIPS: as you watched it]\n");
+    {   // (the owner, 2026-12-01: a clip is what was on the replay screen: its cameras, its speed; paused stretches out)
+        clip::Timeline tl;
+        double wall = 0;
+        float rt = 0;
+        auto see = [&](float speed, float seconds, float camX) {
+            for (int k = 0; k < (int)(seconds * 30); ++k) {
+                wall += 1.0 / 30; rt += speed / 30.f;
+                clip::Seen s; s.wall = wall; s.replayT = rt; s.eye.p = {camX, 1.f, 0};
+                tl.add(s);
+            }
+        };
+        see(1.f, 10.f, 0.f);    // 10 s played
+        see(0.f, 5.f, 0.f);     // 5 s paused (left out)
+        see(0.5f, 4.f, 2.f);    // 4 s in slow motion, another camera
+        std::vector<clip::Seen> fr;
+        const bool got = tl.frames(clip::kMaxSeconds, fr);
+        const float watched = tl.watched();
+        bool rising = got;
+        for (size_t i = 1; i < fr.size(); ++i) rising &= fr[i].replayT >= fr[i - 1].replayT - 1e-4f;
+        const bool slow = got && std::fabs(fr.back().replayT - fr[fr.size() - 31].replayT - 0.5f) < 0.05f && fr.back().eye.p.x == 2.f;
+        std::printf("       watched %.1f s (paused 5 s left out): %d frames, the replay from %.2f to %.2f s\n", watched, (int)fr.size(),
+                    got ? fr.front().replayT : 0.f, got ? fr.back().replayT : 0.f);
+        CHECK(got && std::fabs(watched - 14.f) < 0.1f && std::abs((int)fr.size() - 14 * 30) <= 2 && rising && slow,
+              "a clip is what was watched: 14 s played (the pause left out), 30 frames a second, the slow motion as slow, its camera");
+        see(1.f, 40.f, 1.f);    // then 40 s more: the clip is the last 30
+        tl.frames(clip::kMaxSeconds, fr);
+        CHECK(std::abs((int)fr.size() - 30 * 30) <= 2 && std::fabs(fr.back().replayT - rt) < 0.05f && std::fabs(fr.front().replayT - (rt - 30.f)) < 0.1f,
+              "a clip is the last 30 s watched at most");
+        clip::Timeline little;
+        clip::Seen s0;
+        little.add(s0);
+        CHECK(!little.frames(clip::kMaxSeconds, fr), "nothing watched yet: no clip");
+    }
+    {   // CLIP SOUND (the owner, 2026-12-02: "go ahead with the game's sounds in clips"): each event heard when the replay
+        // passed it, playing on: at its moment between two frames, again when watched again, never across a jump back
+        std::vector<clip::Seen> fr;
+        for (int k = 0; k < 60; ++k) { clip::Seen s; s.replayT = k / 30.f; fr.push_back(s); }          // 2 s played
+        for (int k = 0; k < 30; ++k) { clip::Seen s; s.replayT = 0.5f + k / 30.f; fr.push_back(s); }   // BACK: from 0.5 s
+        for (int k = 0; k < 60; ++k) { clip::Seen s; s.replayT = 1.5f + k / 60.f; fr.push_back(s); }   // SLOW MOTION (half)
+        const std::vector<float> times = {0.25f, 1.f, 2.f, 3.f};
+        const std::vector<clip::Heard> hd = clip::heard(fr, times);
+        auto heardAt = [&](size_t e, double t) {
+            for (const clip::Heard& h : hd) if (h.event == e && std::fabs(h.at - t) < 0.002) return true;
+            return false;
+        };
+        CHECK(hd.size() == 4 && heardAt(0, 0.25) && heardAt(1, 1.0) && heardAt(1, 2.5) && heardAt(2, 4.0),
+              "CLIP SOUND: an event heard when the replay passed it, again when watched again, slow motion's at its slow moment; none across a jump back");
+        // the sound mixed: each sound at its moment and on its side, a loop under it all, never louder than -1 dB
+        clip::SoundPlan sp;
+        sp.seconds = 2.0;
+        clip::SoundData click, hum;
+        click.samples.assign(480, 0.5f);   // (10 ms)
+        hum.channels = 2;
+        for (int i = 0; i < 4800; ++i) { hum.samples.push_back(0.02f); hum.samples.push_back(-0.02f); }   // (0.1 s, looped)
+        sp.sounds = {click, hum};
+        sp.hits.push_back({0, 1.0, 1.f, -0.8f, false});   // (at 1 s, on the left)
+        sp.hits.push_back({1, 0.0, 1.f, 0.f, true});
+        std::vector<int16_t> pcm;
+        float peak = 0;
+        clip::mixSound(sp, pcm, &peak);
+        const bool sized = pcm.size() == 2u * 96000u;
+        const int l1 = sized ? pcm[48240 * 2] : 0, r1 = sized ? pcm[48240 * 2 + 1] : 0, l0 = sized ? pcm[24000 * 2] : 0,
+                  r0 = sized ? pcm[24000 * 2 + 1] : 0, lEnd = sized ? pcm[95000 * 2] : 0;
+        std::printf("       at 1.005 s: %d / %d (the sound on the left); at 0.5 s %d / %d and at 1.98 s %d (the loop); peak %.2f\n", l1, r1, l0, r0,
+                    lEnd, peak);
+        CHECK(sized && l1 > 0.4f * 32767 && r1 > 0.1f * 32767 && r1 < 0.2f * 32767 && std::abs(l0 - 463) < 60 && std::abs(r0 + 463) < 60 &&
+                  std::abs(lEnd - 463) < 60,
+              "CLIP SOUND: a sound at its moment, louder on its side; the looped hum under it from start to end");
+        sp.hits[0].gain = 4.f;   // (too loud: brought down to -1 dB, never clipped)
+        clip::mixSound(sp, pcm, &peak);
+        int most = 0;
+        for (const int16_t v : pcm) most = std::max(most, std::abs((int)v));
+        CHECK(peak > 1.f && most <= (int)(clip::kSoundPeak * 32767) + 1 && most > (int)(clip::kSoundPeak * 32767) - 200,
+              "CLIP SOUND: a loud moment brought down to -1 dB (the whole sound with it), never clipped");
+        sp.hits[0].gain = 0.f;   // (the hum alone, at a video's loudness: 17 dB up)
+        sp.gain = clip::kSoundGain;
+        clip::mixSound(sp, pcm, &peak);
+        CHECK(pcm.size() == 2u * 96000u && std::abs(pcm[24000 * 2] - 463 * 7) < 300, "CLIP SOUND: the game's sounds made as loud as a video's (17 dB up)");
+        clip::SoundPlan fp;   // a ball flying at the camera for the first second: heard, then gone
+        fp.seconds = 2.0;
+        fp.flight.assign(60 * clip::SoundPlan::kFlights, FlightParams{});
+        for (int f = 0; f < 30; ++f) fp.flight[f * clip::SoundPlan::kFlights] = {0.8f, 0.f, 0.8f, 1.2f};
+        clip::mixSound(fp, pcm, &peak);
+        double early = 0, late = 0;
+        for (size_t i = 0; i < pcm.size(); i += 2) {   // (its first second; and from 0.4 s after it: the game's glide out, gone)
+            if (i < 2 * 48000) early += std::abs((double)pcm[i]);
+            else if (i >= 2 * 67200) late += std::abs((double)pcm[i]);
+        }
+        std::printf("       a ball flying: %.0f in its second, %.0f from 0.4 s after (the left's samples summed; peak %.3f)\n", early, late, peak);
+        CHECK(early > 50 * late && early > 48000.0 * 100, "CLIP SOUND: a ball's flight heard while it flies at the camera, not after");
+    }
+    std::printf("[REPLAYS: kept in memory]\n");
+    {   // which matches are kept: REPLAYS on, a hosted room, playing in it, not TRAINING, every player a person
+        Game h; h.setArena(tris); h.reset(true);
+        h.pl[0].isBot = h.pl[1].isBot = false;
+        const bool people = rec::keepable(true, true, true, false, h);
+        const bool off = rec::keepable(false, true, true, false, h), practice = rec::keepable(true, false, true, false, h);
+        const bool waiting = rec::keepable(true, true, false, false, h), training = rec::keepable(true, true, true, true, h);
+        h.pl[1].isBot = true;
+        const bool bot = rec::keepable(true, true, true, false, h);
+        CHECK(people && !off && !practice && !waiting && !training && !bot,
+              "kept only with REPLAYS on, playing in a hosted room (not waiting), out of TRAINING, every player a person");
+        // RECORD MY BOT PLAY (SPEKKIOCT, 2026-12-01): a bot in the match, in a room or in practice; never TRAINING, never
+        // with REPLAYS off, never waiting
+        const bool botRoom = rec::keepable(true, true, true, false, h, true), botPractice = rec::keepable(true, false, true, false, h, true);
+        const bool botTraining = rec::keepable(true, false, true, true, h, true), botOff = rec::keepable(false, false, true, false, h, true);
+        const bool botWaiting = rec::keepable(true, true, false, false, h, true);
+        CHECK(botRoom && botPractice && !botTraining && !botOff && !botWaiting,
+              "RECORD MY BOT PLAY: a match with a bot kept too, in a room or practice; never TRAINING, REPLAYS off or waiting");
+        RoomInfo none;
+        const rec::RoomKeep pk = rec::roomKeep(true, false, 0, false, false, none, "ME", h, true);
+        const rec::RoomKeep pn = rec::roomKeep(true, false, 0, false, false, none, "ME", h, false);
+        CHECK(pk.on && pk.keep && pk.names[0] && !std::strcmp(pk.names[0], "ME") && pk.names[1] && !std::strcmp(pk.names[1], "BOT") &&
+                  !pn.on && !pn.keep,
+              "practice: kept with RECORD MY BOT PLAY (you and BOT by name), nothing without it");
+        {   // a practice match kept with a bot in it says so (turning RECORD MY BOT PLAY off erases it)
+            Game q; q.setArena(tris); q.tun.basicMatchTime = 20; q.tun.meetTime = 0; q.reset(true);
+            rec::Keeper kk;
+            PlayerInput qin[2] = {standing(q, 0), {}};
+            for (int i = 0; i < 72 * 40 && !kk.keeping(); ++i) {
+                PlayerInput tmp[2] = {qin[0], qin[1]};
+                q.step(1.f / 72, tmp);
+                const rec::RoomKeep r = rec::roomKeep(true, false, 0, false, false, none, "ME", q, true);
+                kk.step(q, r.on, r.keep, 0, nullptr, r.names);
+            }
+            CHECK(kk.current() && kk.current()->withBots && !std::strcmp(kk.current()->name[1], "BOT"),
+                  "a practice match being kept: a bot played in it, named BOT");
+            // (the owner, 2026-12-01: "the replay shows the bot with a guitar but it didn't play with the guitar": its
+            // guitar and rope kept with each frame, and which players were bots, never taken from the room later)
+            q.pl[1].botProp = 0.5f;
+            q.pl[1].botRope = 0.f;
+            for (int i = 0; i < 72; ++i) {
+                PlayerInput tmp[2] = {qin[0], qin[1]};
+                q.step(1.f / 72, tmp);
+                q.pl[1].botProp = 0.5f;   // (as if it held the guitar half in, that moment)
+                const rec::RoomKeep r = rec::roomKeep(true, false, 0, false, false, none, "ME", q, true);
+                kk.step(q, r.on, r.keep, 0, nullptr, r.names);
+            }
+            const rec::KeptMatch* km = kk.current();
+            const bool propKept = km && !km->frames.empty() && std::abs((int)km->frames.back().pl[1].prop - 128) <= 1 &&
+                                  km->frames.back().pl[1].rope == 0 && km->frames.front().pl[1].prop == 0;
+            CHECK(propKept && km->bot[1] && !km->bot[0], "a bot's guitar kept with each frame (none before it had one); who was a bot kept");
+        }
+    }
+    {   // a match kept from its start to its end; the next one's start erases it
+        Game h; h.setArena(tris); h.tun.botLevel = 1; h.tun.basicMatchTime = 60; h.tun.meetTime = 0; h.reset(true);
+        rec::Keeper k;
+        const char* names[kMaxPlayers] = {"ALPHA", "BRAVO", nullptr, nullptr};
+        int ends = 0;
+        bool sawCurrent = false, overlap = false;
+        rec::KeptMatch first;
+        attackBot(h, 40, 72.f, 11u, nullptr, [&]() {
+            for (const GameEvent& e : h.events) ends += e.type == EventType::MatchEnd;
+            k.step(h, true, true, 0, nullptr, names);   // (the test's bot stands in for a person: keepable is checked above)
+            sawCurrent |= k.current() != nullptr;
+            overlap |= k.current() && k.last();   // (a match being kept while the one before still is)
+            if (ends == 1 && first.frames.empty() && k.last()) first = *k.last();
+        });
+        const rec::KeptMatch* m = first.frames.empty() ? nullptr : &first;   // (the first match, as it was kept at its end)
+        bool ordered = m != nullptr;
+        for (size_t i = 1; m && i < m->frames.size(); ++i) ordered &= m->frames[i].t >= m->frames[i - 1].t;
+        const float hz = m && m->seconds() > 0 ? m->frames.size() / m->seconds() : 0;
+        std::printf("       %d match end(s); the kept one %s: %.1f s, %d frames (%.0f a second), %d events, %.1f MB\n", ends,
+                    m && m->over ? "whole" : "cut", m ? m->seconds() : 0.f, m ? (int)m->frames.size() : 0, hz,
+                    m ? (int)m->events.size() : 0, m ? m->frames.size() * sizeof(rec::KeptFrame) / 1e6 : 0.0);
+        CHECK(sawCurrent && m && m->over && ordered && !std::strcmp(m->name[1], "BRAVO") && m->np == 2,
+              "a match kept from its start to its end (both players, their names), its frames in order");
+        CHECK(hz > kKeepHzLow && hz < rec::kKeepHz + 8.f, "about 45 frames a second kept (one with events always)");
+        CHECK(ends >= 2 && !overlap && !first.frames.empty(),
+              "the next match's start erases the one before (never two kept)");
+        const PlayerInput in = m ? m->input(m->frames.size() / 2, 1) : PlayerInput{};
+        CHECK(m && in.headTracked && length(in.head.p) > 1.f, "a player read back as drawn, at any frame");
+        if (m) {   // MY REPLAYS: saved and read back, every part as it was
+            const char* tmp = std::getenv("TEMP") ? std::getenv("TEMP") : std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/data/local/tmp";
+            const std::string dir = std::string(tmp), file = dir + "/replay_20261201_120000.parp";
+            rec::KeptMatch keep = *m;
+            keep.look[1].suit = 7;
+            rec::SavedRoom room;
+            room.experimental = false; room.players = 2; room.rules = {1, 0, -1, 60, 0, 3};
+            const bool saved = rec::saveMatch(file, keep, 1764590400, room);
+            rec::KeptMatch back;
+            rec::SavedRoom rb;
+            rec::SavedInfo info, head;
+            const bool loaded = rec::loadMatch(file, back, rb, info) && rec::readInfo(file, head);
+            const size_t mid = keep.frames.size() / 2;
+            bool same = loaded && back.np == keep.np && back.frames.size() == keep.frames.size() && back.events.size() == keep.events.size() &&
+                        !std::strcmp(back.name[1], keep.name[1]) && back.look[1].suit == 7 && rb.rules == room.rules &&
+                        info.savedAt == 1764590400 && head.np == keep.np && std::fabs(head.seconds - keep.seconds()) < 1e-3f &&
+                        back.arenaKind == keep.arenaKind && back.over == keep.over;
+            if (same) {
+                const rec::KeptFrame &a0 = keep.frames[mid], &b0 = back.frames[mid];
+                same = a0.t == b0.t && length(a0.pl[1].head.p - b0.pl[1].head.p) == 0.f && a0.ball[0].state == b0.ball[0].state &&
+                       length(a0.ball[0].pos - b0.ball[0].pos) == 0.f && a0.eventN == b0.eventN && a0.score[0] == b0.score[0];
+            }
+            std::FILE* tf = std::fopen((dir + "/replay_20261201_120000.parp").c_str(), "rb");
+            long size = 0;
+            if (tf) { std::fseek(tf, 0, SEEK_END); size = std::ftell(tf); std::fclose(tf); }
+            std::printf("       saved: %.2f MB for %.1f s (%d players)\n", size / 1e6, keep.seconds(), keep.np);
+            CHECK(saved && same, "MY REPLAYS: a match saved and read back as it was (its names, looks, rules, frames and events)");
+            {   // (a file from a test build of 0.3.28 with MY NAME IN CLIPS, taken out before it shipped: a CLPN section after
+                // "END!", a byte a player. Read as any other, the names in it)
+                const std::string cf = dir + "/replay_20261201_120003.parp";
+                std::vector<char> bytes;
+                if (std::FILE* rf = std::fopen(file.c_str(), "rb")) {
+                    char buf[65536];
+                    for (size_t got; (got = std::fread(buf, 1, sizeof buf, rf)) > 0;) bytes.insert(bytes.end(), buf, buf + got);
+                    std::fclose(rf);
+                }
+                bool wrote = false;
+                if (std::FILE* wf = bytes.size() > 4 ? std::fopen(cf.c_str(), "wb") : nullptr) {
+                    std::fwrite(bytes.data(), 1, bytes.size(), wf);
+                    std::fwrite("CLPN", 1, 4, wf);
+                    for (int p = 0; p < keep.np; ++p) std::fputc(p == 1 ? 1 : 0, wf);
+                    wrote = std::fclose(wf) == 0;
+                }
+                rec::KeptMatch cb;
+                rec::SavedRoom cr;
+                rec::SavedInfo ci;
+                const bool read = wrote && rec::loadMatch(cf, cb, cr, ci) && cb.frames.size() == keep.frames.size() &&
+                                  cb.events.size() == keep.events.size() && !std::strcmp(cb.name[1], keep.name[1]);
+                CHECK(read, "MY REPLAYS: a file from a 0.3.28 test build (MY NAME IN CLIPS' CLPN after its end) read as any other");
+                std::remove(cf.c_str());
+            }
+            // (up to 5 in all, the starred ones among them: the owner, 2026-12-01, "2")
+            for (int i = 0; i < 7; ++i) {
+                char nm[64];
+                std::snprintf(nm, sizeof nm, "/replay_20261202_%06d%s.parp", i, i == 0 ? "_star" : "");
+                rec::saveMatch(dir + nm, keep, 1764590400 + i, room);
+            }
+            rec::pruneSaved(dir, 5);
+            int mine = 0, star = 0;
+            bool newest = false;
+            for (const std::string& n : rec::listSaved(dir))
+                if (n.rfind("replay_20261202_", 0) == 0 || n.rfind("replay_20261201_120000", 0) == 0) {
+                    ++mine; star += n.find("_star") != std::string::npos; newest |= n == "replay_20261202_000006.parp";
+                }
+            const bool room1 = rec::roomToSave(dir, 5);
+            CHECK(mine == 5 && star == 1 && newest && room1, "MY REPLAYS: five in all, the starred one however old, the oldest others gone");
+            for (const std::string& n : rec::listSaved(dir))   // (all five starred: no room for another)
+                if (n.rfind("replay_20261202_", 0) == 0 && n.find("_star") == std::string::npos)
+                    std::rename((dir + "/" + n).c_str(), (dir + "/" + n.substr(0, n.size() - 5) + "_star.parp").c_str());
+            CHECK(!rec::roomToSave(dir, 5), "MY REPLAYS: five starred, none saved until one is unstarred or deleted");
+            for (const std::string& n : rec::listSaved(dir))
+                if (n.rfind("replay_20261202_", 0) == 0 || n.rfind("replay_20261201_120000", 0) == 0) std::remove((dir + "/" + n).c_str());
+        }
+        if (m && m->frames.size() > 2) {   // between two frames: blended (the replay's smooth motion), and at its ends each
+            const size_t f = m->frames.size() / 2;
+            const PlayerInput a0 = m->input(f, 1), a1 = m->input(f + 1, 1), h = m->inputAt(f, 0.5f, 1);
+            const Vec3 mid = (a0.head.p + a1.head.p) * 0.5f;
+            CHECK(length(h.head.p - mid) < 1e-4f && length(m->inputAt(f, 0.f, 1).head.p - a0.head.p) < 1e-6f &&
+                      length(m->inputAt(f, 1.f, 1).head.p - a1.head.p) < 1e-4f &&
+                      length(m->inputAt(m->frames.size() - 1, 0.5f, 1).head.p - m->input(m->frames.size() - 1, 1).head.p) < 1e-6f,
+                  "a player between two frames: halfway at half (the last frame: as it is)");
+        }
+        {   // erased kForgetSeconds after its end, if nothing sooner
+            rec::Keeper f;
+            Game q; q.setArena(tris); q.tun.botLevel = 1; q.tun.basicMatchTime = 30; q.tun.meetTime = 0; q.reset(true);
+            int over = 0;
+            float endedAt = 0;
+            attackBot(q, 400, 72.f, 3u, nullptr, [&]() {
+                if (over) return;
+                f.step(q, true, true, 0, nullptr, nullptr);
+                for (const GameEvent& e : q.events) over += e.type == EventType::MatchEnd;
+                endedAt = q.now;
+            });
+            const bool had = f.last() != nullptr;
+            q.events.clear();
+            q.now = endedAt + 20.f;   // (the attack ran on long after: 20 s after the end, as the queue's turn comes)
+            f.step(q, true, false, -1, nullptr, nullptr);   // (out of the tank, waiting: the queue's turn)
+            const bool waited = f.last() != nullptr;
+            q.now = endedAt + rec::kForgetSeconds + 1.f;
+            f.step(q, true, false, -1, nullptr, nullptr);
+            CHECK(had && waited, "out of the tank after it (waiting for the queue's turn): the match just played stays, to watch");
+            CHECK(!f.last(), "erased 5 minutes after the match ended");
+        }
+        k.step(h, false, false, 0, nullptr, names);
+        CHECK(!k.last() && !k.current(), "REPLAYS turned off, or out of the room: what was kept goes at once");
+    }
+    {   // turned on mid-match: kept from the next match's start, never half a match
+        Game h; h.setArena(tris); h.tun.botLevel = 1; h.tun.basicMatchTime = 60; h.tun.meetTime = 0; h.reset(true);
+        rec::Keeper k;
+        int steps = 0;
+        bool halfKept = false;
+        attackBot(h, 12, 72.f, 5u, nullptr, [&]() {
+            const bool on = ++steps > 72 * 10;   // (on 10 s in)
+            k.step(h, on, on, 0, nullptr, nullptr);
+            if (on && k.current() && k.current()->frames.front().t > 1.f) halfKept = true;
+        });
+        CHECK(!halfKept, "turned on mid-match: nothing of that match kept (from the next one's start)");
+    }
 }
 
 
@@ -2336,6 +2773,64 @@ int main(int argc, char** argv) {
                             100.0 * full / std::max(1, blocks), 100.0 * moved / std::max(1, blocks), 100.0 * still / std::max(1, blocks),
                             turn / std::max(1, blocks), hits, strikes);
                 std::printf("         (%d of the blocks planned, the rest a hand in its guard where the ball came)\n", planned);
+            }
+        return 0;
+    }
+    if (const char* m = std::getenv("PA_SHAPE_MEASURE")) {   // the shapes of the bots' throws (SPEKKIOCT, 2026-12-01: they
+        // "do not hit the walls and do curve shots as often or frequently as humans do"): each level throwing at a bot of
+        // its own level (and at a player standing still), PA_SHAPE_MEASURE=seeds x 2 minutes; nothing else runs. Each
+        // throw: straight, curved (spun as it left the hand), off a wall or the floor (bounced on its way), or both; and
+        // what it did: a point, a strike, blocked
+        const int seeds = std::max(1, std::atoi(m));
+        std::printf("[measure: the shapes of the bots' throws, %d seeds x 2 minutes]\n", seeds);
+        for (int vsStill = 0; vsStill < 2; ++vsStill)
+            for (int lv = 0; lv < kBotLevels; ++lv) {
+                int n[5] = {}, pts[5] = {}, str[5] = {}, blk[5] = {};   // straight, curved, off a wall, the floor, the ceiling
+                for (int k = 0; k < seeds; ++k) {
+                    Game g; g.setArena(tris); g.tun.basicMatchTime = 0; g.tun.meetTime = 0;
+                    g.tun.botLevel = lv; g.tun.botIdle = false; g.reset(true);
+                    if (!vsStill) { g.pl[0].isBot = true; g.pl[0].botLevel = lv; }
+                    g.rngSeed(0x27D4EB2Fu * (uint32_t)(k + 1) + 131u * (uint32_t)lv + 7u * (uint32_t)vsStill);
+                    PlayerInput in[2] = {vsStill ? standing(g, 0) : PlayerInput{}, {}};
+                    bool flying = false, curved = false, wall = false, flo = false, ceil = false, hit = false, strike = false, block = false;
+                    Vec3 lastVel;
+                    auto finish = [&]() {   // (a throw counts under each way it went: curved and off a wall, both)
+                        const bool f[5] = {!curved && !wall && !flo && !ceil, curved, wall, flo, ceil};
+                        for (int c = 0; c < 5; ++c)
+                            if (f[c]) { ++n[c]; pts[c] += hit; str[c] += strike; blk[c] += block; }
+                        flying = curved = wall = flo = ceil = hit = strike = block = false;
+                    };
+                    for (int i = 0; i < 72 * 120; ++i) {
+                        in[0].buttonA = vsStill && (g.match == MatchState::MatchSummary || g.match == MatchState::RoundSummary);
+                        PlayerInput tmp[2] = {in[0], in[1]};
+                        g.step(1.f / 72, tmp);
+                        const Ball& b = g.pl[1].ball;
+                        for (const GameEvent& e : g.events) {
+                            if (e.type == EventType::Throw && e.player == 1) {
+                                if (flying) finish();
+                                flying = true;
+                                curved = length(b.spin) > 3.f;
+                                lastVel = b.vel;
+                            }
+                            if (!flying) continue;
+                            hit |= e.type == EventType::HitPlayer && e.player == 0 && e.ball == 1;
+                            strike |= e.type == EventType::Strike && e.player == 0 && e.ball == 1;
+                            block |= (e.type == EventType::ShieldBlock || e.type == EventType::KnuckleBlock) && e.player == 0 && e.ball == 1;
+                        }
+                        if (flying && b.state == BallState::Flying && !block) {   // (where it turned: a wall, the floor, the ceiling)
+                            if (lastVel.y > 0.5f && b.vel.y < -0.5f && b.pos.y > 3.f) ceil = true;
+                            if (lastVel.y < -0.5f && b.vel.y > 0.5f && b.pos.y < 0.6f) flo = true;
+                            if (lastVel.z * b.vel.z < -0.25f && std::fabs(b.pos.z) > 2.f) wall = true;
+                            lastVel = b.vel;
+                        }
+                        if (flying && b.state != BallState::Flying) finish();
+                    }
+                }
+                // (a throw counts under each way it went, so curved and off a wall is in both)
+                std::printf("       %-10s %s:", botSkill(lv).name, vsStill ? "at a player standing still" : "against its own level");
+                static const char* kWay[5] = {"straight", "curved", "off a wall", "off the floor", "off the ceiling"};
+                for (int c = 0; c < 5; ++c)
+                    std::printf(" %s %d (%d points, %d strikes, %d blocked)%s", kWay[c], n[c], pts[c], str[c], blk[c], c < 4 ? "," : "\n");
             }
         return 0;
     }
@@ -4709,7 +5204,7 @@ int main(int argc, char** argv) {
         // one throw in seven at the player; holding 3 strikes (a big, fast ball), nearly every throw at the player
         std::printf("[bots: the attack plan]\n");
         // (and every shape of throw, testers 2026-10-30: curved, off the walls, curved off the walls, off the floor)
-        int shapes[5] = {0, 0, 0, 0, 0}, landedCurved = 0, landedBounced = 0, landedBoth = 0;
+        int shapes[6] = {0, 0, 0, 0, 0, 0}, landedCurved = 0, landedBounced = 0, landedBoth = 0;
         for (int adv = 0; adv < 2; ++adv) {
             Game g; g.setArena(tris); g.tun.advanced = adv; g.tun.botPlay = adv; g.tun.basicMatchTime = 0; g.tun.meetTime = 0;
             g.tun.botLevel = kBotLevels - 1; g.reset(true);   // (timed with the BRAWLER, rounds with the DUELLIST)
@@ -4725,7 +5220,7 @@ int main(int argc, char** argv) {
                 g.step(1.f / 72, tmp);
                 for (const GameEvent& e : g.events) {
                     if (e.type == EventType::Throw && e.player == 1) {
-                        ++shapes[std::max(0, std::min(4, g.pl[1].botStyle))];
+                        ++shapes[std::max(0, std::min(5, g.pl[1].botStyle))];
                         thrownCurved = length(g.pl[1].ball.spin) > 3.f;   // (as it leaves the hand: spin fades in flight)
                         if (held >= 3) { ++throwsHot; atHot += g.pl[1].botIntent == 1; }
                         else { ++throwsCold; atCold += g.pl[1].botIntent == 1; }
@@ -4767,17 +5262,24 @@ int main(int argc, char** argv) {
                 std::snprintf(msg, sizeof msg, "%s (the duellist): under 3 strikes a fifth to three quarters of its throws at the player", mode);
                 CHECK(throwsCold > 20 && atCold * 5 >= throwsCold && atCold * 4 <= throwsCold * 3, msg);
                 // (four in five where it meant, not nine in ten, since its strikes aim at the edge of what counts,
-                // 2026-11-27: a bank off the far wall now and then comes through the ring's other side; measured 17 of 20)
+                // 2026-11-27: a bank off the far wall now and then comes through the ring's other side; measured 17 of 20.
+                // Two in three since SPEKKIOCT's shapes, 2026-12-01: more banks and curved banks at a person, more of
+                // them through the other side; measured 12 of 18, 10 and 8 each side)
                 std::snprintf(msg, sizeof msg, "%s: its strikes go left and right of the ring in turn", mode);
-                CHECK(strikes > 6 && onSide * 5 >= strikes * 4 && sides[0] * 4 >= strikes && sides[1] * 4 >= strikes, msg);
+                CHECK(strikes > 6 && onSide * 3 >= strikes * 2 && sides[0] * 4 >= strikes && sides[1] * 4 >= strikes, msg);
                 std::snprintf(msg, sizeof msg, "%s: holding 3 strikes, nearly every throw is at the player, and it hits", mode);
                 CHECK(atHot * 10 >= throwsHot * 7 && hits > 10, msg);
             }
         }
-        std::printf("       shapes thrown: %d straight, %d curved, %d off a wall, %d curved off a wall, %d off the floor; "
-                    "points and strikes: %d curved, %d off a wall or the floor, %d both\n",
-                    shapes[0], shapes[1], shapes[2], shapes[3], shapes[4], landedCurved, landedBounced, landedBoth);
-        CHECK(shapes[0] > 0 && shapes[1] > 0 && shapes[2] > 0 && shapes[3] > 0 && shapes[4] > 0, "it throws every shape");
+        std::printf("       shapes thrown: %d straight, %d curved, %d off a wall, %d curved off a wall, %d off the floor, %d lobs off the "
+                    "ceiling; points and strikes: %d curved, %d off a wall, the floor or the ceiling, %d both\n",
+                    shapes[0], shapes[1], shapes[2], shapes[3], shapes[4], shapes[5], landedCurved, landedBounced, landedBoth);
+        // (lobs off the ceiling at a person: the owner, 2026-12-01, "ceiling lobs or floor bounces too")
+        CHECK(shapes[0] > 0 && shapes[1] > 0 && shapes[2] > 0 && shapes[3] > 0 && shapes[4] > 0 && shapes[5] > 0, "it throws every shape");
+        // (SPEKKIOCT, 2026-12-01: "way less frequency on the straight shots"; at a person a tenth straight: measured 14 of
+        // 134 with the lobs; it was 55 of 137)
+        const int allShapes = shapes[0] + shapes[1] + shapes[2] + shapes[3] + shapes[4] + shapes[5];
+        CHECK(allShapes > 50 && shapes[0] * 5 < allShapes, "at a person, under one throw in five straight");
         CHECK(landedCurved > 5 && landedBounced > 5 && landedBoth > 0, "and they land: curves, banks, curves off the walls");
     }
     std::printf("[HOST HANDOFF: a match taken over goes on from where it was (0.3.13)]\n");
@@ -5123,7 +5625,7 @@ int main(int argc, char** argv) {
         // feminine TANK TOP, up 12 cm in 0.1 s and still; it moves, never past 8 mm, rebounds a little, settles, and the same
         // at 72 and 90 frames a second
         {
-            auto run = [&](double hz, float& peak, float& rebound, float& after1s) {
+            auto run = [&](double hz, float& peak, float& rebound, float& after1s, int suit = 6) {
                 AvatarDesc d;
                 avatar::RigState st;
                 peak = rebound = after1s = 0;
@@ -5131,7 +5633,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < int(2.0 * hz); ++i) {
                     const double t = i / hz;
                     PlayerInput in = make(1, ready[0], ready[1], d);
-                    in.avatar.suit = 6;
+                    in.avatar.suit = (uint8_t)suit;
                     const float up = t < 0.2 ? 0.f : t < 0.3 ? 0.12f * float((t - 0.2) / 0.1) : 0.12f;   // (up 12 cm, then still)
                     in.head.p.y += up;
                     for (int h = 0; h < 2; ++h) in.hand[h].grip.p.y += up;
@@ -5152,6 +5654,15 @@ int main(int argc, char** argv) {
                         p90 * 1000, r90 * 1000, s90 * 1000, p72 * 1000, r72 * 1000);
             CHECK(p90 >= 0.002f && p90 <= 0.0081f && r90 <= 0.35f * p90 && s90 < 0.0003f && std::fabs(p90 - p72) < 0.0015f,
                   "the chest's follow-through: it moves, at most 8 mm, a small rebound, settled within a second, the same at 72 and 90");
+            // (VANGUARD, PILOT and NIGHTFORGE too: their plates and harness with it; the owner, 2026-11-30: "vanguard and
+            // one other newer costume doesn't allow the chest movement")
+            bool all = true;
+            for (int suit : {2, 7, 15}) {
+                float p, r, a1;
+                run(90, p, r, a1, suit);
+                all &= std::fabs(p - p90) < 1e-4f;
+            }
+            CHECK(all, "VANGUARD, PILOT and NIGHTFORGE: the chest's follow-through as every other feminine top's");
         }
         // FACIAL HAIR's swing (2026-11-27, the owner: "the beards will need some wave they can't be still and stiff"): a
         // masculine LONG BEARD, the head swung 20 cm sideways in 0.15 s and still: the beard lags, swings back a few times,

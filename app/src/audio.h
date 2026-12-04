@@ -33,6 +33,13 @@ public:
     // watching: the listener isn't playing in this match (the lobby's bots, spectating); how loud each sound plays,
     // playing or watching: sound_levels.h (a ball's sounds in a match at one level, whoever's ball and wherever)
     void onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right = {0, 0, 1}, bool watching = false);
+    // CLIP SOUND (0.3.28, clip.h): what onEvent plays for an event (its sound's name, how loud, where), without playing
+    // it; a sound's samples (48 kHz, read once: the game's thread only); events.txt read (init does; a picture made on a
+    // PC without the sound started needs it)
+    bool eventSound(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right, bool watching, std::string& clip,
+                    float& gain, float& pan);
+    bool samples(const std::string& clip, std::vector<float>& out, int& channels);
+    void loadEvents();
     void setVolume(float v) { volume_ = v < 0 ? 0 : v > 1 ? 1 : v; }   // master 0..1
     // GAME SOUNDS (0.3.27; the owner, 2026-11-28: "a setting in audio that allows for game sounds audio levels to be
     // adjusted by the player separate of the game music or all game audio"): the game's sounds (every clip, the ambience,

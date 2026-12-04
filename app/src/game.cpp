@@ -1587,9 +1587,9 @@ Vec3 Game::botFireAim(int p, int h, const BotSkill& sk, Vec3& spinOut) {
             if (t >= 0 && t < best[w.shape].t) best[w.shape] = {t, a, w.dir, w.spin};
         }
     int pick = 0;
-    if (sk.hunts) {   // (a shape: half straight, a quarter curved, a quarter off a wall; one that found nothing: straight)
-        const float r = rnd();
-        pick = r < 0.5f ? 0 : r < 0.75f ? 1 : 2;
+    if (sk.hunts) {   // (a shape: half straight, a quarter curved, a quarter off a wall; one that found nothing: straight.
+        const float r = rnd();   //  At a person a quarter straight, the rest curved or off a wall: SPEKKIOCT, 2026-12-01)
+        pick = pl[q].isBot ? (r < 0.5f ? 0 : r < 0.75f ? 1 : 2) : (r < 0.25f ? 0 : r < 0.65f ? 1 : 2);
         if (best[pick].t > 1e8f) pick = 0;
     }
     const Try& c = best[pick];
@@ -1703,13 +1703,13 @@ void Game::stepPlayer(int p, float dt) {
 // raised 2026-10-27 from the owner's recorded matches (their median throw 14.5 m/s, at the game's top speed): ROOKIE
 // about 9 m/s, PRO 12, UNBEATABLE 14 (the most a throw gives)
 static const BotSkill kBotSkills[kBotLevels] = {
-    //  name         react  defend reads  misread hand body  accel throw  aim    hold         catch plan   strikes slap  hunts
-    {"ROOKIE",      0.45f, 0.30f, false, 0.30f, 2.5f, 1.0f, 4.f,  4.2f, 0.60f, 2.0f, 4.0f, 0.2f, false, false, 0.00f, false},
-    {"AMATEUR",     0.35f, 0.50f, false, 0.18f, 3.0f, 1.4f, 6.f,  4.8f, 0.45f, 1.6f, 3.4f, 0.5f, false, false, 0.00f, false},
-    {"PRO",         0.25f, 0.65f, true,  0.10f, 3.8f, 1.8f, 7.f,  5.6f, 0.35f, 1.2f, 3.0f, 0.7f, false, false, 0.30f, false},
-    {"ALL-STAR",    0.20f, 0.80f, true,  0.05f, 4.5f, 2.2f, 9.f,  6.0f, 0.20f, 0.9f, 2.2f, 0.9f, true,  false, 0.50f, false},
-    {"CHAMPION",    0.17f, 0.92f, true,  0.02f, 5.2f, 2.6f, 11.f, 6.3f, 0.10f, 0.45f, 1.0f, 1.0f, true, true,  0.80f, true},
-    {"UNBEATABLE",  0.15f, 1.00f, true,  0.00f, 6.0f, 3.0f, 12.f, 6.5f, 0.00f, 0.30f, 0.70f, 1.0f, true, true,  0.90f, true},
+    //  name         react  defend reads  misread hand body  accel throw  aim    hold         catch plan   strikes slap  hunts  shaped
+    {"ROOKIE",      0.45f, 0.30f, false, 0.30f, 2.5f, 1.0f, 4.f,  4.2f, 0.60f, 2.0f, 4.0f, 0.2f, false, false, 0.00f, false, 0.70f},
+    {"AMATEUR",     0.35f, 0.50f, false, 0.18f, 3.0f, 1.4f, 6.f,  4.8f, 0.45f, 1.6f, 3.4f, 0.5f, false, false, 0.00f, false, 0.70f},
+    {"PRO",         0.25f, 0.65f, true,  0.10f, 3.8f, 1.8f, 7.f,  5.6f, 0.35f, 1.2f, 3.0f, 0.7f, false, false, 0.30f, false, 0.80f},
+    {"ALL-STAR",    0.20f, 0.80f, true,  0.05f, 4.5f, 2.2f, 9.f,  6.0f, 0.20f, 0.9f, 2.2f, 0.9f, true,  false, 0.50f, false, 0.80f},
+    {"CHAMPION",    0.17f, 0.92f, true,  0.02f, 5.2f, 2.6f, 11.f, 6.3f, 0.10f, 0.45f, 1.0f, 1.0f, true, true,  0.80f, true,  0.85f},
+    {"UNBEATABLE",  0.15f, 1.00f, true,  0.00f, 6.0f, 3.0f, 12.f, 6.5f, 0.00f, 0.30f, 0.70f, 1.0f, true, true,  0.90f, true,  0.85f},
 };
 const BotSkill& botSkill(int level) { return kBotSkills[level < 0 ? 0 : level >= kBotLevels ? kBotLevels - 1 : level]; }
 BotSkill botSkillAt(float level) {
@@ -1721,7 +1721,7 @@ BotSkill botSkillAt(float level) {
     auto mix = [&](float BotSkill::*m) { s.*m = a.*m + (b.*m - a.*m) * f; };
     for (float BotSkill::*m : {&BotSkill::reaction, &BotSkill::defend, &BotSkill::readError, &BotSkill::handSpeed, &BotSkill::bodySpeed,
                                &BotSkill::bodyAccel, &BotSkill::throwHand, &BotSkill::aimError, &BotSkill::holdMin, &BotSkill::holdMax,
-                               &BotSkill::catchChance, &BotSkill::slap})
+                               &BotSkill::catchChance, &BotSkill::slap, &BotSkill::shaped})
         mix(m);
     return s;
 }
@@ -2606,8 +2606,9 @@ void Game::botPlan(int p, int k, const BotSkill& sk) {
 }
 
 // the shapes of its throws (testers 2026-10-30: accurate curves, off the walls, every kind of geometry)
-enum : int { HUNT_STRAIGHT, HUNT_CURVE, HUNT_BANK, HUNT_CURVED_BANK, HUNT_FLOOR, HUNT_SHAPES };
+enum : int { HUNT_STRAIGHT, HUNT_CURVE, HUNT_BANK, HUNT_CURVED_BANK, HUNT_FLOOR, HUNT_CEILING, HUNT_SHAPES };
 static const float kSideWall = 2.5f;   // the classic arena's side walls (training.h's kSideZ)
+static const float kClassicCeiling = 4.f;   // ... and its ceiling (arena.col; the owner, 2026-12-01: "ceiling lobs")
 
 float Game::botHoldTime(const BotSkill& sk) {
     return lerpf(sk.holdMin, sk.holdMax, rnd()) * (np == 4 ? 0.5f : 1.f) * (octagon() && tun.fireBalls >= 4 ? 0.35f : 1.f) *
@@ -2621,12 +2622,18 @@ void Game::botChooseIntent(int p, const BotSkill& sk) {
     if (!sk.hunts) return;
     const bool hot = strikesHeld(p) >= 3;   // (a big, fast ball: go for the player)
     s.botIntent = hot ? (rnd() < 0.9f ? 1 : 0) : (rnd() < (duelist() ? 0.35f : 0.15f) ? 1 : 0);   // (the duellist: at you more)
-    // and its shape: strikes every way; at the player more straight than off the walls
-    static const float kStrike[HUNT_SHAPES] = {0.30f, 0.25f, 0.20f, 0.15f, 0.10f}, kAt[HUNT_SHAPES] = {0.55f, 0.12f, 0.20f, 0.08f, 0.05f};
-    const float* w = s.botIntent ? kAt : kStrike;
+    // and its shape: strikes every way; at the player more straight than off the walls. At a person (SPEKKIOCT,
+    // 2026-12-01: curves and the walls as often as people throw them; the owner: "way less frequency on the straight
+    // shots", then "i want more, ceiling lobs or floor bounces too"): a tenth straight, the floor and a lob off the
+    // ceiling as often as a curved bank; at a bot as before (no lobs)
+    static const float kStrike[HUNT_SHAPES] = {0.30f, 0.25f, 0.20f, 0.15f, 0.10f, 0.f}, kAt[HUNT_SHAPES] = {0.55f, 0.12f, 0.20f, 0.08f, 0.05f, 0.f};
+    static const float kStrikeP[HUNT_SHAPES] = {0.10f, 0.25f, 0.20f, 0.15f, 0.15f, 0.15f}, kAtP[HUNT_SHAPES] = {0.10f, 0.20f, 0.25f, 0.15f, 0.15f, 0.15f};
+    const bool person = !pl[botAim(p)].isBot;
+    const float* w = s.botIntent ? (person ? kAtP : kAt) : (person ? kStrikeP : kStrike);
+    const int last = person ? HUNT_SHAPES - 1 : HUNT_FLOOR;   // (at a bot: the five shapes, as before)
     float r = rnd();
     int k = 0;
-    while (k < HUNT_SHAPES - 1 && r >= w[k]) r -= w[k++];
+    while (k < last && r >= w[k]) r -= w[k++];
     s.botStyle = k;
 }
 
@@ -2663,8 +2670,10 @@ Vec3 Game::botHuntAim(int p, int style, int j, Vec3& spin, float aimError) {
         if (np == 2 && !tun.experimental) at.z = 2.f * wall * (kSideWall - 0.1f) - at.z;   // (its mirror: the ball's centre
         else at += across * (wall * 3.f);                                                  //  turns a radius off the wall)
     }
+    if (style == HUNT_CEILING && (np != 2 || tun.experimental)) style = HUNT_FLOOR;   // (a lob: the classic court's ceiling)
     if (style == HUNT_FLOOR) at.y = 2.f * tun.projectileRadius - at.y;   // off the floor on the way
-    if (style == HUNT_CURVE || style == HUNT_CURVED_BANK || (style == HUNT_FLOOR && (j & 4))) {
+    if (style == HUNT_CEILING) at.y = 2.f * (kClassicCeiling - tun.projectileRadius) - at.y;   // a lob off the ceiling
+    if (style == HUNT_CURVE || style == HUNT_CURVED_BANK || ((style == HUNT_FLOOR || style == HUNT_CEILING) && (j & 4))) {
         // it bends toward `bend`: a strike round the body into the ring, from an aim out the other side
         const float bend = style == HUNT_CURVE && s.botIntent == 0 ? side : (j & 1) ? 1.f : -1.f;
         const float amount = (j & 4) ? 24.f : 15.f, off = style == HUNT_CURVE ? ((j & 4) ? 1.3f : 0.8f) : 0.4f;
@@ -2682,7 +2691,11 @@ void Game::botPlanShot(int p, const BotSkill& sk, int hand) {
         const Vec3 fwd = botFacing(p).rotate({0, 0, -1});
         const Vec3 rel = botShoulder(p, h) + fwd * 0.45f;
         Vec3 spin;
-        const int style = k < 8 ? s.botStyle : HUNT_STRAIGHT;   // (its shape, eight ways; then straight, if none works)
+        // (its shape, eight ways; then straight, if none works. At a person, other shapes first: a bank, a curve, off the
+        // floor, a lob; straight only if none of them works either: the owner's match, 2026-12-01, 4 of 18 curved)
+        static const int kAlt[4] = {HUNT_BANK, HUNT_CURVE, HUNT_FLOOR, HUNT_CEILING};
+        const bool person = !pl[opp].isBot;
+        const int style = k < 8 ? s.botStyle : person && s.botStyle != HUNT_STRAIGHT ? kAlt[(k - 8) & 3] : HUNT_STRAIGHT;
         const float later = k < 8 ? 0.f : 150.f;
         const Vec3 aim = botHuntAim(p, style, k & 7, spin, sk.aimError);
         const Vec3 dir = normalize(aim - rel);
@@ -2720,13 +2733,22 @@ void Game::botPlanShot(int p, const BotSkill& sk, int hand) {
     const int opp = botAim(p), k = s.botShotsTried++, h = s.ball.heldHand;
     const Vec3 fwd = botFacing(p).rotate({0, 0, -1});
     const Vec3 rel = botShoulder(p, h) + fwd * 0.45f;   // about where its hand lets go
+    const bool person = !pl[opp].isBot;   // (SPEKKIOCT's shapes: at a person)
     Vec3 aim = chestPoint(opp) + Vec3{rnd() - 0.5f, rnd() - 0.5f, rnd() - 0.5f} * 0.15f, spin{};
     const float sgn = rnd() < 0.5f ? -1.f : 1.f;
-    switch (k % 6) {
+    const int kind = person ? k % 8 : k % 6;   // (at a person: off the floor and a lob off the ceiling too)
+    switch (kind) {
     case 0: break;                                          // the chest
     case 1: aim.y += sgn > 0 ? 0.25f : -0.30f; break;       // the head or the hips
     case 2: aim.z += sgn * 0.22f; break;                    // a side
-    case 3: aim.z += sgn * 3.0f; break;                     // off the side wall
+    case 3:                                                 // off the side wall (at a person: at their mirror in it)
+        if (person && np == 2 && !tun.experimental) aim.z = 2.f * sgn * (kSideWall - 0.1f) - aim.z;
+        else aim.z += sgn * 3.0f;
+        break;
+    case 7:                                                 // a lob off the ceiling (the classic court; else the floor)
+        if (np == 2 && !tun.experimental) { aim.y = 2.f * (kClassicCeiling - tun.projectileRadius) - aim.y; break; }
+        [[fallthrough]];
+    case 6: aim.y = 2.f * tun.projectileRadius - aim.y; break;   // off the floor
     default: {                                              // a curve (spin about up bends it along cross(up, fwd))
         spin = kUp * (sgn * lerpf(14.f, 26.f, rnd()));
         aim -= cross(kUp, fwd) * (sgn * lerpf(0.8f, 1.5f, rnd()));
@@ -2736,7 +2758,9 @@ void Game::botPlanShot(int p, const BotSkill& sk, int hand) {
     Game g = *this;
     Ball& gb = g.pl[p].ball;
     gb.pos = rel;
-    g.launch(p, h, dir, throwSpeedFromHandSpeed(sk.throwHand, p), spin);
+    const bool surface = kind == 3 || kind == 6 || kind == 7;   // (off a wall, the floor or the ceiling)
+    const bool shapedTry = length2(spin) > 0 || surface;
+    g.launch(p, h, dir, throwSpeedFromHandSpeed(sk.throwHand, p), spin, !(person && shapedTry));   // (tried as it will go)
     float score = -100;
     const float dt = 1.f / 120;
     for (float t = 0; t < 2.5f && gb.state == BallState::Flying; t += dt) {
@@ -2748,7 +2772,11 @@ void Game::botPlanShot(int p, const BotSkill& sk, int hand) {
             if (e.type == EventType::HitPlayer && e.player == opp) {   // it scores: soon, and far from their hands
                 float far = 1.f;
                 for (int hh = 0; hh < 2; ++hh) far = std::min(far, length(pl[opp].in.hand[hh].grip.p - e.pos));
-                score = 1000.f - 150.f * t + 200.f * far + (length2(spin) > 0 || k % 6 == 3 ? 60.f : 0.f);
+                // (at a person: this ball's shape, if it is to be shaped, before any other; another shape before a
+                // straight one; a ball not to be shaped, straight first)
+                const int cls = kind == 3 ? 0 : kind == 6 ? 2 : kind == 7 ? 3 : 1;
+                const float bonus = !shapedTry ? 0.f : !person ? 60.f : !s.botShapeFirst ? -150.f : cls == s.botPrefKind ? 400.f : 150.f;
+                score = 1000.f - 150.f * t + 200.f * far + bonus;
                 done = true;
             } else if ((e.type == EventType::ShieldBlock || e.type == EventType::KnuckleBlock) && e.player == opp) {
                 score = -500;
@@ -2759,7 +2787,7 @@ void Game::botPlanShot(int p, const BotSkill& sk, int hand) {
         }
         if (done) break;
     }
-    if (score > s.botShotScore) { s.botShotScore = score; s.botShotDir = dir; s.botShotSpin = spin; }
+    if (score > s.botShotScore) { s.botShotScore = score; s.botShotDir = dir; s.botShotSpin = spin; s.botShotBank = surface; }
 }
 
 // BOT IDLE MOTION's celebrations, chosen by the moment they happen (no random draw: the bot's choices stay as they were)
@@ -3405,6 +3433,11 @@ void Game::stepBot(int p, float dt) {
                 emit(EventType::Grab, p, h, b.pos);
                 s.botTimer = botHoldTime(sk);   // (four players, BASIC's brawler: quicker)
                 s.botThrow = 0; s.botShotsTried = 0; s.botShotScore = -1e9f;
+                s.botShapeFirst = !pl[botAim(p)].isBot && (momentHash(now, p, 0x5ba9e) % 1000u) < (uint32_t)(sk.shaped * 1000.f);
+                {
+                    const uint32_t k = momentHash(now, p, 0x1ce11) % 100u;
+                    s.botPrefKind = k < 35 ? 0 : k < 70 ? 1 : k < 85 ? 2 : 3;
+                }
                 if (sk.hunts) botChooseIntent(p, sk);
             }
         }
@@ -3454,10 +3487,39 @@ void Game::stepBot(int p, float dt) {
                     Vec3 spin;
                     s.botShotDir = normalize(botHuntAim(p, HUNT_STRAIGHT, 0, spin, sk.aimError) - (botShoulder(p, h) + fwd * 0.45f));
                     s.botShotSpin = spin;
-                } else if (!(sk.planShots && s.botShotScore > 0)) {   // at the chest, off the side wall, or curved
+                } else if (!(sk.planShots && s.botShotScore > 0) && !pl[opp].isBot) {   // at a person: at the chest, off a
+                    // side wall, or curved (SPEKKIOCT, 2026-12-01: off the walls and curved as often as people throw them).
+                    // This ball's share (botShapeFirst): a bank aimed at the player's mirror in the wall or a curve aimed
+                    // out to the side and spun to bend back in (35 % each), as the hunting levels' are; off the floor or a
+                    // lob off the ceiling (15 % each; the owner, 2026-12-01: "ceiling lobs or floor bounces too"). Before
+                    // (as at a bot, below): 30 % aimed 3 m to the side, which AIM ASSIST turned back toward the player,
+                    // and 28 % spun at the chest, bending away: neither scored
                     const Vec3 rel = botShoulder(p, h) + fwd * 0.45f;
                     Vec3 target = chestPoint(opp) + Vec3{rnd() - 0.5f, rnd() - 0.5f, rnd() - 0.5f} * sk.aimError;
                     s.botShotSpin = {};
+                    const float way = rnd() < 0.5f ? -1.f : 1.f;
+                    const float pick = !s.botShapeFirst ? 1.f : s.botPrefKind == 0 ? 0.2f : s.botPrefKind == 1 ? 0.5f : s.botPrefKind == 2 ? 0.8f : 0.9f;
+                    s.botShotBank = pick < 0.35f || (pick >= 0.70f && pick < 1.f);   // (off a wall, the floor or the ceiling)
+                    const bool classic = np == 2 && !tun.experimental;
+                    if (pick < 0.35f) {   // off a side wall (four players: to one side of the line to them)
+                        if (classic) target.z = 2.f * way * (kSideWall - 0.1f) - target.z;
+                        else target += normalize(cross(kUp, target - rel)) * (way * 3.0f);
+                    } else if (pick >= 0.85f && pick < 1.f && classic) {   // a lob off the ceiling
+                        target.y = 2.f * (kClassicCeiling - tun.projectileRadius) - target.y;
+                    } else if (pick >= 0.70f && pick < 1.f) {   // off the floor
+                        target.y = 2.f * tun.projectileRadius - target.y;
+                    } else if (s.botShapeFirst) {   // curved: out to one side, bending back in
+                        const Vec3 across = np == 2 ? Vec3{0, 0, 1} : normalize(cross(kUp, target - rel));
+                        const Vec3 v = normalize(target - rel);
+                        s.botShotSpin = kUp * (way * lerpf(15.f, 24.f, rnd()) * (dot(cross(kUp, v), across) >= 0 ? 1.f : -1.f));
+                        target -= across * (way * lerpf(0.8f, 1.3f, rnd()));
+                    }
+                    s.botShotDir = normalize(target - rel);
+                } else if (!(sk.planShots && s.botShotScore > 0)) {   // at a bot: at the chest, off the side wall, or curved
+                    const Vec3 rel = botShoulder(p, h) + fwd * 0.45f;
+                    Vec3 target = chestPoint(opp) + Vec3{rnd() - 0.5f, rnd() - 0.5f, rnd() - 0.5f} * sk.aimError;
+                    s.botShotSpin = {};
+                    s.botShotBank = false;
                     if (rnd() < 0.3f) {   // off a side wall (four players: to one side of the line to them)
                         const float sw = (rnd() < 0.5f ? -1.f : 1.f) * 3.0f;
                         if (np == 2) target.z += sw; else target += normalize(cross(kUp, target - rel)) * sw;
@@ -3503,7 +3565,10 @@ void Game::stepBot(int p, float dt) {
                     b.pos = s.coach.from;
                     launch(p, h, normalize(s.coach.dir), s.coach.speed, s.coach.spin, false);
                 }
-                else launch(p, h, s.botShotDir, throwSpeedFromHandSpeed(sk.throwHand, p), s.botShotSpin, !sk.hunts);
+                else {   // (at a person, AIM ASSIST for the straight ones only: it turned a bank back toward the player)
+                    const bool shaped = !pl[botAim(p)].isBot && (length2(s.botShotSpin) > 1.f || s.botShotBank);
+                    launch(p, h, s.botShotDir, throwSpeedFromHandSpeed(sk.throwHand, p), s.botShotSpin, !sk.hunts && !shaped);
+                }
                 if (sk.hunts && s.botIntent == 0) s.botStrikeSide = -s.botStrikeSide;   // (the next strike: the other side)
                 s.botThrow = 0;
                 s.botSlap = false;

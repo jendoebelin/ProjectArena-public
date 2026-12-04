@@ -11,6 +11,29 @@
 // more than two channels are mixed down to one
 static bool parseWav(const uint8_t* d, size_t n, std::vector<float>& out, int& channels, int& rate) {
     if (n < 44 || std::memcmp(d, "RIFF", 4) || std::memcmp(d + 8, "WAVE", 4)) return false;
+    {   // IMA ADPCM (0.3.28: the shipped copy of the game's sounds, tools/compress_audio.py; the music's own format),
+        // decoded whole on load: its 'fact' chunk says how many frames, the last block's padding cut off
+        ima::Wav w;
+        if (ima::parseWav(d, n, w)) {
+            uint32_t frames = 0;
+            for (size_t q = 12; q + 8 <= n;) {
+                uint32_t sz; std::memcpy(&sz, d + q + 4, 4);
+                if (!std::memcmp(d + q, "fact", 4) && sz >= 4 && q + 12 <= n) std::memcpy(&frames, d + q + 8, 4);
+                q += 8 + (size_t)sz + (sz & 1);
+            }
+            channels = w.ch; rate = w.rate;
+            std::vector<int16_t> blk((size_t)w.spb * w.ch);
+            out.clear();
+            out.reserve((w.bytes / (size_t)w.blockAlign + 1) * (size_t)w.spb * (size_t)w.ch);
+            for (size_t b = 0; b < w.bytes; b += (size_t)w.blockAlign) {
+                const int got = ima::decodeBlock(w.data + b, std::min<size_t>((size_t)w.blockAlign, w.bytes - b), w.ch, w.spb, blk.data());
+                if (got <= 0) break;
+                for (int i = 0; i < got * w.ch; ++i) out.push_back(blk[i] / 32768.f);
+            }
+            if (frames && out.size() > (size_t)frames * w.ch) out.resize((size_t)frames * w.ch);
+            return !out.empty() && rate >= 8000 && rate <= 192000;
+        }
+    }
     size_t p = 12;
     int bits = 16, tag = 1;
     while (p + 8 <= n) {
@@ -176,9 +199,8 @@ void Audio::mix(float* out, int frames) {
     for (int32_t i = 0; i < frames * 2; ++i) out[i] = std::max(-1.f, std::min(1.f, out[i] * vol));
 }
 
-bool Audio::init() {
-    warm_.set(kWarmHz, kWarmDb);   // (WARMER: the game's sounds, sound_levels.h; set before the output starts mixing)
-    sfx_.resize(8192 * 2);
+void Audio::loadEvents() {
+    if (!eventMap_.empty()) return;
     // event -> clip mapping (audio/events.txt: "<Event> <clip>"), then the licensed sounds' own (music/events.txt,
     // app/assets_music: in the builds only, not in the public repository) over it: those events get its clips
     for (const char* path : {"audio/events.txt", "music/events.txt"}) {
@@ -195,6 +217,12 @@ bool Audio::init() {
             p = e + 1;
         }
     }
+}
+
+bool Audio::init() {
+    warm_.set(kWarmHz, kWarmDb);   // (WARMER: the game's sounds, sound_levels.h; set before the output starts mixing)
+    sfx_.resize(8192 * 2);
+    loadEvents();
 #ifdef __ANDROID__
     AAudioStreamBuilder* b = nullptr;
     if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return false;
@@ -323,20 +351,38 @@ bool Audio::cue(const std::string& key, float gain, float pan) {
 }
 
 void Audio::onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right, bool watching) {
+    std::string clip;
+    float gain = 0, pan = 0;
+    if (!eventSound(e, listener, ours, right, watching, clip, gain, pan)) return;
+    const bool duck = e.type == EventType::RoundEnd || e.type == EventType::MatchEnd;   // (the crowd's roar: under voices)
+    play(clip, gain, pan, false, duck);
+}
+
+bool Audio::samples(const std::string& clip, std::vector<float>& out, int& channels) {
+    const Clip* c = get(clip);
+    if (!c) return false;
+    out = c->samples;
+    channels = c->channels;
+    return true;
+}
+
+bool Audio::eventSound(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right, bool watching, std::string& clip,
+                       float& gain, float& pan) {
+    loadEvents();
     std::string key = eventName(e.type);
     // from the listener's side (it used to be player 0's: the orange player heard "you were hit" when they scored)
     if (e.type == EventType::HitPlayer) key = ours ? "HitPlayerSelf" : "HitPlayerOpponent";
     if (e.type == EventType::RoundEnd || e.type == EventType::MatchEnd) key += ours ? "Win" : "Lose";
     if (e.type == EventType::Throw) key = e.value < 6 ? "ThrowSlow" : e.value < 9 ? "ThrowMed" : e.value < 12 ? "ThrowFast" : "ThrowFull";
     if (e.type == EventType::KnuckleBlock && e.value >= 12.f) key = "KnucklePunch";   // (THE PUNCH LANDS: a hard one, its crack)
-    const bool duck = e.type == EventType::RoundEnd || e.type == EventType::MatchEnd;   // (the crowd's roar: under voices)
     {   // (SOUND STUDIO's choice for it)
         auto o = override_.find(key);
         if (o != override_.end()) {
             const float d = length(e.pos - listener);
-            const float gain = (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) ? 1.f : eventLevel(key, d, watching);
-            play(isSpawnSound(key) ? o->second + "#warm" : o->second, gain, clampf(dot(e.pos - listener, right) * 0.4f, -0.8f, 0.8f), false, duck);
-            return;
+            gain = (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) ? 1.f : eventLevel(key, d, watching);
+            pan = clampf(dot(e.pos - listener, right) * 0.4f, -0.8f, 0.8f);
+            clip = isSpawnSound(key) ? o->second + "#warm" : o->second;
+            return true;
         }
     }
     auto it = eventMap_.find(key);
@@ -349,11 +395,12 @@ void Audio::onEvent(const GameEvent& e, const Vec3& listener, bool ours, const V
     if (it == eventMap_.end() && e.type == EventType::Knockout) it = eventMap_.find("ShieldBreak");
     if (it == eventMap_.end() && e.type == EventType::Fizzle) it = eventMap_.find("ThrowFail");
     if (it == eventMap_.end() && e.type == EventType::RingClose) it = eventMap_.find("Countdown");
-    if (it == eventMap_.end()) return;
-    float d = length(e.pos - listener);
-    float gain = (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) ? 1.f : eventLevel(key, d, watching);   // (sound_levels.h)
-    float pan = clampf(dot(e.pos - listener, right) * 0.4f, -0.8f, 0.8f);   // court-relative pan, toward the listener's right
-    play(isSpawnSound(key) ? it->second + "#warm" : it->second, gain, pan, false, duck);   // (your new ball: deeper, softer)
+    if (it == eventMap_.end()) return false;
+    const float d = length(e.pos - listener);
+    gain = (e.pos.x == 0 && e.pos.y == 0 && e.pos.z == 0) ? 1.f : eventLevel(key, d, watching);   // (sound_levels.h)
+    pan = clampf(dot(e.pos - listener, right) * 0.4f, -0.8f, 0.8f);   // court-relative pan, toward the listener's right
+    clip = isSpawnSound(key) ? it->second + "#warm" : it->second;   // (your new ball: deeper, softer)
+    return true;
 }
 
 // ------------------------------------------------------------------ voice chat

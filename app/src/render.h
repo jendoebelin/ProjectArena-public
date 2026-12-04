@@ -23,6 +23,7 @@ struct Material {
     float emissive[4] = {0, 0, 0, 0};
     uint32_t uv = 0, flags = 0;
     GLuint diffuse = 0, mask = 0;
+    bool eye = false;   // an eyeball (its texture's name has "eye" or "iris"): THE EYES, render.cpp
 };
 
 struct Section { uint32_t first, count, material; };
@@ -39,7 +40,20 @@ struct Model {
     GLuint vaoLod = 0, iboLod = 0;
     std::vector<Section> lodSections;
     GLenum lodType = 0;
+    int lid = -1;   // BLINKING: a head's own eyes and lids (render.cpp kLids), -1: not a head
+    bool ownSkin = false;   // FACE 5 and 6: the skin lit as in 0.3.27, untinted (render.cpp kOwnSkin)
+    std::vector<GLuint> ownTextures;   // textures made for this model alone (gltf_model.cpp): freeModel frees them
     bool valid() const { return vao != 0; }
+};
+
+// BLINKING (render.cpp kLids): a FACE's eyes and upper lids, measured off its head model
+struct LidShape {
+    const char* model;
+    float c[3], r;               // the right eye's centre and the eyeball's radius (head space, m)
+    float browD, browN[3];       // the brow line: a plane past which the brows' section is the brows (no lashes)
+    float up[12], turn[12];      // across the eye: the upper lid's rim and how far it turns to shut (degrees)
+    float top[12], bottom[12];   // ... the opening seen from the front, its top and bottom (eyeball radii)
+    float uv[2];                 // the upper lid's skin, where its texture has it (FACE 5 and 6 paint theirs)
 };
 
 // a skirt's sway (TENNIS SKIRT / KILT, <model>.swish): the body's radii as a texture, the hips' centre and the most a
@@ -72,6 +86,7 @@ struct DrawParams {
     const float* twist = nullptr;   // FOREARM and UPPER ARM TWIST: 16 vec4 (avatar::Rig::twist); null: none
     // TENNIS SKIRT / KILT: the swing (x, z, twist, lift: avatar::Swish) and the garment's shape (its .swish file)
     const float* swish = nullptr;
+    float swishFlow[2] = {0, 0};   // (HOPLITE CLOAK: its ripple's phase (rad) and size (m where the weight is 1))
     const struct SwishShape* swishShape = nullptr;
     // hair under headgear: a tuckTexture() (per direction from tuckC, model space, the radius the hair stays inside)
     GLuint tuck = 0;
@@ -89,6 +104,7 @@ struct DrawParams {
     // BUILD's own bodies (0.3.27): every vertex moved, before skinning, by this 3D grid over the rest pose (0: none)
     GLuint shapeTex = 0;
     float shapeMin[3] = {0, 0, 0}, shapeInv[3] = {0, 0, 0};
+    float blink = 0.f;   // BLINKING (0.3.28): how far the eyelids are closed, 0 open .. 1 shut (main.cpp blinkAt)
 };
 
 class Renderer {
@@ -101,6 +117,13 @@ public:
     GLuint loadShapeGrid(const char* name, float mn[3], float inv[3]);
     bool init();
     bool loadModel(const char* name, Model& out);
+    // a model from memory (gltf_model.cpp: a controller's model, 0.3.28), its freeing, and textures from memory
+    bool createModel(Model& m, const void* verts, uint32_t nv, bool skinned, const uint32_t* idx, uint32_t ni,
+                     const std::vector<Section>& secs, const std::vector<Material>& mats, const char* name);
+    void freeModel(Model& m);
+    // a model's vertices replaced (the same count and layout: THE LIVE HAND, posed on the CPU each frame)
+    void updateVertices(Model& m, const void* verts, size_t bytes);
+    GLuint createTexture(int w, int h, const uint8_t* rgba, bool srgb);
     // pass 0 = opaque, pass 1 = blended
     void draw(const Model& m, const Mat4& model, const DrawParams& dp, int pass);
     void beginEye(const Mat4& view, const Mat4& proj, const Vec3& eyePos);
@@ -166,6 +189,10 @@ public:
     const Vec3& eyePos() const { return eye_; }
     // FAR AWAY off for everything (pictures: --nofar, to compare), or on (the default)
     void setFarOff(bool off) { lodOff_ = off; }
+    // PHYSICALLY BASED CHARACTERS (0.3.28, charLight): on by default; off, the avatars lit as in 0.3.27 (to compare, and
+    // to measure: gpu_profile)
+    void setCharacterLighting(bool pbr) { charPBR_ = pbr; }
+    bool characterLighting() const { return charPBR_; }
     // a mesh of the game's own making (v: position, normal, uv a vertex; one section, one material: set m.mats[0])
     void buildMesh(Model& m, const std::vector<float>& v, const std::vector<uint32_t>& idx) { buildPrimitive(m, v, idx); }
     // BLOOM: the bright parts of a finished frame (`src`, an sRGB texture w x h) blurred and their light added to
@@ -189,8 +216,9 @@ private:
     GLint uShape_ = -1, uShapeMin_ = -1, uShapeInv_ = -1;
     GLint uChestMotion_ = -1, uBeardMotion_ = -1;
     GLint uUVOff_ = -1, uErode_ = -1, uRefl_ = -1, uRim_ = -1, uPattern_ = -1, uPatCol_ = -1, uPatGlow_ = -1;
-    GLint uSkinned_ = -1, uBones_ = -1, uBend_ = -1, uPelvis_ = -1, uTwist_ = -1, uTw_ = -1, uSwish_ = -1, uSw_ = -1, uSwC_ = -1, uSwP_ = -1, uDesign_ = -1, uDesCol_ = -1, uDesGlow_ = -1;
-    GLint uChar_ = -1, uCloth_ = -1, uTuck_ = -1, uTuckC_ = -1, uDecals_ = -1, uDecalM_ = -1;
+    GLint uSkinned_ = -1, uBones_ = -1, uBend_ = -1, uPelvis_ = -1, uTwist_ = -1, uTw_ = -1, uSwish_ = -1, uSw_ = -1, uSwC_ = -1, uSwP_ = -1, uSwF_ = -1, uDesign_ = -1, uDesCol_ = -1, uDesGlow_ = -1;
+    GLint uChar_ = -1, uCloth_ = -1, uSkin_ = -1, uHair_ = -1, uEyeball_ = -1, uLid_ = -1, uLidA_ = -1, uLidB_ = -1, uLidT_ = -1, uLidG_ = -1, uLidY_ = -1, uLidS_ = -1, uLidUV_ = -1, uEyeCol_ = -1, uCharPBR_ = -1, uTuck_ = -1, uTuckC_ = -1, uDecals_ = -1, uDecalM_ = -1;
+    bool charPBR_ = true;
     GLuint fabricTex_ = 0;   // open_fabric: the knit for MAT_CLOTH
     GLint uMVP_, uModel_, uShader_, uTint_, uEmissive_, uUV_, uHasDiffuse_, uHasMask_, uTeam0_, uTeam1_, uEye_, uLightDir_;
     Mat4 view_, proj_, viewProj_;

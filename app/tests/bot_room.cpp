@@ -2,7 +2,9 @@
 // two pretend players on this PC, BOT ONE hosting and BOT TWO in its tank, both moved by the game's own practice-bot
 // brain (Game::stepBot), so the room sees two people playing and a visitor's JOIN QUEUE waits in line.
 // A developer's tool only: it talks to the relay it is given (a private one: tools/run_bot_room.py), never the
-// community server. Usage: bot_room.exe RELAY_ADDRESS [SECONDS] [BOT_LEVEL 0-5]
+// community server. Usage: bot_room.exe RELAY_ADDRESS [SECONDS] [BOT_LEVEL 0-5] [COLLISION] [one]
+// one (the owner, 2026-12-01: no one online to play, "can you join my room so i can record?"): BOT ONE alone, hosting
+// and in its tank, waiting for the visitor to queue and play it (a person to the room, so REPLAYS keeps the match)
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -42,8 +44,11 @@ int main(int argc, char** argv) {
     const char* relay = argc > 1 ? argv[1] : "127.0.0.1:47790";
     const double seconds = argc > 2 ? std::atof(argv[2]) : 3600.0;
     const int level = argc > 3 ? std::atoi(argv[3]) : 3;
+    const bool one = argc > 5 && !std::strcmp(argv[5], "one");
     Node A("BOT ONE", -4.5f), B("BOT TWO", -3.5f);
     Node* ns[2] = {&A, &B};
+    const int nNodes = one ? 1 : 2;
+    if (one) A.net.setBotFill(false);   // (alone, BOT ONE waits for you: the room's own bot would take your place)
     // the court's walls, as the game loads them (owner, 2026-11-12: without them the host's balls went through the
     // glass, "flying off knuckles out of court")
     std::vector<CollisionTri> col;
@@ -68,12 +73,13 @@ int main(int argc, char** argv) {
     int stage = 0;   // 0 online, 1 hosting, 2 the host in the tank, 3 BOT TWO joining, 4 BOT TWO queued, 5 playing
     double stageAt = now(), last = now(), lastLog = 0;
     A.net.goOnline(relay);
-    B.net.goOnline(relay);
-    std::printf("bot room: connecting to %s (bot level %d)\n", relay, level);
+    if (!one) B.net.goOnline(relay);
+    std::printf("bot room: connecting to %s (bot level %d%s)\n", relay, level, one ? ", BOT ONE alone: waiting for you" : "");
     const double t0 = now();
     while (now() - t0 < seconds) {
         const double t = now();
-        if (stage == 0 && A.net.onlineReady() && B.net.onlineReady()) { A.net.host(); stage = 1; stageAt = t; std::printf("bot room: BOT ONE hosts\n"); }
+        if (one && stage == 2 && A.net.localSlot() >= 0) { stage = 5; std::printf("bot room: BOT ONE in the tank (slot %d): queue to play it\n", A.net.localSlot()); }
+        if (stage == 0 && A.net.onlineReady() && (one || B.net.onlineReady())) { A.net.host(); stage = 1; stageAt = t; std::printf("bot room: BOT ONE hosts\n"); }
         else if (stage == 1 && t - stageAt > 0.5) { A.net.queue(true); stage = 2; stageAt = t; }
         else if (stage == 2 && !B.net.games().empty()) {
             B.net.join(B.net.games()[0].ip);
@@ -92,7 +98,7 @@ int main(int argc, char** argv) {
             g.tun.botLevel = level;
             g.tun.botAdapt = false;
             g.events.clear();
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < nNodes; ++i) {
                 Node& n = *ns[i];
                 const int s = n.net.localSlot();
                 if (s >= 0 && s < g.np && !g.pl[s].isBot) {
@@ -115,7 +121,8 @@ int main(int argc, char** argv) {
             for (const GameEvent& e : g.events) g.served_.push_back(e);
             g.events.clear();
         }
-        for (Node* n : ns) {
+        for (int ni = 0; ni < nNodes; ++ni) {
+            Node* n = ns[ni];
             if (n->game.arenaKind != ARENA_CLASSIC) n->game.useArena(ARENA_CLASSIC, col);
             PlayerInput in[kMaxPlayers];
             if (n->net.exchange(n->local, in, n->game, dt)) {

@@ -690,8 +690,13 @@ def main():
     shapes = {}
     for f in sorted(os.listdir(ASSETS)):
         if f.startswith('av_build_') and f.endswith('.grd'):
-            shutil.copyfile(os.path.join(ASSETS, f), os.path.join(out, 'grid', f))
-            shapes[f[len('av_build_'):-4]] = 'grid/' + f
+            if text_models:   # (the Claude artifact serves text only: the grid in base64, the page decodes .b64.txt)
+                with open(os.path.join(out, 'grid', f + '.b64.txt'), 'w', encoding='ascii') as g:
+                    g.write(base64.b64encode(open(os.path.join(ASSETS, f), 'rb').read()).decode('ascii'))
+                shapes[f[len('av_build_'):-4]] = 'grid/' + f + '.b64.txt'
+            else:
+                shutil.copyfile(os.path.join(ASSETS, f), os.path.join(out, 'grid', f))
+                shapes[f[len('av_build_'):-4]] = 'grid/' + f
     data = {
         'models': models,
         'shapes': shapes,   # ('m4': 'grid/av_build_m4.grd', ...)

@@ -18,9 +18,14 @@ const char* kSuit[] = {"GRID RUNNER", "ARENA JERSEY", "VANGUARD", "STREET JACKET
                        "RONIN WRAP",              // 16: PR #27, 0.3.22 (contrib/outfit/ronin-wrap; older versions: GRID RUNNER)
                        "PELURU TUXEDO", "PELURU LAYERED DRESS",    // 17, 18: PR #30, 0.3.22 (tools/build_peluru.py; the
                                                                    // dress its own skirt; older versions: GRID RUNNER)
-                       "DRAGON SILK QIPAO", "CHERRY POODLE SKIRT"};   // 19, 20: 0.3.27 (contrib/outfit; dresses, older: GRID RUNNER)
+                       "DRAGON SILK QIPAO", "CHERRY POODLE SKIRT",   // 19, 20: 0.3.27 (contrib/outfit; dresses, older: GRID RUNNER)
+                       "SCARAB", "SENTINEL",       // 21, 22: 0.3.28 (tools/build_sentinel.py; older versions: GRID RUNNER)
+                       "HOPLITE CUIRASS", "HOPLITE CLOAK"};   // 23, 24: PR #32, 0.3.28 (contrib/outfit/hoplite-cuirass,
+                                                              // tools/import_hoplite.py: leather strips that sway, 24 its
+                                                              // cloak too; older versions: GRID RUNNER)
 const char* kLower[] = {"NONE", "ATHLETIC SHORTS", "CIRCUIT SHORTS", "BIKE SHORTS",
-                        "LONG SHORTS", "TENNIS SKIRT", "KILT"};   // 4-6: PR #25 (the skirts sway; older versions: NONE)
+                        "LONG SHORTS", "TENNIS SKIRT", "KILT",   // 4-6: PR #25 (the skirts sway; older versions: NONE)
+                        "HOPLITE SKIRT"};   // 7: PR #32's strips, 0.3.28 (tools/import_hoplite.py; they sway; older: NONE)
 const char* kBody[] = {"MASCULINE", "FEMININE"};
 const char* kGauntlet[] = {"STRIKER", "TITAN", "PHANTOM", "CONTROLLER",
                            "GRAPPLER", "ARC CLAW", "REGALIA"};   // 4-6: the trigger opens them (older versions: STRIKER)
@@ -37,7 +42,9 @@ const char* kHair[] = {"NONE", "BUZZ CUT", "SWEPT", "PONYTAIL", "MOHAWK", "SPIKE
 const char* kHeadgear[] = {"NONE", "GRID HELMET", "RACER HELMET", "HOOD", "CREST HELMET", "HEADPHONES", "CAP",
                            "HORNED HELMET", "VECTOR HELMET",   // 7, 8: PR #25 (older versions: NONE)
                            "RONIN KABUTO",                     // 9: PR #27, 0.3.22 (contrib/headgear/ronin-kabuto; older: NONE)
-                           "SOMBRERO"};                        // 10: PR #30, 0.3.22 (tools/build_peluru.py; older: NONE)
+                           "SOMBRERO",                         // 10: PR #30, 0.3.22 (tools/build_peluru.py; older: NONE)
+                           "SCARAB",                           // 11: 0.3.28 (tools/build_sentinel.py; older: NONE)
+                           "HOPLITE HELM"};                    // 12: PR #32, 0.3.28 (contrib/headgear/hoplite-helm; older: NONE)
 const char* kVisor[] = {"NONE", "BAND VISOR", "FULL SHIELD", "SHADES", "GOGGLES", "HEADSET", "HALO", "SLIT VISOR"};
 const char* kMask[] = {"NONE", "MOUTH GUARD", "CYBER JAW", "BREATHER", "BANDANA", "FACEPLATE",
                        "SUGAR SKULL"};   // 6: PR #30, 0.3.22 (a mask on each face; older versions: NONE)
@@ -64,29 +71,62 @@ const Swatch kHairCol[] = {{"BLACK", 22, 20, 20},     {"DARK BROWN", 54, 36, 26}
                            {"AUBURN", 128, 52, 30},   {"COPPER", 184, 94, 44},    {"BLONDE", 214, 180, 110},
                            {"PLATINUM", 232, 224, 200}, {"SILVER", 170, 176, 184}, {"CRIMSON", 170, 20, 36},
                            {"COBALT", 34, 74, 200},   {"VIOLET", 110, 50, 190},  {"PINK", 240, 110, 170},
-                           {"NEON", 0, 0, 0}};
+                           {"NEON", 0, 0, 0},
+                           // 0.3.28 (the owner, 2026-11-29: "a variety of both realistic and cartoonish"): more natural
+                           // shades between the ones above, then more fantasy (older versions: BLACK)
+                           {"ASH BROWN", 96, 84, 72},   {"ASH BLONDE", 170, 156, 128}, {"LIGHT BROWN", 142, 102, 66},
+                           {"MAHOGANY", 90, 36, 28},    {"STRAWBERRY BLONDE", 214, 150, 110}, {"DARK BLONDE", 150, 118, 76},
+                           {"GOLDEN BLONDE", 222, 172, 80}, {"GREY", 130, 126, 122},  {"WHITE", 226, 222, 214},
+                           {"ORANGE", 236, 112, 30},    {"GREEN", 50, 160, 70},     {"TEAL", 20, 150, 150},
+                           {"LAVENDER", 184, 152, 224}};
+constexpr int kNeonHair = 12;
+const uint8_t kHairOrder[] = {0, 1, 16, 2, 13, 3, 15, 4, 18, 17, 14, 5, 19, 6, 20, 7, 21,   // natural, dark to light
+                              8, 11, 22, 23, 24, 9, 10, 25, 12};                            // fantasy, NEON last
 const Swatch kTint[] = {{"SMOKE", 30, 34, 42},   {"MIRROR", 150, 160, 175}, {"GOLD", 200, 150, 50},
                         {"ICE", 90, 170, 230},   {"MAGENTA", 190, 40, 150}, {"AMBER", 230, 130, 30},
                         {"EMERALD", 40, 170, 100}, {"TEAM", 0, 0, 0}};
 const Swatch kSkin[] = {{"PORCELAIN", 246, 222, 206}, {"FAIR", 238, 200, 176}, {"LIGHT", 226, 180, 150},
                         {"TAN", 204, 150, 112},       {"OLIVE", 176, 134, 92}, {"BROWN", 140, 94, 62},
                         {"DEEP", 100, 64, 42},        {"EBONY", 62, 40, 28},   {"CHROME", 180, 186, 196},
-                        {"ICE", 150, 200, 240},       {"GHOST", 230, 236, 245}, {"OBSIDIAN", 26, 26, 32}};
+                        {"ICE", 150, 200, 240},       {"GHOST", 230, 236, 245}, {"OBSIDIAN", 26, 26, 32},
+                        // 0.3.28: natural shades between those, and more fantasy (older versions: PORCELAIN)
+                        {"ROSY", 240, 200, 188},      {"LIGHT MEDIUM", 216, 166, 130}, {"HONEY", 196, 146, 100},
+                        {"CARAMEL", 160, 112, 74},    {"RICH BROWN", 120, 78, 50},    {"ESPRESSO", 80, 52, 36},
+                        {"GOLD", 214, 176, 92},       {"JADE", 112, 172, 142},        {"LILAC", 190, 170, 222},
+                        {"CRIMSON", 150, 44, 44}};
+const uint8_t kSkinOrder[] = {0, 12, 1, 2, 13, 3, 14, 4, 15, 5, 16, 6, 17, 7,   // natural, light to deep
+                              10, 9, 20, 19, 18, 21, 8, 11};                     // fantasy
 
 template <class T, size_t N> constexpr int count(T (&)[N]) { return (int)N; }
 
 const char* kFieldName[F_COUNT] = {"SUIT", "BUILD", "PATTERN", "MAIN COLOR", "TRIM COLOR", "GLOW", "HAIR", "HAIR COLOR",
                                    "HEADGEAR", "FACE SHIELD", "SHIELD TINT", "MASK", "SKIN", "LOWER BODY", "BODY TYPE", "GAUNTLET", "FACE",
-                                   "COUNTRY", "FACIAL HAIR", "SIDE COLOR"};
+                                   "COUNTRY", "FACIAL HAIR", "SIDE COLOR", "EYE COLOR"};
 const char* kKey[F_COUNT] = {"suit", "build", "pattern", "primary", "secondary", "glow", "hair", "haircolor",
                              "headgear", "visor", "visortint", "mask", "skin", "lower", "body", "gauntlet", "face", "nation",
-                             "facialhair", "sidecolor"};
+                             "facialhair", "sidecolor", "eyecolor"};
 
 const Nation kNations[] = {
 #include "nations.inc"
 };
+// (countries, then the teams from kFirstTeam, all under kSideBase; one more team past 240 would be read as a SIDE COLOR
+// by every headset, and the side colours must fit the 8 bits they ride in; review 2026-12-03)
+static_assert(count(kNations) < kSideBase, "countries and teams must stay under kSideBase (241)");
+static_assert(count(kNations) >= kFirstTeam - 1, "the teams start at kFirstTeam: the countries before them");
+static_assert(kSideBase + count(kSideCol) - 1 <= 256, "SIDE COLOR's colours must fit in 8 bits");
 
 float lin(uint8_t c) { return std::pow(c / 255.f, 2.2f); }
+// EYE COLOR (0.3.28): STANDARD keeps the face's own iris (its swatch only for the builder); the rest an iris colour
+// (the owner, 2026-11-29: the first list was "a little cartoonish": natural irises are muted; the fantasy ones after)
+const Swatch kEyeCol[] = {{"STANDARD", 88, 56, 32},
+                          {"DARK BROWN", 52, 32, 20},   {"BROWN", 86, 54, 30},      {"LIGHT BROWN", 120, 82, 46},
+                          {"AMBER", 160, 108, 42},      {"HAZEL", 118, 94, 52},     {"HAZEL GREEN", 98, 102, 58},
+                          {"GREEN", 76, 110, 68},       {"GREY GREEN", 104, 118, 102}, {"GREY", 120, 126, 130},
+                          {"BLUE GREY", 102, 122, 140}, {"LIGHT BLUE", 118, 154, 186}, {"BLUE", 70, 108, 158},
+                          {"DEEP BLUE", 40, 64, 118},
+                          {"VIOLET", 128, 70, 190},     {"RED", 182, 30, 40},       {"GOLD", 220, 170, 40},
+                          {"ICE", 192, 226, 246},       {"EMERALD", 20, 170, 84},   {"PINK", 232, 110, 172}};
+constexpr int kEyeNatural = 14;   // (1-13 natural; 14 on fantasy)
 void swatchLin(const Swatch& s, float out[3]) { out[0] = lin(s.r); out[1] = lin(s.g); out[2] = lin(s.b); }
 
 uint8_t* ref(AvatarDesc& d, Field f) {
@@ -137,6 +177,7 @@ const Preset kPresets[] = {
     {"PELURU DRESS", withLower(make(18, 1, 0, 13, 5, 11, 9, 0, 10, 0, 0, 6, 5), 0, 1)},
     {"VECTOR", withLower(make(14, 1, 0, 13, 1, 2, 6, 0, 8, 0, 0, 0, 1), 4, 1)},          // PR #25: its helmet, its shorts
     {"NIGHTFORGE", withLower(make(15, 3, 0, 13, 8, 2, 1, 0, 7, 0, 0, 0, 6), 4)},         // PR #25: the HORNED HELMET
+    {"HOPLITE", withLower(make(kSuitHopliteCloak, 4, 0, 10, 8, 2, 0, 0, kGearHoplite, 0, 0, 0, 4), kLowerHoplite)},   // PR #32: crimson cloak, gilt trim, its skirt
 };
 
 }  // namespace
@@ -153,6 +194,7 @@ int fieldCount(Field f) {
     case F_NATION: return nationCount() + 1;
     case F_FACIALHAIR: return count(kFacialHair);
     case F_SIDECOLOR: return count(kSideCol);
+    case F_EYECOLOR: return count(kEyeCol);
     default: return 1;
     }
 }
@@ -178,6 +220,7 @@ const char* optionName(Field f, int i) {
     case F_NATION: return i == 0 ? "NONE" : kNations[i - 1].name;
     case F_FACIALHAIR: return kFacialHair[i];
     case F_SIDECOLOR: return kSideCol[i].name;
+    case F_EYECOLOR: return kEyeCol[i].name;
     default: return "?";
     }
 }
@@ -187,6 +230,8 @@ uint8_t get(const AvatarDesc& d, Field f) {
     if (f == F_FACE) return (uint8_t)faceOf(d);
     if (f == F_VISORTINT) return (uint8_t)(d.visorTint & kTintBits);   // (its top bit: FACE's third; bits 3-5 FACIAL HAIR)
     if (f == F_FACIALHAIR) return (uint8_t)facialHairOf(d);
+    if (f == F_MASK) return (uint8_t)maskOf(d);           // (bits 3-5: EYE COLOR)
+    if (f == F_EYECOLOR) return (uint8_t)eyeColorOf(d);
     if (f == F_SIDECOLOR) return (uint8_t)sideColorOf(d);
     if (f == F_NATION) return (uint8_t)nationOf(d);
     if (f == F_GAUNTLET) return (uint8_t)gauntletOf(d);
@@ -205,6 +250,8 @@ void set(AvatarDesc& d, Field f, int v) {
     // (each in its own bits: a tint of 12 in a hand-edited avatar.cfg was MAGENTA with a MUSTACHE; out of range: none)
     else if (f == F_VISORTINT) d.visorTint = (uint8_t)((d.visorTint & ~kTintBits) | (v >= 0 && v <= kTintBits ? v : 0));
     else if (f == F_FACIALHAIR) d.visorTint = (uint8_t)((d.visorTint & ~kFacialHairBits) | ((v >= 0 && v < 8 ? v : 0) << kFacialHairShift));
+    else if (f == F_MASK) d.mask = (uint8_t)((d.mask & ~kMaskBits) | (v >= 0 && v <= kMaskBits ? v : 0));
+    else if (f == F_EYECOLOR) d.mask = (uint8_t)((d.mask & ~kEyeBits) | ((v >= 0 && v < 32 ? v : 0) << kEyeShift));
     else if (f == F_NATION) setNation(d, v);
     // (STANDARD clears a side colour, never a country: avatar.cfg's sidecolor=0 comes after its nation)
     else if (f == F_SIDECOLOR) { if (v > 0) setNation(d, kSideBase + v - 1); else if (sideColorOf(d)) setNation(d, 0); }
@@ -214,7 +261,8 @@ void set(AvatarDesc& d, Field f, int v) {
 }
 
 bool isColor(Field f) {
-    return f == F_PRIMARY || f == F_SECONDARY || f == F_GLOW || f == F_HAIRCOLOR || f == F_VISORTINT || f == F_SKIN || f == F_SIDECOLOR;
+    return f == F_PRIMARY || f == F_SECONDARY || f == F_GLOW || f == F_HAIRCOLOR || f == F_VISORTINT || f == F_SKIN || f == F_SIDECOLOR ||
+           f == F_EYECOLOR;
 }
 
 void optionColor(Field f, int i, const float team[3], float out[3]) {
@@ -227,6 +275,7 @@ void optionColor(Field f, int i, const float team[3], float out[3]) {
     case F_HAIRCOLOR: s = &kHairCol[i]; break;
     case F_VISORTINT: s = &kTint[i]; break;
     case F_SKIN: s = &kSkin[i]; break;
+    case F_EYECOLOR: s = &kEyeCol[i]; break;
     case F_SIDECOLOR: {   // (STANDARD: the end's own)
         const float* c = i ? kSideCol[i].rgb : team;
         out[0] = c[0]; out[1] = c[1]; out[2] = c[2];
@@ -235,7 +284,7 @@ void optionColor(Field f, int i, const float team[3], float out[3]) {
     default: return;
     }
     if ((f == F_GLOW && i == 0) || (f == F_VISORTINT && i == count(kTint) - 1)) { out[0] = team[0]; out[1] = team[1]; out[2] = team[2]; return; }
-    if (f == F_HAIRCOLOR && i == count(kHairCol) - 1) { out[0] = team[0]; out[1] = team[1]; out[2] = team[2]; return; }   // NEON: shown in team colour
+    if (f == F_HAIRCOLOR && i == kNeonHair) { out[0] = team[0]; out[1] = team[1]; out[2] = team[2]; return; }   // NEON: shown in team colour
     swatchLin(*s, out);
 }
 
@@ -244,9 +293,12 @@ void sanitize(AvatarDesc& d) {
     d.pattern = (uint8_t)(d.pattern & ~kOwnKitBit);
     const uint8_t faceHigh = (uint8_t)(d.visorTint & kFaceHighBit);   // (FACE's third bit, kept apart from the tint)
     int facial = facialHairOf(d);                                       // (FACIAL HAIR, the same)
+    int eyes = eyeColorOf(d);                                           // (EYE COLOR, in MASK's bits 3-5)
     d.visorTint = (uint8_t)(d.visorTint & kTintBits);
+    d.mask = (uint8_t)(d.mask & kMaskBits);
     for (int f = 0; f < F_COUNT; ++f) {
-        if (f == F_BODY || f == F_FACE || f == F_NATION || f == F_GAUNTLET || f == F_FACIALHAIR || f == F_SIDECOLOR) continue;
+        if (f == F_BODY || f == F_FACE || f == F_NATION || f == F_GAUNTLET || f == F_FACIALHAIR || f == F_SIDECOLOR ||
+            f == F_EYECOLOR) continue;
         uint8_t* v = ref(d, (Field)f);
         if (*v >= fieldCount((Field)f)) *v = 0;
     }
@@ -258,6 +310,8 @@ void sanitize(AvatarDesc& d) {
     if (face & 4) d.visorTint = (uint8_t)(d.visorTint | kFaceHighBit);
     if (facial >= fieldCount(F_FACIALHAIR)) facial = 0;
     d.visorTint = (uint8_t)(d.visorTint | (facial << kFacialHairShift));
+    if (eyes >= fieldCount(F_EYECOLOR)) eyes = 0;
+    d.mask = (uint8_t)(d.mask | (eyes << kEyeShift));
     d.gauntlet = (uint8_t)gauntletOf(d);
     setNation(d, n);
     if (own && n && n < kSideBase) d.pattern = (uint8_t)(d.pattern | kOwnKitBit);
@@ -276,13 +330,14 @@ void setOwnKit(AvatarDesc& d, bool own) {
     d.pattern = (uint8_t)((d.pattern & ~kOwnKitBit) | (own && nationOf(d) ? kOwnKitBit : 0));
 }
 
-std::vector<int> nationOrder(const int* picks) {
+std::vector<int> nationOrder(const int* picks, bool teams) {
     auto key = [](int n) {
         const char* s = kNations[n - 1].name;
         return std::strncmp(s, "THE ", 4) == 0 ? s + 4 : s;
     };
     std::vector<int> v;
-    for (int n = 1; n <= nationCount(); ++n) v.push_back(n);
+    for (int n = 1; n <= nationCount(); ++n)
+        if (isTeam(n) == teams) v.push_back(n);
     std::stable_sort(v.begin(), v.end(), [&](int x, int y) {
         const int px = picks ? std::max(0, picks[x]) : 0, py = picks ? std::max(0, picks[y]) : 0;
         if (px != py) return px > py;
@@ -433,7 +488,7 @@ AvatarDesc randomLook(uint32_t seed) {
     d.glow = (uint8_t)(pick(s, 5) < 2 ? 0 : pick(s, count(kGlowCol)));
     d.headgear = (uint8_t)(pick(s, 2) == 0 ? 0 : pick(s, count(kHeadgear)));
     d.hair = (uint8_t)pick(s, count(kHair));
-    d.hairColor = (uint8_t)(pick(s, 5) == 0 ? 7 + pick(s, count(kHairCol) - 7) : pick(s, 7));
+    d.hairColor = (uint8_t)(pick(s, 5) == 0 ? 7 + pick(s, count(kHairCol) - 7) : pick(s, 7));   // (re-drawn below: 0.3.28)
     d.visor = (uint8_t)(pick(s, 10) < 3 ? 0 : pick(s, count(kVisor)));
     d.visorTint = (uint8_t)pick(s, count(kTint));   // (FACE's third bit set below, with the face)
     d.mask = (uint8_t)(pick(s, 10) < 6 ? 0 : pick(s, count(kMask)));
@@ -444,6 +499,21 @@ AvatarDesc randomLook(uint32_t seed) {
     d.gauntlet = (uint8_t)pick(s, 3);
     // FACIAL HAIR: a masculine face now and then (a third of them), drawn last so the looks before stay as they were
     if (bodyType(d) == 0 && pick(s, 3) == 0) set(d, F_FACIALHAIR, 1 + pick(s, count(kFacialHair) - 1));
+    // EYE COLOR (0.3.28): half keep the face's own; drawn last too
+    if (pick(s, 2) == 0) set(d, F_EYECOLOR, pick(s, 5) ? 1 + pick(s, kEyeNatural - 1) : kEyeNatural + pick(s, count(kEyeCol) - kEyeNatural));
+    // HAIR COLOR and SKIN from the 0.3.28 lists: mostly natural (17 and 14 of them), now and then a fantasy one
+    d.hairColor = kHairOrder[pick(s, 6) ? pick(s, 17) : 17 + pick(s, count(kHairOrder) - 17)];
+    d.skin = kSkinOrder[pick(s, 10) ? pick(s, 14) : 14 + pick(s, count(kSkinOrder) - 14)];
+    // the machines (0.3.28): one bot in eight, SCARAB's head over the SCARAB or SENTINEL suit, in machine colours (black
+    // or graphite under TRIM metal of silver or white, OBSIDIAN or CHROME at the joints), waist up; its GLOW as drawn
+    if (pick(s, 8) == 0) {
+        d.suit = (uint8_t)(pick(s, 2) == 0 ? kSuitSentinel : kSuitScarab);
+        d.headgear = (uint8_t)kGearScarab;
+        d.primary = (uint8_t)(pick(s, 3) ? 13 : 0);
+        d.secondary = (uint8_t)(pick(s, 3) ? 1 : 2);
+        d.skin = (uint8_t)(pick(s, 3) ? 11 : 8);
+        d.lower = 0;
+    }
     return d;
 }
 
@@ -460,6 +530,8 @@ void channelColors(const AvatarDesc& in, const float team[3], float out[CH_COUNT
         glowOf(N->kit[2], N->team[0], out[CH_GLOW]);
     }
     optionColor(F_SKIN, d.skin, team, out[CH_SKIN]);
+    if (const int e = eyeColorOf(d)) optionColor(F_EYECOLOR, e, team, out[CH_EYE]);   // (alpha 1: recoloured)
+    else out[CH_EYE][3] = 0;                                                             // (the face's own)
     const int tint = d.visorTint & kTintBits;   // (its top bit is FACE's, bits 3-5 FACIAL HAIR)
     optionColor(F_VISORTINT, tint, team, out[CH_VISOR]);
     if (neonHair(d)) for (int k = 0; k < 3; ++k) out[CH_HAIR][k] = out[CH_GLOW][k];
@@ -471,7 +543,16 @@ void channelColors(const AvatarDesc& in, const float team[3], float out[CH_COUNT
     for (int k = 0; k < 3; ++k) out[CH_GLOW][k] *= 1.15f;   // glow lines are unlit: a little over white for punch
 }
 
-bool neonHair(const AvatarDesc& d) { return d.hairColor == count(kHairCol) - 1; }
+bool neonHair(const AvatarDesc& d) { return d.hairColor == kNeonHair; }
+
+int stepOption(Field f, int cur, int dir) {
+    const uint8_t* order = f == F_HAIRCOLOR ? kHairOrder : f == F_SKIN ? kSkinOrder : nullptr;
+    const int n = f == F_HAIRCOLOR ? count(kHairOrder) : f == F_SKIN ? count(kSkinOrder) : fieldCount(f);
+    if (!order) return ((cur + dir) % n + n) % n;
+    int at = 0;
+    for (int i = 0; i < n; ++i) if (order[i] == cur) at = i;
+    return order[((at + dir) % n + n) % n];
+}
 const char* patternTexture(int pattern) { return pattern > 0 && pattern < count(kPattern) ? kPatternTex[pattern] : nullptr; }
 
 std::string toText(const AvatarDesc& d) {
@@ -655,6 +736,35 @@ Mat4 affineInverse(const Mat4& m) {
     r.m[2] = (a[1] * a[6] - a[5] * a[2]) * id;       r.m[6] = (a[4] * a[2] - a[0] * a[6]) * id;       r.m[10] = (a[0] * a[5] - a[4] * a[1]) * id;
     for (int i = 0; i < 3; ++i) r.m[12 + i] = -(r.m[i] * a[12] + r.m[4 + i] * a[13] + r.m[8 + i] * a[14]);
     return r;
+}
+
+static bool g_ctlWristOn[2] = {false, false};
+static Vec3 g_ctlWrist[2];
+void setControllerWrist(int h, const Vec3& p) {
+    g_ctlWrist[h & 1] = p;
+    g_ctlWristOn[h & 1] = true;
+}
+static uint32_t g_roundStyles[2] = {0, 0};
+static Vec3 g_roundWrist[2];
+void setRoundWrist(int h, uint32_t styles, const Vec3& inGrip) {
+    g_roundStyles[h & 1] = styles;
+    g_roundWrist[h & 1] = inGrip;
+}
+static struct { bool ok = false; Vec3 w; Pose grip; } g_liveWrist[2];
+void setLiveWrist(int h, bool ok, const Vec3& inGrip, const Pose& grip) {
+    if (h < 0 || h > 1) return;
+    g_liveWrist[h].ok = ok;
+    g_liveWrist[h].w = inGrip;
+    g_liveWrist[h].grip = grip;
+}
+static bool liveWristOf(int h, const Pose& grip, Vec3& w) {
+    const auto& L = g_liveWrist[h];
+    if (!L.ok || length(L.grip.p - grip.p) > 1e-5f ||
+        std::fabs(L.grip.q.x - grip.q.x) + std::fabs(L.grip.q.y - grip.q.y) + std::fabs(L.grip.q.z - grip.q.z) +
+                std::fabs(L.grip.q.w - grip.q.w) > 1e-5f)
+        return false;
+    w = L.w;
+    return true;
 }
 
 RigTuning& rigTuning() { static RigTuning t; return t; }
@@ -1089,7 +1199,15 @@ RigFrame frameOf(const PlayerInput& in, const AvatarDesc& d) {
         // the forearm ends inside the gauntlet's bracer or cuff (RigTuning forearmEnd, carried with the cuff when the
         // tuning tool moves it; the classic lancer's wrist ring, tools/blender/make_props.py)
         const Vec3 fe{side * T.forearmEnd.x, T.forearmEnd.y, T.forearmEnd.z};
-        F.W[k] = in.hand[k].grip.transform(plateGauntlet(gauntletOf(in.avatar)) ? cuffPose(k == 0).transform(fe) : Vec3{side * 0.004f, -0.042f, 0.105f});
+        const int gk = gauntletOf(in.avatar);
+        const bool round = plateGauntlet(gk) && (g_roundStyles[k] >> gk & 1u);   // (a plate round the controller)
+        Vec3 fw = gk == 3 && g_ctlWristOn[k] ? g_ctlWrist[k]   // (the hand round the real controller)
+                  : round                    ? g_roundWrist[k]
+                                             : Vec3{side * 0.004f, -0.042f, 0.105f};
+        // (THE LIVE HAND: yours, where it is posed; never a CONTROLLER drawn as its old fist, with no controller model:
+        // its forearm ends in that fist, review 2026-12-03)
+        if ((gk == 3 && g_ctlWristOn[k]) || round) liveWristOf(k, in.hand[k].grip, fw);
+        F.W[k] = in.hand[k].grip.transform(plateGauntlet(gk) && !round ? cuffPose(k == 0).transform(fe) : fw);
         F.natural[k] = length(K.elbow[k] - K.shoulder[k]) * T.upperLen + length(K.wrist[k] - K.elbow[k]) * T.foreLen;
     }
     return F;
@@ -1529,16 +1647,31 @@ void poseBotHips(Rig& r, const PlayerInput& in, int slot, float sideMetres) {
 // (0.12 s), a step back in time or another skirt: afresh, at rest.
 namespace {
 struct SwishStyle { float omega, damping, maxOffset, maxTwist, drag, inertia, turnLag; };
-const SwishStyle kSwish[3] = {{11.f, 0.61f, 0.065f, 0.23f, 0.025f, 0.007f, 0.10f},    // the tennis skirt
+const SwishStyle kSwish[5] = {{11.f, 0.61f, 0.065f, 0.23f, 0.025f, 0.007f, 0.10f},    // the tennis skirt
                               {8.f, 0.72f, 0.05f, 0.17f, 0.020f, 0.006f, 0.12f},      // the kilt
                               // the CHERRY POODLE SKIRT, a full circle skirt (the owner, 2026-11-27: "the poodle skirt
                               // needs to swish way more"): it trails further and slower, swings back past the middle
                               // before it settles, and twirls behind a turn
-                              {6.5f, 0.38f, 0.17f, 0.55f, 0.070f, 0.020f, 0.28f}};
+                              {6.5f, 0.38f, 0.17f, 0.55f, 0.070f, 0.020f, 0.28f},
+                              // HOPLITE SKIRT (PR #32): its leather strips, stiff (a little swing, quick to settle)
+                              {9.f, 0.55f, 0.045f, 0.12f, 0.020f, 0.008f, 0.10f},
+                              // HOPLITE CLOAK: loose cloth from the shoulders (the owner, 2026-11-30: "the cape doesn't
+                              // sway enough, really make it flowy"): it trails well behind a run, swings slowly back past
+                              // the middle, twists far behind a turn; and ripples (flowAmount, render.cpp uSwF)
+                              {3.6f, 0.30f, 0.30f, 0.60f, 0.150f, 0.035f, 0.40f}};
 }  // namespace
 
 int swishKind(const AvatarDesc& d) {   // (PELURU LAYERED DRESS: its skirt sways as the tennis skirt does; the POODLE SKIRT its own)
-    return d.suit == kSuitDress ? 0 : d.suit == kSuitPoodle ? 2 : fullDress(d.suit) ? -1 : d.lower == 5 ? 0 : d.lower == 6 ? 1 : -1;
+    return d.suit == kSuitDress ? 0 : d.suit == kSuitPoodle ? 2 : fullDress(d.suit) ? -1 : d.lower == 5 ? 0 : d.lower == 6 ? 1 :
+           d.lower == kLowerHoplite ? 3 : -1;
+}
+
+int capeKind(const AvatarDesc& d) { return d.suit == kSuitHopliteCloak ? 4 : -1; }
+
+float flowAmount(const Swish& s) {
+    if (s.kind != 4) return 0.f;
+    const float run = std::min(1.f, std::hypot(s.fvx, s.fvz) / 2.5f);
+    return 0.010f + 0.035f * run;
 }
 
 void stepSwish(Swish& s, int kind, float px, float pz, float yaw, double now) {
@@ -1586,13 +1719,21 @@ void stepSwish(Swish& s, int kind, float px, float pz, float yaw, double now) {
             if (s.twist * s.vt > 0) s.vt = 0;
         }
     }
+    if (kind == 4) {   // (the cloak's ripple: a slow wave at rest, quicker as you move, down its length)
+        const float run = std::min(1.f, std::hypot(s.fvx, s.fvz) / 2.5f);
+        s.flow = std::fmod(s.flow + dt * (1.6f + 4.0f * run), 6.2831853f * 64.f);
+    }
     s.time = now; s.px = px; s.pz = pz; s.yaw = yaw;
 }
 
-// The current feminine tops are built on the same template. Keep the chest plates and
-// chest-mounted rigging on Vanguard, Pilot and Nightforge rigid, not the cloth underneath.
+// The current feminine tops are built on the same template: every one of them moves (the plates, harness and piping on
+// it with the cloth, in the same envelope, so nothing parts from what it lies on). Issue #31's patch kept VANGUARD's
+// chest plate, PILOT's harness and NIGHTFORGE's armour still; the owner, 2026-11-30: "vanguard and one other newer
+// costume doesn't allow the chest movement"
 static bool flexibleChest(const AvatarDesc& d) {
-    return bodyType(d) == 1 && d.suit <= kSuitPoodle && d.suit != 2 && d.suit != 7 && d.suit != 15;   // (19, 20: silk, a blouse)
+    // (19, 20: silk, a blouse; 21-24, SCARAB, SENTINEL and the HOPLITE suits, too: the owner, 2026-11-30, "the chest
+    // physics have not been applied to this outfit or the other two new ones")
+    return bodyType(d) == 1 && d.suit <= kSuitHopliteCloak;
 }
 
 static void stepChest(ChestMotion& s, const AvatarDesc& d, const Pose& torso, bool tracked, double now) {
@@ -1646,7 +1787,7 @@ static void stepChest(ChestMotion& s, const AvatarDesc& d, const Pose& torso, bo
 
 static void stepBeard(BeardMotion& s, const AvatarDesc& d, const Pose& head, bool tracked, double now) {
     const int style = facialHairOf(d);
-    if (!tracked || !style || d.mask) { s = {}; return; }
+    if (!tracked || !style || maskOf(d)) { s = {}; return; }
     const Vec3 anchor = head.transform({0, -0.12f, -0.07f});   // (the chin, head space)
     if (!std::isfinite(length2(anchor)) || !std::isfinite(now)) { s = {}; return; }
     const float dt = float(now - s.time);
@@ -1733,6 +1874,7 @@ void stepRig(RigState& st, const PlayerInput& in, const AvatarDesc& d, double no
     // each shoulder's swing, the same way (40 cm a second at most, contact first)
     const Pose torso = torsoAt(F, posture);
     stepSwish(st.swish, swishKind(d), torso.p.x, torso.p.z, st.torso.x, now);   // (TENNIS SKIRT / KILT)
+    stepSwish(st.cape, capeKind(d), torso.p.x, torso.p.z, st.torso.x, now);     // (HOPLITE CLOAK)
     if (chestVisible) stepChest(st.chest, d, torso, in.headTracked, visualFrame >= 0.0 ? visualFrame : now);
     if (chestVisible) stepBeard(st.beard, uniform(d), in.head, in.headTracked, visualFrame >= 0.0 ? visualFrame : now);
     const Mat4 torsoSkin = Mat4::fromPose(torso, F.scale);
@@ -1880,8 +2022,12 @@ void drawList(const Rig& r, const PlayerInput& in, const AvatarDesc& din, std::v
     // (the QIPAO and the POODLE SKIRT under a COUNTRY KIT of MY OUTFIT: their country versions, the silk and the felt in
     // the flag's colours, tools/build_country_kits.py; the owner, 2026-11-27: "the new outfits not changing to the
     // country colors")
-    const bool kitted = nationOf(d) && (d.suit == kSuitQipao || d.suit == kSuitPoodle);
-    std::snprintf(name, sizeof name, kitted ? "av_top_%dc_%c" : "av_top_%d_%c", d.suit, bk);
+    // (the HOPLITE suits too: their bronze in the flag's main colour, the tunic and cloak its second, tools/import_hoplite.py;
+    // the owner, 2026-11-30: "The hoplite doesn't do really follow country flag colors")
+    const bool kitted = nationOf(d) && (d.suit == kSuitQipao || d.suit == kSuitPoodle || d.suit == kSuitHoplite ||
+                                        d.suit == kSuitHopliteCloak);
+    std::snprintf(name, sizeof name, kitted ? "av_top_%dc_%c" : coatWithoutSkirt(d.suit, d.lower) ? "av_top_%ds_%c" : "av_top_%d_%c",
+                  d.suit, bk);
     add(name, I, false, topFlags);
     // (FACE 6's masculine head has a beard painted into its skin: always its plain-skinned copy, tools/build_facial_hair.py
     // shaven(). With facial hair worn the painted stubble showed around it; and with NONE it was still stubble, the
@@ -1892,10 +2038,22 @@ void drawList(const Rig& r, const PlayerInput& in, const AvatarDesc& din, std::v
     if (fullDress(d.suit)) {}   // PELURU LAYERED DRESS, QIPAO, POODLE SKIRT: their skirts in the LOWER BODY's place (nothing under it)
     else if (ownLower(d.suit, d.lower))   // VECTOR and NIGHTFORGE: their own shorts; the TUXEDO: its own lower bodies
         { std::snprintf(name, sizeof name, "av_sbottom_%d_%d_%c", d.suit, d.lower, bk); add(name, I, false, PART_SKINNED); }
-    else if (d.lower) { std::snprintf(name, sizeof name, "av_bottom_%d_%c", d.lower, bk); add(name, I, false, PART_SKINNED); }
+    else if (d.lower) {   // (the HOPLITE SKIRT with a country: its leather in the flag's main colour)
+        std::snprintf(name, sizeof name, nationOf(d) && d.lower == kLowerHoplite ? "av_bottom_%dc_%c" : "av_bottom_%d_%c", d.lower, bk);
+        add(name, I, false, PART_SKINNED);
+    }
     else { std::snprintf(name, sizeof name, "av_wfade_%c", bk); add(name, I, false, PART_SKINNED); }
-    if (d.headgear) { std::snprintf(name, sizeof name, "av_gear_%d_%c", d.headgear, bk); add(name, head, false); }
-    else if (lod && d.hair) { std::snprintf(name, sizeof name, "av_hair_%d_%c", d.hair, bk); add(name, head, false, neonHair(d) ? PART_NEON : 0); }
+    const bool kitGear = nationOf(d) && d.headgear == kGearHoplite;   // (the HOPLITE HELM with a country: its shell the flag's)
+    if (d.headgear) { std::snprintf(name, sizeof name, kitGear ? "av_gear_%dc_%c" : "av_gear_%d_%c", d.headgear, bk); add(name, head, false); }
+    if (d.headgear == kGearScarab && !lod) {   // SCARAB: its antennae, which swing as hair does
+        std::snprintf(name, sizeof name, "av_gear_%da_%c", kGearScarab, bk);
+        add(name, head, false, PART_HAIR);
+    }
+    if (d.headgear == kGearHoplite) {   // HOPLITE HELM: its horsehair swings as hair does (far away: as made, still)
+        std::snprintf(name, sizeof name, kitGear ? "av_gear_%dac_%c" : "av_gear_%da_%c", kGearHoplite, bk);   // (its second colour)
+        add(name, head, false, lod ? 0 : PART_HAIR);
+    }
+    else if (lod && d.hair && !machineHead(d) && !hiddenUnder(d)) { std::snprintf(name, sizeof name, "av_hair_%d_%c", d.hair, bk); add(name, head, false, neonHair(d) ? PART_NEON : 0); }
     if (lod) return;   // miniatures: the silhouette is enough
     if (d.suit >= 10 && d.suit <= 13) {   // CIRCUIT RUNNER and the LIVE suits: the pulses along their raised traces (scrolled by the game)
         std::snprintf(name, sizeof name, "av_tpulse_%d_%c", d.suit, bk);
@@ -1903,11 +2061,13 @@ void drawList(const Rig& r, const PlayerInput& in, const AvatarDesc& din, std::v
     }
     // hair under every headgear: the game keeps it inside the helmet, hood or cap, so what shows is what would (a
     // ponytail from under a helmet's rim, a fringe in a hood)
-    if (d.hair) {
+    if (d.hair && !machineHead(d) && !hiddenUnder(d)) {   // (SCARAB: a whole head, nothing under it; DREADLOCKS)
         const uint8_t hf = uint8_t(PART_HAIR | (neonHair(d) ? PART_NEON : 0));
         std::snprintf(name, sizeof name, "av_hair_%d_%c", d.hair, bk);
         add(name, head, false, hf);
-        if (d.hair == 3 || d.hair == 7 || d.hair == 9) {   // PONYTAIL's tail, TOP KNOT's ends, HIGH PIGTAILS: parts of their own (they swing)
+        // (PONYTAIL's tail not under the HOPLITE HELM: it came out under the rim where the helm's own tassel hangs and the
+        // two ran through each other; the owner, 2026-11-30: "take the ponytail away during the hoplite helm also, it clips")
+        if ((d.hair == 3 && d.headgear != kGearHoplite) || d.hair == 7 || (d.hair == kHairHighPigtails && !closedHelmet(d.headgear))) {   // PONYTAIL's tail, TOP KNOT's ends, HIGH PIGTAILS: parts of their own (they swing)
             std::snprintf(name, sizeof name, "av_hair_%dt_%c", d.hair, bk);
             add(name, head, false, hf);
         }
@@ -1915,14 +2075,14 @@ void drawList(const Rig& r, const PlayerInput& in, const AvatarDesc& din, std::v
     // face shields and masks are fitted to each face (the game falls back to the base head's if one is missing)
     // FACIAL HAIR: fitted to each face, skinned as the head is, in the hair colour; under a mask (it covers the mouth
     // and jaw) none shows
-    if (const int fh = facialHairOf(d); fh && !d.mask) {
+    if (const int fh = facialHairOf(d); fh && !maskOf(d) && !machineHead(d)) {
         std::snprintf(name, sizeof name, "av_fhair_%d_%s", fh, fk);
         add(name, I, false, uint8_t(PART_SKINNED | PART_BEARD_MOTION | (neonHair(d) ? PART_NEON : 0)));
     }
-    if (d.visor) { std::snprintf(name, sizeof name, "av_visor_%d_%s", d.visor, fk); add(name, head, false); }
+    if (d.visor && !machineHead(d)) { std::snprintf(name, sizeof name, "av_visor_%d_%s", d.visor, fk); add(name, head, false); }
     // (the BANDANA's point below the chin swings, its cloth drawn as hair is: av_mask_4_*.swing)
-    if (d.mask) { std::snprintf(name, sizeof name, "av_mask_%d_%s", d.mask, fk); add(name, head, false, d.mask == 4 ? PART_HAIR : 0); }
-    if (d.mask == 4) {   // BANDANA: its two tails, a part of their own (one per body, every face): they swing as hair does
+    if (const int mk = machineHead(d) ? 0 : maskOf(d)) { std::snprintf(name, sizeof name, "av_mask_%d_%s", mk, fk); add(name, head, false, mk == 4 ? PART_HAIR : 0); }
+    if (maskOf(d) == 4 && !machineHead(d)) {   // BANDANA: its two tails, a part of their own (one per body, every face): they swing as hair does
         std::snprintf(name, sizeof name, "av_mask_4t_%c", bk);
         add(name, head, false, PART_HAIR);
     }

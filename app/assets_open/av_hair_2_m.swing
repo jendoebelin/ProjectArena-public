@@ -1,8 +1,8 @@
 # av_hair_2_m: hair swing rig (tools/build_open_assets.py; the game: app/src/main.cpp swingBones)
 centre 0.00000 0.02550 0.08440
-chain 260 10 1 6
+chain 170 7 1 10 1.95
 0.00000 0.02550 0.08440
 0.00041 0.06907 0.04382
-chain 260 10 1 6
+chain 170 7 1 10 2.28
 0.00000 0.02550 0.08440
 -0.00005 0.06269 0.10701

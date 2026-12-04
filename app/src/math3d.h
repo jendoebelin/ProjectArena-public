@@ -65,6 +65,7 @@ inline Quat nlerp(const Quat& a, Quat b, float t) {
     if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0) b = {-b.x, -b.y, -b.z, -b.w};
     Quat r{lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.z, b.z, t), lerpf(a.w, b.w, t)};
     float l = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+    if (!(l > 1e-12f)) return Quat{};   // (zero ones: none, never NaN)
     return {r.x / l, r.y / l, r.z / l, r.w / l};
 }
 

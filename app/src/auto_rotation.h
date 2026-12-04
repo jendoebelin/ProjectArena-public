@@ -13,7 +13,7 @@
 namespace autorot {
 
 struct Item {
-    bool mine = false;   // one of MY CAMERAS (id: its number from 0), or a preset (id: the view, 1-12)
+    bool mine = false;   // one of MY CAMERAS (id: its number from 0), or a preset (id: the view, 1-13, not 10 or 11)
     int id = 1;
     bool on = true;      // IN AUTO
     float hold = 9.f;    // a preset's seconds (a camera of yours keeps its own hold, shared with the headset)
@@ -21,11 +21,15 @@ struct Item {
 
 // the presets in the order AUTO played them (1 side, 6 blue's eyes, 3 blue end, 2 high, 7 orange's eyes, 4 orange end),
 // then 5 TOP, which it never played; then 8 CORNER and 9 COURTSIDE (2026-11-19), in AUTO, and unticked in a list the
-// streamer had made before them; then the follow views, 10 TRACKING, 11 BALL CAM, 12 UNDER FIRE (2026-11-21), in the
-// list but not ticked until the streamer ticks them (AUTO plays as it did)
-static const int kPresets[12] = {1, 6, 3, 2, 7, 4, 5, 8, 9, 10, 11, 12};
+// streamer had made before them; then the follow views 12 UNDER FIRE (2026-11-21) and 13 THROWER (2026-12-01), in the
+// list but not ticked until the streamer ticks them (AUTO plays as it did). Not in the list at all: 10 TRACKING and 11
+// BALL CAM (the owner, 2026-12-01: they "are hard to watch, the action happens too fast from the wrong angle" and
+// "cannot be regular presets in the auto shuffle without some improvements to viewability"); picked by hand only (T, B),
+// and out of a list the streamer saved with them in it
+static const int kPresets[11] = {1, 6, 3, 2, 7, 4, 5, 8, 9, 12, 13};
 static const int kTopPreset = 5;   // (the one AUTO leaves out)
-static const int kLastPreset = 12;
+static const int kLastPreset = 13;
+inline bool inList(int id) { return id >= 1 && id <= kLastPreset && id != 10 && id != 11; }   // (a preset AUTO may play)
 inline bool offAtFirst(int id) { return id == kTopPreset || id >= 10; }   // (in the list, not ticked)
 static const float kPresetHolds[4] = {2, 4, 9, 15};
 
@@ -49,7 +53,7 @@ inline bool sync(std::vector<Item>& L, bool custom, const std::vector<uint8_t>& 
     const std::vector<Item> before = L;
     std::vector<Item> kept;
     for (const Item& it : L) {
-        if (it.mine ? it.id < 0 || it.id >= (int)trig.size() || trig[it.id] == 1 : it.id < 1 || it.id > kLastPreset) continue;
+        if (it.mine ? it.id < 0 || it.id >= (int)trig.size() || trig[it.id] == 1 : !inList(it.id)) continue;
         if (rowOf(kept, it.mine, it.id) >= 0) continue;   // (once each)
         kept.push_back(it);
     }

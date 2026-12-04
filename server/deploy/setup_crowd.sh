@@ -41,6 +41,10 @@ $DOMAIN {
 	}
 	@fresh path / /index.html /sw.js *.js *.css *.webmanifest
 	header @fresh Cache-Control "no-cache"
+	# (the app's manifest with its own type: Caddy doesn't know .webmanifest and sent none, with nosniff; 2026-11-30, the
+	# owner's Android phone installed The Crowd to the home screen and it kept closing)
+	@manifest path *.webmanifest
+	header @manifest Content-Type "application/manifest+json"
 }
 EOF
 # the relay accepts the live connection only from this page (setup.sh's service reads this file)

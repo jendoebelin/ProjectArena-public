@@ -55,6 +55,8 @@ sys.path.insert(0, os.path.join(ROOT, 'tools', 'blender'))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
 import palette  # noqa: E402
 import frames  # noqa: E402
+import ctlhand_spec  # noqa: E402
+import live_hand_spec  # noqa: E402
 
 SRC = os.path.join(ROOT, 'build', 'open_src')
 OUT = os.path.join(ROOT, 'app', 'assets_open')
@@ -240,6 +242,195 @@ def process_lightmap(name, lm, exposure, scale=2.0, out_size=None):
     print('  %-18s %dx%d  exposure %.3f  clipped %.2f%%' % (name, rgb.shape[1], rgb.shape[0], exposure, clipped * 100))
 
 
+# ---------------------------------------------------------------- glow off the floor
+def _flush_pairs(groups, tol=0.0012):
+    """Every pair of triangles of two different groups that lie in one plane (within tol), face the same way and
+    overlap (by more than 2 mm across): what fights for the same pixels on the headset. Faces turned away from each other
+    in one plane (a box's bottom on a floor, two tube ends meeting) are left out: one of them is never seen."""
+    tris, owner, local = [], [], []
+    names = list(groups)
+    for gi, name in enumerate(names):
+        p = groups[name]['pos'].reshape(-1, 3, 3).astype(np.float64)
+        tris.append(p)
+        owner.append(np.full(len(p), gi))
+        local.append(np.arange(len(p)))
+    p = np.concatenate(tris)
+    owner, local = np.concatenate(owner), np.concatenate(local)
+    n = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    area = np.linalg.norm(n, axis=1)
+    ok = area > 1e-10
+    idx = np.nonzero(ok)[0]
+    n = n[ok] / area[ok, None]
+    d = np.einsum('ij,ij->i', n, p[ok][:, 0])
+    lo, hi = p[ok].min(1), p[ok].max(1)
+    # the plane without its side (|normal|, one sign), so both faces of a plane meet in one group
+    big = np.argmax(np.abs(n), axis=1)
+    sgn = np.sign(n[np.arange(len(n)), big])
+    key = np.round(n * sgn[:, None], 3)
+    ds = d * sgn
+    order = np.lexsort((ds, key[:, 2], key[:, 1], key[:, 0]))
+    out = []
+    i, N = 0, len(order)
+    while i < N:
+        j = i
+        while j + 1 < N and (key[order[j + 1]] == key[order[i]]).all():
+            j += 1
+        g = order[i:j + 1]
+        g = g[np.argsort(ds[g])]
+        for a in range(len(g)):
+            b = a + 1
+            while b < len(g) and ds[g[b]] - ds[g[a]] <= tol:
+                A, B = g[a], g[b]
+                if owner[idx[A]] != owner[idx[B]] and sgn[A] == sgn[B]:
+                    ov = np.minimum(hi[A], hi[B]) - np.maximum(lo[A], lo[B])
+                    if (ov > -1e-9).all():
+                        # how far they overlap within the plane, along two lines in it (a tube's slanted facet: its
+                        # length and its width, not the box round it)
+                        ax0 = np.eye(3)[int(np.argmin(np.abs(n[A])))]
+                        u = np.cross(n[A], ax0)
+                        u /= np.linalg.norm(u)
+                        v = np.cross(n[A], u)
+                        pa, pb = p[idx[A]], p[idx[B]]
+                        both = all(min((pa @ w).max(), (pb @ w).max()) - max((pa @ w).min(), (pb @ w).min()) > 0.002
+                                   for w in (u, v))
+                        if both:
+                            out.append((names[owner[idx[A]]], int(local[idx[A]]), names[owner[idx[B]]],
+                                        int(local[idx[B]]), n[A]))
+                b += 1
+        i = j + 1
+    return out
+
+
+def _parts(g):
+    """A group's triangles in their connected pieces (a box, a tube, a card): a piece number per triangle."""
+    p = np.round(g['pos'] * 1e5).astype(np.int64)
+    _, inv = np.unique(p, axis=0, return_inverse=True)
+    inv = inv.reshape(-1, 3)
+    parent = np.arange(inv.max() + 1)
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for a, b, c in inv:
+        ra, rb, rc = find(a), find(b), find(c)
+        parent[rb] = ra
+        parent[find(rc)] = ra
+    return np.array([find(t[0]) for t in inv])
+
+
+def fix_flush(groups, label, gap=0.005):
+    """Two surfaces in one plane z-fight on the headset: each pixel goes to one or the other as the depth rounds, the
+    farther the more, and it flickers as you move (the owner, 2026-12-03, on MOJO: "z fighting ... the far side of the
+    court's arena lines"; then "the ceiling and staircases and the white line around the floor area"). Every such pair
+    in an export is parted by 5 mm here, every build (make_arena.py builds the floor glow parted, GLOW_LIFT; anything
+    else, in an old export or a new one, is put right here without a new bake), 15 times what the depth can tell apart
+    at the court's far end and too little to see:
+      - a glow card (palette kind fx: additive, writes no depth) on a solid face: the whole card 5 mm out in front of it
+        (the floor-level neon's flat halo and pulse on the floor, its upright halo on the floor slab's edge, the strike
+        zones' halo on their ring);
+      - a light tube on the next tube along (the court's outline: white mid court, team colour beyond the foul lines,
+        each tube's end reaching into the next): both ends cut back to where they meet;
+      - a solid face on a solid face (a stair's light nose on its step, a stand's edge trim on its tier): the smaller
+        piece's face 5 mm out, its box stretched to it.
+    Glow on glow or glass writes no depth and fights nothing. The scan runs again after: none should be left."""
+    kind = lambda nm: palette.P.get(nm, {}).get('kind')
+    see_through = ('fx', 'glass')
+    parts = {}
+
+    def part_of(nm):
+        if nm not in parts:
+            parts[nm] = _parts(groups[nm])
+        return parts[nm]
+
+    def own(nm):
+        if not groups[nm]['pos'].flags.writeable or groups[nm]['pos'].base is not None:
+            groups[nm]['pos'] = groups[nm]['pos'].copy()
+        return groups[nm]['pos'].reshape(-1, 3, 3)
+
+    moved = {}
+    done = set()
+    drop = {}
+    for na, ta, nb, tb, nrm in _flush_pairs(groups):
+        ka, kb = kind(na), kind(nb)
+        if ka in see_through and kb in see_through:
+            continue
+        if ka in see_through or kb in see_through:   # a glow card on a solid face: the card out in front
+            nm, t = (na, ta) if ka in see_through else (nb, tb)
+            pc = part_of(nm)
+            key = ('card', nm, pc[t])
+            if key in done:
+                continue
+            done.add(key)
+            tri = own(nm)
+            sel = pc == pc[t]
+            tri[sel] += gap * nrm
+            moved[nm] = moved.get(nm, 0) + int(sel.sum())
+            continue
+        if na.startswith('neon_') and nb.startswith('neon_'):   # two tubes along one line: one cut back to the other
+            if nb == 'neon_white':   # (the white one cut: the team colour still reaches the foul line)
+                na, ta, nb, tb = nb, tb, na, ta
+            pa, pb = part_of(na), part_of(nb)
+            key = ('tube', na, pa[ta], nb, pb[tb])
+            if key in done:
+                continue
+            done.add(key)
+            A, B = own(na), own(nb)
+            sa = pa == pa[ta]
+            va, vb = A[sa].reshape(-1, 3), B[pb == pb[tb]].reshape(-1, 3)
+            ax = int(np.argmax(va.max(0) - va.min(0)))
+            lo_ov, hi_ov = max(va[:, ax].min(), vb[:, ax].min()), min(va[:, ax].max(), vb[:, ax].max())
+            if hi_ov - lo_ov > 0.05:   # (not ends reaching into each other: leave it, the scan after says so)
+                continue
+            # its end (inside the other) back to where the other one's end is: their ends meet, turned away from each
+            # other, and nothing else lies in that plane (the joint's own plane holds the rib's glow card)
+            to = lo_ov if va[:, ax].mean() < 0.5 * (lo_ov + hi_ov) else hi_ov
+            v = A[sa]
+            inside = (v[..., ax] >= lo_ov - 1e-6) & (v[..., ax] <= hi_ov + 1e-6)
+            v[..., ax] = np.where(inside, to, v[..., ax])
+            A[sa] = v
+            # its end cap is then against the other tube's, inside it, never seen: dropped (in the floor's seam it lay
+            # in the plane of a tile's side)
+            cap = np.nonzero(sa)[0][np.abs(v[..., ax] - to).max(1) < 1e-6]
+            drop.setdefault(na, set()).update(cap.tolist())
+            moved[na + ' ends'] = moved.get(na + ' ends', 0) + 1
+            continue
+        # a solid face on a solid face: the smaller piece's face out
+        pa, pb = part_of(na), part_of(nb)
+        A, B = own(na), own(nb)
+        va, vb = A[pa == pa[ta]].reshape(-1, 3), B[pb == pb[tb]].reshape(-1, 3)
+        vol = lambda v: float(np.prod(np.maximum(v.max(0) - v.min(0), 0.001)))
+        nm, T, sel = (na, A, pa == pa[ta]) if vol(va) <= vol(vb) else (nb, B, pb == pb[tb])
+        if nm.startswith('neon_'):
+            continue   # (never a tube's facet: the scan after says what is left)
+        # (once for each piece and way it faces: a box has one face each way, and the pairs after this one still name
+        # it, its face now moved)
+        key = ('face', nm, (pa if nm == na else pb)[ta if nm == na else tb], tuple(np.round(nrm, 3)))
+        if key in done:
+            continue
+        done.add(key)
+        plane = float(np.dot(nrm, (A[ta] if nm == na else B[tb])[0]))
+        v = T[sel]
+        on = np.abs(np.einsum('...j,j->...', v, nrm) - plane) < 1e-4
+        v[on] += gap * nrm
+        T[sel] = v
+        moved[nm] = moved.get(nm, 0) + int(on.sum())
+    for nm, g in groups.items():
+        g['pos'] = g['pos'].reshape(-1, 3).astype(np.float32)
+        if drop.get(nm):
+            keep = np.ones(len(g['pos']) // 3, bool)
+            keep[sorted(drop[nm])] = False
+            for k in g:
+                g[k] = g[k].reshape(len(keep), 3, -1)[keep].reshape(-1, g[k].shape[-1])
+            moved[nm + ' caps dropped'] = int((~keep).sum())
+    left = [(a, b) for a, _, b, _, _ in _flush_pairs(groups)
+            if not (kind(a) in see_through and kind(b) in see_through)]
+    print('  %s: flush surfaces parted (%s)%s' % (
+        label, ', '.join('%s %d' % kv for kv in sorted(moved.items())) or 'none',
+        '; LEFT FLUSH: ' + ', '.join(sorted({'%s/%s' % ab for ab in left})) if left else '; none left'))
+
+
 # ---------------------------------------------------------------- reflection layer
 def mirrored(groups, dim):
     """Mirror emissive / glow groups below the floor (y -> -y) as additive geometry for the glossy floor."""
@@ -308,6 +499,8 @@ def write_collision(path):
 # ---------------------------------------------------------------- props (authored in attachment frames)
 PROP_FRAMES = {
     'lancer': lambda p, n: frames.to_model(frames.LANCER, p, n),
+    'ctlhand': lambda p, n: frames.to_model(frames.LANCER, p, n),   # (THE CONTROLLER IN YOUR HAND's glove)
+    **{'ctlhand_f%d' % f: (lambda p, n: frames.to_model(frames.LANCER, p, n)) for f in range(5)},   # (its fingers)
     'gauntlet_0': lambda p, n: frames.to_model(frames.LANCER, p, n),
     'gauntlet_1': lambda p, n: frames.to_model(frames.LANCER, p, n),
     'gauntlet_2': lambda p, n: frames.to_model(frames.LANCER, p, n),
@@ -360,6 +553,16 @@ def build_props(name='props.npz'):
             write_hinge(os.path.join(OUT, model[:-4] + '.hinge'), groups)
             built.add(model)
             continue
+        if re.match(r'gauntlet_\d_live$', model):   # EVERY GAUNTLET ROUND THE CONTROLLER: the armour by the joint
+            write_live_armour(os.path.join(OUT, model), groups)
+            built.add(model)
+            continue
+        cf = re.match(r'ctlhand_f(\d)$', model)
+        if cf:   # THE CONTROLLER IN YOUR HAND: a finger that bends (three bones), and the glove's rig
+            write_v3(os.path.join(OUT, model), groups, ctlhand_weights(int(cf.group(1))), 'a finger, 3 bones')
+            write_ctlhand_rig(os.path.join(OUT, 'ctlhand.rig'))
+            built.add(model)
+            continue
         hk = re.match(r'av_hair_(\d+)_[mf]$', model)
         mk = re.match(r'av_mask_(\d+)_[mf]\d?$', model)
         if re.match(r'av_(hair|mask)_\d+t_[mf]$', model):   # swinging ends (the ponytail's tail, the top knot's ends, the bandana's tails)
@@ -374,6 +577,109 @@ def build_props(name='props.npz'):
             write_tuck(os.path.join(OUT, model + '.tuck'), groups, head)
         built.add(model)
     return built
+
+
+# ---------------------------------------------------------------- THE CONTROLLER IN YOUR HAND: the glove's fingers
+# ctlhand_f0..f4 (tools/blender/make_props.py ctlhand_finger; 0 index .. 3 little, 4 the thumb), each a v3 skinned model:
+# bone 1 the bone from the knuckle, 2 the middle one, 3 the one with the tip (0, the palm, unused); each vertex on the
+# bone it lies along, blended over a little more than a finger's half-width either side of each joint (by the plane
+# halfway between the two bones). ctlhand.rig (the game: app/src/main.cpp loadCtlRig), in the glove's model space:
+#   finger f  knuckle, joint, joint, tip (x y z each)  the bend axis (x y z: a right-handed turn about it closes the finger)
+def ctlhand_joints(f):
+    """A finger's four joints and bend axis in the glove's model space (frames.LANCER), and its half-widths."""
+    pts, rs = ctlhand_spec.FINGERS[f]
+    G = np.array([ctlhand_spec.grip(ctlhand_spec.P(*q)) for q in pts])
+    n = np.array(ctlhand_spec.grip(ctlhand_spec.bend_axis([ctlhand_spec.P(*q) for q in pts])))
+    Mi = np.linalg.inv(frames.LANCER)
+    J = (np.c_[G, np.ones(4)] @ Mi.T)[:, :3]
+    nm = Mi[:3, :3] @ n
+    return J, nm / np.linalg.norm(nm), rs
+
+
+def ctlhand_weights(f):
+    J, _, rs = ctlhand_joints(f)
+    d = [(J[i + 1] - J[i]) / np.linalg.norm(J[i + 1] - J[i]) for i in range(3)]
+
+    def weights(pos, uv1):
+        dist = []
+        for i in range(3):   # each vertex's distance from each bone (a segment)
+            u = np.clip((pos - J[i]) @ d[i], 0, np.linalg.norm(J[i + 1] - J[i]))
+            dist.append(np.linalg.norm(pos - (J[i] + u[:, None] * d[i]), axis=1))
+        near = np.argmin(np.array(dist), axis=0)
+        a = []
+        for k in (1, 2):     # past joint k: the plane halfway between its two bones, blended over 0.55 of its half-width
+            e = d[k - 1] + d[k]
+            e /= np.linalg.norm(e)
+            b = 0.55 * rs[k]
+            a.append(ramp(-b, b, (pos - J[k]) @ e))
+        a1 = np.where(near == 0, a[0], np.where(near == 1, a[0], 1.0))
+        a2 = np.where(near == 2, a[1], np.where(near == 1, a[1], 0.0))
+        w = np.stack([1 - a1, a1 * (1 - a2), a1 * a2, np.zeros(len(pos))], 1)
+        bi = np.tile(np.array([1, 2, 3, 0]), (len(pos), 1))
+        return bi, w
+    return weights
+
+
+# ---------------------------------------------------------------- EVERY GAUNTLET ROUND THE CONTROLLER: the armour
+# gauntlet_K_live (tools/blender/make_props.py live_gauntlet): every piece rides one joint of the generic hand (its
+# joint in uv1.x), made on the right hand round the controller (live_hand_spec.py) and carried into the model's rest
+# space joint by joint (TO_BIND). Written as gauntlet_K_live_<side>_a and _b, v3 skinned models in two
+# parts (the game skins nine bones a draw: app/src/main.cpp kArmourBones), each vertex wholly its joint's: bone k of part
+# a is LIVE_BONES[0][k]. The left's pieces sit on the left hand's own rest joints as the right's on the right's, mirrored
+# (each piece in its joint's frame, mirrored across that frame's x: the headset's left joints are its right's mirrored
+# so), their triangles turned to face out.
+LIVE_BONES = ((1, 2, 3, 4, 7, 8, 9, 11), (12, 13, 14, 17, 18, 19, 22, 23, 24))
+
+
+def write_live_armour(base, groups):
+    # (made on the hand round the controller: each piece into the model's rest frames first, live_hand_spec.TO_BIND)
+    bind_l = np.linalg.inv(live_hand_spec.read_skw('left')[1])
+    mirror = np.diag([-1.0, 1.0, 1.0, 1.0])
+    to_bind = {'right': live_hand_spec.TO_BIND,
+               'left': [bind_l[j] @ mirror @ np.linalg.inv(live_hand_spec.BIND[j]) @ live_hand_spec.TO_BIND[j] for j in range(26)]}
+    for side in ('right', 'left'):
+        for part, bones in zip('ab', LIVE_BONES):
+            sub = {}
+            for name, g in groups.items():
+                joint = np.round(g['uv1'][:, 0]).astype(int)
+                tri = joint.reshape(-1, 3)[:, 0]
+                keep = np.repeat(np.isin(tri, bones), 3)
+                if not keep.any():
+                    continue
+                pos, nrm = g['pos'][keep].astype(np.float64), g['nrm'][keep].astype(np.float64)
+                jk = joint[keep]
+                for j in np.unique(jk):
+                    m = jk == j
+                    M = to_bind[side][j]
+                    pos[m] = pos[m] @ M[:3, :3].T + M[:3, 3]
+                    n = nrm[m] @ M[:3, :3].T
+                    nrm[m] = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
+                if side == 'left':
+                    order = np.arange(len(pos)).reshape(-1, 3)[:, [0, 2, 1]].reshape(-1)   # (mirrored: turned to face out)
+                    pos, nrm, jk = pos[order], nrm[order], jk[order]
+                    uv0 = g['uv0'][keep][order]
+                else:
+                    uv0 = g['uv0'][keep]
+                sub[name] = {'pos': pos.astype(np.float32), 'nrm': nrm.astype(np.float32), 'uv0': uv0,
+                             'uv1': np.c_[jk.astype(np.float32), np.zeros(len(jk), np.float32)]}
+
+            def weights(pos, uv1, bones=bones):
+                bi = np.zeros((len(pos), 4), np.int64)
+                bi[:, 0] = [bones.index(int(round(j))) for j in uv1[:, 0]]
+                w = np.zeros((len(pos), 4))
+                w[:, 0] = 1.0
+                return bi, w
+            write_v3('%s_%s_%s' % (base, side, part), sub, weights, 'armour, joints %s' % ' '.join(map(str, bones)))
+
+
+def write_ctlhand_rig(path):
+    with open(path, 'w', newline='\n') as f:
+        f.write("# ctlhand.rig: THE CONTROLLER IN YOUR HAND, the glove's fingers (tools/build_open_assets.py; the game: "
+                'app/src/main.cpp loadCtlRig)\n')
+        for k in range(5):
+            J, n, _ = ctlhand_joints(k)
+            f.write('finger %d %s %s\n' % (k, ' '.join('%.5f' % x for x in J.reshape(-1)), ' '.join('%.5f' % x for x in n)))
+    print('  %-18s 5 fingers' % os.path.basename(path))
 
 
 # ---------------------------------------------------------------- the grapple gauntlets' hinges
@@ -538,7 +844,7 @@ _CREST = tuple((0, math.sin(math.radians(t)), -math.cos(math.radians(t))) for t 
 #   'hang'   above the ear (no lower than hang_y): hanging hair swings from higher up
 HAIR_RIGS = {
     2: dict(free=[('scalp', 0.004, 0.016)], regions=(_FRONT, _TOP), width=0.8, pivot='centre',
-            spring=(260, 10, 1.0, 6)),                                                                            # SWEPT
+            spring=(170, 7, 1.0, 10)),   # SWEPT (0.3.28: waves, was 260, 10, 1.0, 6: the owner, 2026-11-29, "vibrating when i walk")
     4: dict(free=[('scalp', 0.006, 0.050)], regions=_CREST, width=0.45, pivot='base', spring=(170, 4.5, 1.0, 25)),  # MOHAWK
     5: dict(free=[('scalp', 0.010, 0.060)], regions=(_FRONT, _LEFT, _RIGHT, _BACK, _TOP), width=0.6, pivot='base',
             spring=(420, 9, 1.0, 10)),                                                                            # SPIKES
@@ -724,7 +1030,9 @@ def main():
                 run_blender('make_avatar.py', [os.path.join(SRC, 'avatar_head_%s.npz' % key), '--head', key, 'av_visor', 'av_mask'])
     print('models')
     court, lm_c = load_npz(os.path.join(SRC, 'court.npz'))
+    fix_flush(court, 'court')
     env, lm_e = load_npz(os.path.join(SRC, 'environment.npz'))
+    fix_flush(env, 'stadium')
     # one exposure for both lightmaps so the court and stadium match
     lit = np.concatenate([lm_c[lm_c.sum(2) > 1e-4].reshape(-1, 3), lm_e[lm_e.sum(2) > 1e-4].reshape(-1, 3)])
     exposure = 0.42   # absolute: lit surfaces vs. light sources (emitters keep their own display colour)

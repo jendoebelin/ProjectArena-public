@@ -34,6 +34,8 @@ Controls
   Left grip      push to talk
 
 If the game does not start, open %APPDATA%\ProjectArena\projectarena_log.txt (it says what went wrong).
+Clips you save from a replay (REPLAYS > MY REPLAYS) are in your Videos folder, Videos\Project Arena; score cards in
+Pictures\Project Arena.
 
 Quest players can play standalone too: see README-Quest.txt on the release page.
 Project Arena is free and open source (MIT; art CC BY 4.0): https://github.com/jendoebelin/ProjectArena-public

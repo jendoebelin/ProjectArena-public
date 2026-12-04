@@ -14,6 +14,11 @@ hem, so a swinging skirt doesn't come through the tails; their .swish copied (th
 skirt's vent and the gaps between its panels, not through the cloth. tools/line_tuxedo.py lines the coat; run it first,
 then this, which keeps each LOWER BODY inside the lining too, DEEP inside it from DEEP_OVER above the hem.)
 
+And av_top_17s_<m|f>: the TUXEDO without its coat skirt (its tails and their lining: the sections wholly below
+SKIRT_TOP), the jacket ending at the waist. The game draws it with the HOPLITE SKIRT, whose leather strips are a skirt
+of their own (the owner, 2026-11-30: "The tuxedo outer part just looks odd when we add other lower bottoms, can we
+maybe remove it with the hoplite skirt?").
+
 Writes the models (then their .lod: build/tools/make_lods.exe). Run it again: the same models.
 
 Usage: python -I tools/tuck_under_tuxedo.py
@@ -34,6 +39,7 @@ NA, DY = 72, 0.01        # the coat's table: 5 degrees round, 1 cm high
 GAP = 0.004              # inside the coat's inner surface (at its hem)
 DEEP, DEEP_OVER = 0.02, 0.03   # further up under the coat: this far inside it, reached this far above the hem
 BAND, SLOPE = 0.04, 0.6  # below the hem: out from under it no faster than this, over this far
+SKIRT_TOP = -0.30        # the coat skirt's sections lie wholly below this (bind y; the jacket reaches the waist, -0.44)
 
 
 def read(name):
@@ -108,8 +114,35 @@ def limit(inner, hem, y0, a, y):
     return lim
 
 
+def without_skirt(bk):
+    """av_top_17s_<bk>: the coat's model less the sections lying wholly below SKIRT_TOP (its skirt and the skirt's
+    lining), the points they alone used taken out too"""
+    d, V, I, S, chan = read('av_top_%d_%s' % (SUIT, bk))
+    ver, nv, ni, ns, nm = struct.unpack_from('<5I', d, 4)
+    keep = [(f, c, m) for f, c, m in S if V['p'][I[f:f + c], 1].max() >= SKIRT_TOP]
+    tris = np.concatenate([I[f:f + c] for f, c, m in keep])
+    used = np.unique(tris)
+    remap = np.full(nv, -1, np.int64)
+    remap[used] = np.arange(len(used))
+    out = bytearray(b'SMDL' + struct.pack('<5I', ver, len(used), len(tris), len(keep), nm))
+    out += V[used].tobytes()
+    at = 0
+    idx, secs = [], []
+    for f, c, m in keep:
+        idx.append(remap[I[f:f + c]].astype('<u4'))
+        secs.append(struct.pack('<3I', at, c, m))
+        at += c
+    out += np.concatenate(idx).tobytes() + b''.join(secs)
+    o = 24 + nv * 52 + ni * 4 + ns * 12
+    out += d[o:o + nm * 172]   # (the materials, all of them: the sections keep their indices)
+    open(os.path.join(ASSETS, 'av_top_%ds_%s.mdl' % (SUIT, bk)), 'wb').write(bytes(out))
+    print('av_top_%ds_%s       %d of %d sections, %d points, %d triangles (no coat skirt)' % (
+        SUIT, bk, len(keep), len(S), len(used), len(tris) // 3))
+
+
 def main():
     for bk in 'mf':
+        without_skirt(bk)
         inner, hem, cx, cz, y0 = coat(bk)
         for low in range(1, 7):
             src, dst = 'av_bottom_%d_%s' % (low, bk), 'av_sbottom_%d_%d_%s' % (SUIT, low, bk)

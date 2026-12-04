@@ -1,5 +1,5 @@
 """Builds and runs the arena room test against a private relay on 127.0.0.1:47781 (always stopped afterwards).
-Usage: python -I tools/run_room_test.py
+Usage: python -I tools/run_room_test.py [-v] [--only replays]   (--only: that section alone, with its own rooms)
 
 One at a time on this computer (the PICO session's finding, 2026-11-28: two runs started together, one relay couldn't
 bind 47781 and both runs' players joined the other's relay: false failures in both): a run holds TCP 127.0.0.1:47819
@@ -56,7 +56,9 @@ try:
     env = dict(os.environ)
     if '-v' not in sys.argv:
         env['PROJECTARENA_QUIET'] = '1'
-    r = subprocess.run([os.path.join(ROOT, 'build', 'tests', 'test_rooms.exe')], env=env, timeout=300)
+    if '--only' in sys.argv:
+        env['PA_ROOM_ONLY'] = sys.argv[sys.argv.index('--only') + 1]
+    r = subprocess.run([os.path.join(ROOT, 'build', 'tests', 'test_rooms.exe')], env=env, timeout=480)
     code = r.returncode
 finally:
     relay.kill()

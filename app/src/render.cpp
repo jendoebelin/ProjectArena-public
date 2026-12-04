@@ -1,4 +1,6 @@
 #include "render.h"
+#include "model_pack.h"
+#include "tex_pack.h"
 #include "log.h"
 #include "platform.h"
 #include <algorithm>
@@ -28,6 +30,7 @@ uniform int uSwish;         // TENNIS SKIRT / KILT (PR #25): swung about the hip
 uniform vec4 uSw;           // the swing: x, z (m, the garment's frame), twist (rad), lift (m)
 uniform vec4 uSwC;          // the hips' centre x, z, the most a vertex moves (m)
 uniform vec4 uSwP;          // the body's radii (uSwTex): the first row's height, 1 / row step, rows, columns
+uniform vec2 uSwF;          // HOPLITE CLOAK: its ripple's phase (rad) and size (m where the weight is 1)
 uniform highp sampler2D uSwTex;
 uniform int uUV;
 uniform vec4 uUVRect;
@@ -47,6 +50,26 @@ out vec3 vN;
 out vec3 vW;
 out vec2 vUV;
 out vec4 vCol;
+out vec3 vTint;          // SKIN AND EYES: the colour's own variation (charTint), worked out per vertex, not per pixel
+// SKIN AND EYES (0.3.28): which part this is (avatar.h CH_SKIN, CH_HAIR; Material::eye). highp: ints are highp in a
+// vertex shader and these are in the fragment shader too, or the two stages won't link
+uniform highp int uSkin;
+uniform highp int uHair;
+uniform highp int uEyeball;
+// BLINKING (0.3.28): the upper lid really closes. A head's own upper-lid skin (and its lashes, in the brows' section)
+// turns down about each eye's centre, on an axis across the eye, until its rim meets the lower lid; what counts as lid
+// and how far each part of it turns from the face's own table (render.cpp kLids, measured off the head models): uLid
+// the right eye's centre (the left mirrors it in x) and the eyeball's radius; uLidA the brow line (a plane: x its
+// offset, uLidB its normal: the brows are past it and never move) and y 1 for the lashes' part; uLidG across the eye
+// (12 points from the inner corner, x -r, to the outer, +r) the upper rim's height (radians above straight ahead) and
+// how far it turns to meet the lower lid. The eyeball, behind it, turns lid as it closes (kFS: uLidY), so nothing of
+// the eye or its socket shows round the lid's edge and corners
+uniform vec4 uLid;          // (w 0: no lids in this section)
+uniform vec4 uLidA;
+uniform vec3 uLidB;
+uniform float uLidT;        // how far shut: 0 open .. 1 (DrawParams::blink)
+uniform float uLidG[24];
+out vec3 vLidP;             // (an eyeball: where this point is about the eye's centre, in its radii, x outward)
 float swishRadius(float y, float th) {   // the body's radius at this height and angle (his radialRadius)
     int rows = int(uSwP.z), cols = int(uSwP.w);
     float fy = clamp((y - uSwP.x) * uSwP.y, 0.0, float(rows - 1));
@@ -58,18 +81,103 @@ float swishRadius(float y, float th) {   // the body's radius at this height and
     float rb = mix(texelFetch(uSwTex, ivec2(i, hi), 0).r, texelFetch(uSwTex, ivec2(j, hi), 0).r, f);
     return mix(ra, rb, fy - float(lo));
 }
-vec2 chestEdge(float v, float lo, float hi) {
+float lidAt(float u, int o) {   // uLidG's curve o (0: the rim, 12: the turn) at u across the eye
+    float f = clamp((u + 1.0) * 5.5, 0.0, 10.999);
+    int i = int(f);
+    return mix(uLidG[o + i], uLidG[o + i + 1], f - float(i));
+}
+float lidShade = 1.0;
+void lidClose(inout vec3 p, inout vec3 n) {
+    float sx = p.x >= 0.0 ? 1.0 : -1.0;
+    vec3 c = vec3(uLid.x * sx, uLid.yz);
+    vec3 d = p - c;
+    float r = uLid.w;
+    float a = -d.z, b = d.y;   // (forward and up, in the plane across the eye's axis)
+    if (a <= 0.0) return;
+    bool lash = uLidA.y > 0.5;
+    float el = atan(b, a), u = d.x * sx / r, up = lidAt(u, 0), turn = lidAt(u, 12);
+    // the lid: from its rim up to the crease, round the eyeball, to its corners. The lashes (and a FACE's eyeliner):
+    // all of them over the rim come down whole; the liner round the outer corner, between the rims, is drawn together
+    // toward the lower one, so shut they lie in one line along the closed lid's edge
+    if (!lash) {   // (the lower lid's rim, which the shut lid meets: rounded on into the lid and in its shade, not a
+                   // pale line under the lashes catching the light)
+        float k = uLidT * smoothstep(up - turn - 0.30, up - turn - 0.12, el) * (1.0 - smoothstep(up - 0.20, up - 0.10, el))
+                * (1.0 - smoothstep(r + 0.002, r + 0.005, length(d))) * (1.0 - smoothstep(1.2, 1.6, abs(u)));
+        lidShade = 1.0 - 0.35 * k;
+        n = normalize(mix(n, d / max(length(d), 1e-4), k));
+    }
+    float w = lash ? clamp((el - up + turn) / turn, 0.0, 1.0) * (1.0 - smoothstep(r + 0.016, r + 0.022, length(d)))
+                     * (1.0 - smoothstep(1.15, 1.60, abs(u)))   // (the liner turns as far out as the lid skin, or the skin folds over it at the corner)
+                   : smoothstep(up - 0.105, up - 0.017, el) * (1.0 - smoothstep(up + 0.244, up + 0.838, el))
+                     * (1.0 - smoothstep(r + 0.005, r + 0.010, length(d))) * (1.0 - smoothstep(1.10, 1.50, abs(u)));
+    // (never the brows. The lashes' section marks its brow pieces, UV1.y = 1 (tools/mark_brows.py): the plane between
+    // brow and liner held the feminine liner's wing where it crosses it, torn at the outer corner, shut; the owner,
+    // 2026-11-30. The skin keeps the plane: its brow ridge stays)
+    if (lash) w *= 1.0 - step(0.5, aUV1.y);
+    else w *= 1.0 - smoothstep(uLidA.x - 0.003, uLidA.x + 0.002, dot(vec3(d.x * sx, d.yz), uLidB));
+    if (w <= 0.0) return;
+    // (the rim to the lower lid's, and 4 degrees over it. Toward the outer end, where the lids meet in a point, less and
+    // then nothing: at the outer corner the upper liner closed past the lower one, the two crossed and the lid showed
+    // between them; the owner, 2026-11-30)
+    float th = uLidT * (lidAt(u, 12) + 0.07) * w * (1.0 - uLidA.z * (0.55 * smoothstep(uLidA.w, 1.00, u) + 0.45 * smoothstep(1.00, 1.30, u)));
+    float cs = cos(th), sn = sin(th);
+    p.y = c.y + b * cs - a * sn;
+    p.z = c.z - (a * cs + b * sn);
+    float na = -n.z, nb = n.y;
+    n.y = nb * cs - na * sn;
+    n.z = -(na * cs + nb * sn);
+    n = normalize(mix(n, normalize(p - c), uLidT * w));   // (a shut lid: smooth over the eyeball)
+}
+// SKIN AND EYES, NOT ONE FLAT COLOUR (0.3.28), per vertex: p where it is as modelled (bind space; a head's parts in head
+// space: +y up, the face toward -z, the eyes at y 0.17 - 0.18 and x +-0.034, the nose's tip at (0, 0.133, -0.155), the
+// body below y 0.05). Broad shapes only: what still reads across the arena (no blotches, no strands)
+float bump(vec3 p, vec3 c, vec3 r) { vec3 d = (p - c) / r; return exp(-dot(d, d)); }
+vec3 charTint(vec3 p, vec3 nrm) {
+    if (uEyeball == 1) {   // an eyeball (a sphere): its top in the lid's shade, the corners pinker
+        vec3 en = normalize(nrm);
+        return (1.0 - 0.40 * smoothstep(-0.10, 0.30, en.y)) * mix(vec3(1.0), vec3(0.80, 0.62, 0.62), smoothstep(0.45, 0.80, abs(en.x)));
+    }
+    if (uSkin == 1 && p.y > 0.04) {   // the face: redder where the blood is near the surface, the lips, under the eyes
+        vec3 s = vec3(abs(p.x), p.yz);
+        float flush = clamp(0.9 * bump(p, vec3(0.0, 0.133, -0.150), vec3(0.016, 0.016, 0.030))     // the nose
+                          + 0.6 * bump(s, vec3(0.045, 0.140, -0.115), vec3(0.025, 0.022, 0.040))   // the cheeks
+                          + 0.8 * bump(s, vec3(0.088, 0.180, -0.005), vec3(0.015, 0.030, 0.030))   // the ears
+                          + 0.3 * bump(p, vec3(0.0, 0.070, -0.120), vec3(0.020, 0.015, 0.030)), 0.0, 1.0);   // the chin
+        vec3 t = mix(vec3(1.0), vec3(1.0, 0.82, 0.80), 0.55 * flush);
+        t *= mix(vec3(1.0), vec3(0.92, 0.66, 0.68), 0.75 * bump(p, vec3(0.0, 0.096, -0.130), vec3(0.022, 0.009, 0.020)));
+        return t * (vec3(1.0) - 0.14 * bump(s, vec3(0.034, 0.160, -0.118), vec3(0.016, 0.007, 0.020)) * vec3(1.0, 1.04, 0.96));
+    }
+    if (uHair == 1) {   // the layers lying on the scalp in the shade of the ones over them (not the brows or a beard)
+        float d = length((p - vec3(0.0, 0.172, -0.030)) / vec3(0.092, 0.115, 0.100));
+        float scalp = p.y > 0.13 && !(p.z < -0.09 && p.y < 0.215) ? 1.0 : 0.0;
+        return vec3(mix(1.0, mix(0.70, 1.0, smoothstep(1.03, 1.13, d)), scalp));
+    }
+    return vec3(1.0);
+}
+)"   // (kVS goes on: in pieces, as MSVC takes at most 16380 characters in one literal, C2026)
+R"(vec2 chestEdge(float v, float lo, float hi) {
     float t = clamp((v - lo) / (hi - lo), 0.0, 1.0);
     return vec2(t * t * (3.0 - 2.0 * t), 6.0 * t * (1.0 - t) / (hi - lo));
 }
 void main() {
     vec4 p = vec4(aPos, 1.0);
     vec3 nrm = aNrm;
+    vTint = charTint(aPos, aNrm);
+    vLidP = vec3(0.0);
+    if (uLid.w > 0.0 && uLidT > 0.0) {   // BLINKING: the lids close; the eyeball under them stays, its place for kFS
+        if (uEyeball == 1) { float sx = aPos.x >= 0.0 ? 1.0 : -1.0; vLidP = (aPos - vec3(uLid.x * sx, uLid.yz)) * vec3(sx, 1.0, 1.0) / uLid.w; }
+        else lidClose(p.xyz, nrm);
+    }
     float pin = 0.0;
     if (uSwish == 1 && aUV1.x > 0.0) {   // (the skirt: its weight and the room it keeps from the body in aUV1)
         float w = aUV1.x, a = uSw.z * w, c = cos(a), s = sin(a);
         vec2 d = aPos.xz - uSwC.xy;
         vec3 q = vec3(uSwC.x + c * d.x + s * d.y + uSw.x * w, aPos.y + uSw.w * w, uSwC.y - s * d.x + c * d.y + uSw.y * w);
+        if (uSwF.y > 0.0) {   // (the cloak ripples: a wave down its length and across it, out from the back and in)
+            float ph = uSwF.x - aPos.y * 7.0 + aPos.x * 4.0;
+            q.z += uSwF.y * w * sin(ph);
+            q.x += 0.45 * uSwF.y * w * sin(ph * 0.71 + 1.9);
+        }
         vec3 m = q - aPos;
         float L = length(m), bound = uSwC.z * w;
         if (L > bound) q = aPos + m * (bound / L);
@@ -169,6 +277,7 @@ void main() {
     vN = mat3(uModel) * nrm;
     vUV = (uUV == 1 ? aUV1 : aUV0) * uUVRect.xy + uUVRect.zw;
     vCol = aCol;
+    vCol.r *= lidShade;   // (BLINKING: lidClose)
 }
 )";
 
@@ -183,6 +292,7 @@ in vec3 vN;
 in vec3 vW;
 in vec2 vUV;
 in vec4 vCol;
+in vec3 vTint;
 uniform int uShader;
 uniform vec4 uTint;
 uniform vec4 uEmissive;
@@ -206,8 +316,35 @@ uniform vec4 uPatGlow;
 uniform int uDesign;
 uniform vec4 uDesCol;
 uniform vec4 uDesGlow;
-uniform int uChar;        // avatar parts: character lighting (wrapped key light + a fill from the viewer)
+uniform int uChar;        // avatar parts: character lighting (charLight: physically based, by the palette's gloss)
 uniform int uCloth;       // garment fabric: knit texture and sheen instead of a glossy highlight
+uniform highp int uSkin;    // avatar skin (channel CH_SKIN): light scattered under it, its own reflectance
+uniform highp int uHair;    // avatar hair (channel CH_HAIR): darker by the scalp (charTint)
+uniform highp int uEyeball; // an eyeball (Material::eye): wet, shaded by its lids (charTint; the lids close: lidClose)
+// EYE COLOR (0.3.28): the iris in this colour (a 1: chosen; 0: the face's own). Both eye textures (quaternius_eye_brown,
+// tessa_iris) have it in the same place: a ring about uv (0.497, 0.497), the pupil to 0.035, the white from 0.10. Each
+// texel keeps its own light and dark against the ring's average (a coarse mip inside it), so the fibres stay
+uniform vec4 uEyeCol;
+uniform int uCharPBR;       // PHYSICALLY BASED CHARACTERS on (Renderer::setCharacterLighting); off: the 0.3.27 lighting
+// BLINKING: an eyeball, as its lids close, the lid's skin from the top down, so what shows round the closing lid is
+// lid (its corners and rim too) and shut, the eye is all lid with a clean line where it meets the lower lid. uLidY
+// (kLids, the face's own) across the eye as kVS's uLidG: how high the opening reaches seen from the front, its top
+// and its bottom (in the eyeball's radii); uLidS the lid's colour and how far shut (DrawParams::blink; 0: open)
+in vec3 vLidP;
+uniform highp float uLidY[24];
+uniform vec4 uLidS;
+uniform vec4 uLidUV;        // (a painted skin: xy where the lid is on it, z 1; w 1: the skin in the 0.3.27 lighting)
+uniform sampler2D uLidTex;  // (that skin's texture)
+float lidCover() {
+    if (uLidS.a <= 0.0 || vLidP.z >= 0.0) return 0.0;
+    float f = clamp((vLidP.x + 1.0) * 5.5, 0.0, 10.999);
+    int i = int(f);
+    float k = f - float(i);
+    float top = mix(uLidY[i], uLidY[i + 1], k), bottom = mix(uLidY[12 + i], uLidY[13 + i], k);
+    float edge = mix(top, bottom - 0.05, uLidS.a);   // (shut: a little past the lower lid's rim, behind it)
+    float aa = max(fwidth(vLidP.y), 0.01);
+    return smoothstep(edge - aa, edge + aa, vLidP.y);
+}
 uniform sampler2D uFabric;
 uniform highp int uDecals;   // (highp: the vertex shader's int precision, or the two stages won't link)
 uniform sampler2D uDecalTex;
@@ -234,13 +371,88 @@ float printCover() {
 // cool ceiling glow above.
 vec3 arenaEnv(vec3 r) {
     // dark arena with discrete bright light columns around the horizon (the slat galleries) and a dim ceiling
-    float band = exp(-pow((r.y - 0.10) / 0.09, 2.0));
-    float cols = pow(0.5 + 0.5 * sin(atan(r.z, r.x) * 26.0), 6.0);
+    float band = exp(-((r.y - 0.10) / 0.09) * ((r.y - 0.10) / 0.09));
+    float cols = pow(max(0.5 + 0.5 * sin(atan(r.z, r.x) * 26.0), 0.0), 6.0);
     vec3 c = mix(vec3(0.004, 0.006, 0.012), vec3(0.04, 0.055, 0.08), smoothstep(-0.2, 1.0, r.y));
     float sides = smoothstep(0.35, 0.85, abs(r.z));   // the galleries run along the long sides (app z)
     return c + vec3(0.42, 0.47, 0.55) * band * sides * (0.15 + 0.85 * cols);
 }
-void shade() {
+// PHYSICALLY BASED CHARACTERS (0.3.28): the avatars lit as skin, cloth and plastic under the arena's lights instead of
+// by a light carried by the viewer (the old fill from the eye lit every face from the front: the cartoon look).
+// The palette's gloss (tools/blender/palette.py, emissive.a; matte < 0) as a GGX roughness: skin 0.05 -> 0.45,
+// suits 0.10 -> 0.41, armour 0.45 -> 0.25, visor 1.0 -> 0.10, cloth -0.6 -> 0.79, hair -0.85 -> 0.89
+float charRough(float gloss) {
+    return gloss < 0.0 ? 0.55 + 0.4 * min(-gloss, 1.0) : mix(0.55, 0.10, sqrt(clamp(gloss, 0.0, 1.0)));
+}
+// arenaEnv as a rough surface reflects it: the slat band spread wider (as bright in all), its columns averaged out
+vec3 arenaEnvRough(vec3 r, float rough) {
+    float w = 0.09 + 0.55 * rough * rough;
+    float x = (r.y - 0.10) / w;
+    float band = (0.09 / w) / (1.0 + x * x * (1.0 + 0.5 * x * x));   // (exp(-x^2), near enough, without the exp)
+    float cols = 0.23;   // (the columns blur out on all but the glossy: visors, armour. rough is the material's, so a
+    if (rough < 0.3) {   //  whole draw takes the same branch)
+        float q = 0.5 + 0.5 * sin(atan(r.z, r.x) * 26.0);
+        q *= q;
+        cols = mix(q * q * q, 0.23, smoothstep(0.15, 0.3, rough));
+    }
+    vec3 c = mix(vec3(0.004, 0.006, 0.012), vec3(0.04, 0.055, 0.08), smoothstep(-0.2 - rough, 1.0, r.y));
+    float sides = smoothstep(0.35 - 0.3 * rough, 0.85, abs(r.z));
+    return c + vec3(0.42, 0.47, 0.55) * band * sides * (0.15 + 0.85 * cols);
+}
+// the light falling on a surface facing n from the arena itself (the old fill came from the viewer): the dim ceiling
+// and floor, and the bright galleries all round the horizon, brightest along the long sides (z)
+vec3 arenaIrr(vec3 n) {
+    float hx = (n.y - 0.05) / 0.75;
+    float horizon = 1.0 / (1.0 + hx * hx * (1.0 + 0.5 * hx * hx));   // (exp(-x^2), near enough)
+    float sides = 0.65 + 0.35 * smoothstep(0.0, 0.9, abs(n.z));
+    return vec3(0.05 + 0.10 * (0.5 + 0.5 * n.y)) + vec3(0.24, 0.253, 0.28) * horizon * sides;
+}
+// an avatar part: alb its colour (baked occlusion ao in it already), skin: light scattered under the skin, eye: the
+// wet cornea (a tight highlight, the arena's lights in it)
+vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int skin, int eye) {
+    float rough = charRough(gloss);
+    if (cloth == 1) rough = max(rough, 0.8);
+    if (skin == 1) rough = max(rough, 0.42);
+    if (eye == 1) rough = 0.07;
+    // specular anti-aliasing (Tokuyoshi & Kaplanyan): roughness widened where the normal changes fast across a pixel,
+    // or thin rims and visors sparkle in the headset (MSAA does not reach a highlight inside a triangle). Only the
+    // glossy need it (rough comes from the material, so the whole draw takes the same branch)
+    float r2 = rough * rough;
+    float a2 = r2 * r2;
+    if (rough < 0.35) { vec3 dx = dFdx(n), dy = dFdy(n); a2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18); }
+    a2 = clamp(a2, 0.002, 1.0);
+    vec3 l = -uLightDir;
+    vec3 h = normalize(v + l);
+    float nlRaw = dot(n, l), nl = max(nlRaw, 0.0), nv = max(dot(n, v), 1e-3);
+    float nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
+    // reflectance head on: plastic, cloth and hair 4 %, skin 2.8 %, the glossiest (visors' mirror coat, trim) up to 50 %
+    float f0 = skin == 1 ? 0.028 : eye == 1 ? 0.025 : 0.04 + 0.46 * smoothstep(0.5, 1.0, max(gloss, 0.0));
+    const float KEY = 0.80;   // the key light (uLightDir): stronger than the old key, the fill it replaced was the viewer's
+    // the key's highlight: GGX, Schlick's Fresnel, Smith-Schlick visibility (k = alpha / 2). 1 - nh^2 as |n x h|^2
+    // (Filament): this shader is mediump, and at half precision 1 - nh * nh is lost near the peak (visors banded)
+    vec3 nxh = cross(n, h);
+    float d = dot(nxh, nxh) + nh * nh * a2;
+    float k = 0.5 * sqrt(a2);
+    float spec = a2 / (3.14159 * d * d) * 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
+    float fv = 1.0 - vh, fv2 = fv * fv;
+    spec = min(spec * (f0 + (1.0 - f0) * fv2 * fv2 * fv), 24.0) * nl * KEY * 3.14159;
+    // the arena reflected, by roughness (Karis's fit of the split-sum lookup for mobile), dimmed in creases
+    vec4 rr = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(rr.x * rr.x, exp2(-9.28 * nv)) * rr.x + rr.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + rr.zw;
+    vec3 env = arenaEnvRough(reflect(-v, n), rough) * (f0 * ab.x + ab.y) * ao;
+    // the key wrapped a little (the arena's lights are wide, not a point; normalised, so no brighter); skin wraps red
+    // furthest, green less, blue least: most of what tells skin from painted plastic
+    vec3 w = skin == 1 ? vec3(0.55, 0.32, 0.25) : vec3(0.25);
+    vec3 key = clamp((vec3(nlRaw) + w) / ((1.0 + w) * (1.0 + w)), 0.0, 1.0);
+    vec3 amb = arenaIrr(n) * (skin == 1 ? vec3(1.10, 0.97, 0.92) : vec3(1.0));   // skin: its shadows warm, not grey
+    vec3 diff = alb * (1.0 - f0) * (amb + KEY * key);
+    float e1 = 1.0 - nv;
+    if (cloth == 1) diff += alb * 0.30 * e1 * e1 * e1 * amb;   // fibres catching the light edge-on
+    return diff + spec + env;
+}
+)"   // (kFS goes on: in pieces, as MSVC takes at most 16380 characters in one literal, C2026)
+R"(void shade() {
     vec3 n = normalize(vN);
     if (!gl_FrontFacing) n = -n;
     vec4 base = uTint;
@@ -249,7 +461,7 @@ void shade() {
     if (uShader == 5) {
         vec3 v = normalize(uEye - vW);
         vec3 r = reflect(-v, n);
-        float fres = pow(1.0 - max(dot(n, v), 0.0), 5.0);
+        float fres = pow(max(1.0 - max(dot(n, v), 0.0), 0.0), 5.0);
         vec3 F = uEmissive.rgb + (vec3(1.0) - uEmissive.rgb) * fres * 0.6;
         oColor = vec4(base.rgb + arenaEnv(r) * F * uEmissive.a, base.a);
         return;
@@ -269,7 +481,7 @@ void shade() {
         vec3 r = reflect(-v, n);
         // cheap stand-in for the dark stadium reflection: deep navy below, cool steel blue toward the ceiling lights
         vec3 env = mix(vec3(0.010, 0.014, 0.026), vec3(0.16, 0.24, 0.34), smoothstep(-0.2, 0.9, r.y));
-        float fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+        float fres = 0.04 + 0.96 * pow(max(1.0 - max(dot(n, v), 0.0), 0.0), 5.0);
         vec3 spec = env * mix(vec3(0.04 + fres * 0.3), alb * 1.1 + 0.03, metal);
         vec3 diff = alb * (1.0 - 0.85 * metal) * (0.05 + 0.85 * m.g * m.g);
         vec3 glow = (uTeam0.rgb * m.r * m.r * uTeam0.a + uTeam1.rgb * m.b * m.b * uTeam1.a) * 0.30;
@@ -308,34 +520,52 @@ void shade() {
             if (uDecals > 1) alb = printed(alb, vDec1, vDecN.y, cover);
             glowAdd *= 1.0 - cover;
         }
+        if (uEyeball == 1 && uEyeCol.a > 0.5 && uHasDiffuse == 1) {   // EYE COLOR
+            float r = length(vUV - vec2(0.497, 0.497));
+            float avg = max(dot(textureLod(uDiffuse, vec2(0.562, 0.497), 3.0).rgb, vec3(0.299, 0.587, 0.114)), 1e-3);
+            float k = dot(alb, vec3(0.299, 0.587, 0.114)) / avg;
+            float w = smoothstep(0.032, 0.044, r) * (1.0 - smoothstep(0.092, 0.104, r)) * (1.0 - smoothstep(1.8, 2.6, k));
+            alb = mix(alb, uEyeCol.rgb * clamp(k, 0.45, 1.7), w);
+        }
+        if (uChar == 1 && (uHasDiffuse == 0 || uEyeball == 1)) alb *= vTint;   // SKIN AND EYES (charTint)
+        float lid = uEyeball == 1 ? lidCover() : 0.0;   // BLINKING: the eyeball, closing, lid
+        if (lid > 0.0) alb = mix(alb, uLidS.rgb * (uLidUV.z > 0.5 ? textureLod(uLidTex, uLidUV.xy, 3.0).rgb : vec3(1.0)), lid);
+        // (shut, the cover's outer part showed beside the liner's wing as a pale patch, the owner, 2026-11-30: dark there,
+        // as the liner and the crease's shadow are; under the closed lid the rest of it is never seen)
+        if (lid > 0.0) alb *= 1.0 - 0.95 * lid * uLidS.a * smoothstep(0.25, 0.55, vLidP.x);
+        float gloss = lid > 0.5 ? 0.0 : uEmissive.a;
         float hemi = 0.5 + 0.5 * n.y;
         float ndl = max(dot(n, -uLightDir), 0.0);
         vec3 v = normalize(uEye - vW);
         vec3 h = normalize(v - uLightDir);
         float nv = max(dot(n, v), 0.0);
-        float matte = uEmissive.a < 0.0 ? -uEmissive.a : 0.0;   // negative gloss: matte (hair, cloth)
-        float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.25 * (1.0 - matte);
+        // negative gloss: matte (hair, cloth); past -1 (to -4/3) the rim light below fades out too, for cloth in shade
+        // (the HOPLITE CUIRASS's lining under the armholes: lit edge-on in the team's colour it was a pale sheet under a
+        // raised arm, the owner, 2026-12-03)
+        float matte = gloss < 0.0 ? -gloss : 0.0;
+        float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.25 * max(1.0 - matte, 0.0);
         vec3 c = alb * (0.10 + 0.18 * hemi + 0.80 * ndl) + spec + uEmissive.rgb + glowAdd;
-        if (uChar == 1) {
-            // the arena's key light is nearly overhead, which leaves the front of a player flat: wrap it round the
-            // body and add a soft fill from the viewer so chests, shoulders and folds read in 3D
+        if (uChar == 1 && uCharPBR == 1 && !(lid > 0.5 && uLidUV.w > 0.5)) {   // PHYSICALLY BASED CHARACTERS (charLight)
+            if (uCloth == 1) alb *= 0.82 + 0.36 * texture(uFabric, vUV * 28.0).r;
+            c = charLight(alb, n, v, vCol.r, gloss, uCloth, lid > 0.5 ? 1 : uSkin, lid > 0.5 ? 0 : uEyeball) + uEmissive.rgb + glowAdd;
+        } else if (uChar == 1) {   // (the 0.3.27 character lighting: a wrapped key and a fill from the viewer)
             float wrap = clamp((dot(n, -uLightDir) + 0.5) / 1.5, 0.0, 1.0);
             float fill = max(dot(n, v), 0.0);
             float diff = 0.10 + 0.12 * hemi + 0.42 * wrap + 0.36 * fill;
             if (uCloth == 1) {
                 float fab = texture(uFabric, vUV * 28.0).r;
                 alb *= 0.82 + 0.36 * fab;
-                float sheen = pow(1.0 - nv, 3.0);
+                float sheen = pow(max(1.0 - nv, 0.0), 3.0);
                 c = alb * (diff + 0.45 * sheen) + vec3(0.025) * sheen + uEmissive.rgb + glowAdd;
             } else {
                 c = alb * diff + spec + uEmissive.rgb + glowAdd;
             }
         }
-        if (uEmissive.a > 0.0 && uCloth == 0) {   // gloss: the arena's lights reflected in visors / polished armour
-            float fres = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
-            c += arenaEnv(reflect(-v, n)) * (0.25 + fres) * (uEmissive.a * 1.5) + pow(max(dot(n, h), 0.0), 96.0) * uEmissive.a * 0.8;
+        if ((uChar == 0 || uCharPBR == 0) && gloss > 0.0 && uCloth == 0) {   // gloss: the arena's lights reflected in polished props
+            float fres = 0.04 + 0.96 * pow(max(1.0 - nv, 0.0), 5.0);
+            c += arenaEnv(reflect(-v, n)) * (0.25 + fres) * (gloss * 1.5) + pow(max(dot(n, h), 0.0), 96.0) * gloss * 0.8;
         }
-        c += uRim.rgb * (uRim.a * pow(1.0 - nv, 2.5) * (1.0 - 0.75 * matte));   // team-colour rim light (avatars)
+        c += uRim.rgb * (uRim.a * pow(max(1.0 - nv, 0.0), 2.5) * max(1.0 - 0.75 * matte, 0.0));   // team-colour rim light (avatars)
         oColor = vec4(c, base.a);
     }
 }
@@ -451,6 +681,42 @@ GLuint Renderer::loadTexture(const std::string& rel, bool srgb) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
         LOGI("texture %s %ux%u (gl %u)", file.c_str(), w, h, t);
+    } else if (d.size() > 32 && std::memcmp(d.data(), "STXA", 4) == 0) {
+        // ASTC (0.3.28, the Quest's and PICO's copy: tools/compress_textures.py): every mipmap level made already, each
+        // level's blocks as the graphics chip reads them; sRGB or linear as the caller asks (the blocks are the same)
+        uint32_t h6[6] = {};   // width, height, block x, block y, levels, flags
+        std::vector<stxa::Level> levels;   // (read as the tests read the packer's own files: tex_pack.h)
+        stxa::parse(d.data(), d.size(), h6, levels);
+        static int astc = -1;   // (the chip reads ASTC: OpenGL ES 3.2, or its extension)
+        if (astc < 0) {
+            const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+            const char* ver = (const char*)glGetString(GL_VERSION);
+            astc = (ext && std::strstr(ext, "GL_KHR_texture_compression_astc_ldr")) || (ver && std::strstr(ver, "OpenGL ES 3.2")) ? 1 : 0;
+            LOGI("textures: ASTC %s", astc ? "read by the graphics chip" : "NOT supported: compressed textures left out");
+        }
+        const uint32_t bx = h6[2], by = h6[3];
+        // GL_COMPRESSED_RGBA_ASTC_4x4_KHR 0x93B0 .. 8x8 0x93B7; the sRGB ones 0x93D0 ..: in the order 4x4 5x4 5x5 6x5 6x6 8x5 8x6 8x8
+        const uint32_t kBlocks[8][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {8, 5}, {8, 6}, {8, 8}};
+        int bi = -1;
+        for (int k = 0; k < 8; ++k) if (kBlocks[k][0] == bx && kBlocks[k][1] == by) bi = k;
+        if (astc == 1 && bi >= 0 && h6[4] >= 1) {
+            const GLenum fmt = GLenum((srgb ? 0x93D0 : 0x93B0) + bi);
+            glGenTextures(1, &t);
+            glBindTexture(GL_TEXTURE_2D, t);
+            const uint32_t lv = (uint32_t)levels.size();
+            for (uint32_t i = 0; i < lv; ++i)
+                glCompressedTexImage2D(GL_TEXTURE_2D, (GLint)i, fmt, (GLsizei)levels[i].w, (GLsizei)levels[i].h, 0,
+                                       (GLsizei)levels[i].bytes, d.data() + levels[i].at);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, lv > 0 ? (GLint)lv - 1 : 0);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, lv > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            if (lv != h6[4]) LOGW("texture %s: ASTC level %u of %u is broken", file.c_str(), lv, h6[4]);
+            LOGI("texture %s %ux%u ASTC %ux%u, %u levels (gl %u)", file.c_str(), h6[0], h6[1], bx, by, lv, t);
+        } else {
+            LOGW("texture %s: ASTC it can't read", file.c_str());
+        }
     } else {
         LOGW("missing texture %s", file.c_str());
     }
@@ -491,10 +757,187 @@ GLuint Renderer::loadShapeGrid(const char* name, float mn[3], float inv[3]) {
     return t;
 }
 
+// BLINKING (0.3.28): each FACE's eyes and lids, measured off its head model (av_bhead_*; head space). The right eye's
+// centre and the eyeball's radius; the brow line: a plane (offset from the eye's centre, metres; its normal) past which
+// the brows' section is the brows, not the lashes, and doesn't move; then at 12 points across the eye, from its inner
+// corner (x -r from its centre) to its outer (+r): the upper lid's rim (degrees above straight ahead about the eye's
+// centre), how far it turns to meet the lower lid's (degrees), and the opening as seen from the front, its top and its
+// bottom (heights over the eye's centre, in the eyeball's radii; each the most of it near that point, so the lid's
+// colour drawn on the eyeball between them covers all of it); where on the skin's texture the upper lid is. Measured
+// by tools/measure_lids.py
+const LidShape kLids[] = {
+    {"av_bhead_f", {0.0345f, 0.1711f, -0.0997f}, 0.0165f, 0.00802f, {-0.1828f, 0.9755f, 0.1223f},
+     {-8.0f, -5.5f, 2.5f, 5.0f, 6.5f, 8.0f, 9.0f, 10.0f, 11.2f, 13.2f, 15.2f, 15.8f},
+     {36.2f, 36.2f, 36.8f, 36.0f, 35.5f, 36.0f, 37.2f, 38.5f, 40.2f, 45.0f, 44.5f, 44.8f},
+     {-0.06f, 0.03f, 0.08f, 0.11f, 0.14f, 0.16f, 0.17f, 0.18f, 0.18f, 0.18f, 0.18f, 0.15f},
+     {-0.38f, -0.44f, -0.46f, -0.47f, -0.47f, -0.47f, -0.47f, -0.47f, -0.46f, -0.43f, -0.41f, -0.28f},
+     {0.1391f, 0.8353f}},
+    {"av_bhead_f1", {0.0345f, 0.1711f, -0.0997f}, 0.0165f, 0.00799f, {-0.1764f, 0.9738f, 0.1434f},
+     {-10.2f, -7.2f, 1.5f, 4.5f, 6.5f, 7.5f, 8.5f, 9.5f, 10.8f, 12.5f, 15.0f, 15.2f},
+     {34.2f, 36.0f, 37.0f, 36.5f, 36.5f, 36.5f, 37.5f, 39.5f, 41.8f, 46.5f, 51.8f, 52.0f},
+     {-0.07f, 0.02f, 0.07f, 0.11f, 0.13f, 0.15f, 0.16f, 0.17f, 0.17f, 0.17f, 0.17f, 0.15f},
+     {-0.39f, -0.45f, -0.47f, -0.48f, -0.49f, -0.49f, -0.49f, -0.49f, -0.48f, -0.46f, -0.43f, -0.34f},
+     {0.1391f, 0.8353f}},
+    {"av_bhead_f2", {0.0345f, 0.1711f, -0.0997f}, 0.0165f, 0.00802f, {-0.1871f, 0.9785f, 0.0868f},
+     {-3.5f, -1.2f, 5.0f, 7.2f, 8.5f, 9.5f, 10.5f, 11.8f, 24.0f, 27.8f, 34.0f, 34.5f},
+     {36.5f, 36.5f, 36.2f, 35.2f, 34.5f, 35.0f, 36.0f, 36.8f, 49.0f, 50.5f, 66.0f, 67.5f},
+     {-0.01f, 0.07f, 0.11f, 0.14f, 0.16f, 0.18f, 0.20f, 0.37f, 0.37f, 0.36f, 0.36f, 0.32f},
+     {-0.35f, -0.40f, -0.42f, -0.43f, -0.43f, -0.43f, -0.43f, -0.43f, -0.41f, -0.38f, -0.31f, -0.31f},
+     {0.1369f, 0.8344f}},
+    {"av_bhead_f3", {0.0345f, 0.1711f, -0.0997f}, 0.0165f, 0.00747f, {-0.2001f, 0.9668f, 0.1587f},
+     {-11.0f, -8.0f, 0.2f, 3.2f, 5.2f, 6.5f, 7.8f, 9.0f, 10.0f, 12.0f, 14.5f, 15.0f},
+     {35.5f, 36.5f, 36.8f, 36.2f, 36.2f, 36.5f, 37.8f, 39.5f, 41.5f, 46.8f, 52.0f, 52.5f},
+     {-0.08f, 0.00f, 0.05f, 0.08f, 0.11f, 0.13f, 0.15f, 0.16f, 0.16f, 0.16f, 0.16f, 0.14f},
+     {-0.40f, -0.46f, -0.48f, -0.49f, -0.50f, -0.50f, -0.50f, -0.50f, -0.49f, -0.47f, -0.44f, -0.35f},
+     {0.1391f, 0.8353f}},
+    {"av_bhead_f4", {0.0345f, 0.1711f, -0.0997f}, 0.0165f, 0.00825f, {-0.2206f, 0.9669f, 0.1285f},
+     {-9.0f, -6.2f, 2.2f, 5.0f, 7.0f, 8.0f, 9.2f, 10.5f, 12.0f, 14.2f, 17.2f, 18.0f},
+     {30.8f, 33.2f, 35.0f, 35.0f, 35.0f, 35.0f, 36.2f, 38.0f, 40.5f, 44.8f, 47.8f, 47.5f},
+     {-0.06f, 0.03f, 0.08f, 0.12f, 0.14f, 0.16f, 0.18f, 0.19f, 0.19f, 0.19f, 0.19f, 0.17f},
+     {-0.37f, -0.42f, -0.45f, -0.45f, -0.46f, -0.46f, -0.46f, -0.46f, -0.44f, -0.42f, -0.39f, -0.29f},
+     {0.1391f, 0.8353f}},
+    {"av_bhead_f5", {0.0345f, 0.1711f, -0.0997f}, 0.0165f, 0.00677f, {-0.1663f, 0.9711f, 0.1712f},
+     {-7.0f, -4.0f, 3.0f, 5.5f, 7.5f, 8.2f, 10.0f, 11.2f, 12.5f, 15.2f, 20.2f, 21.2f},
+     {22.3f, 26.8f, 31.5f, 33.0f, 33.5f, 34.0f, 36.0f, 38.2f, 40.0f, 45.0f, 51.8f, 52.5f},
+     {-0.04f, 0.04f, 0.09f, 0.13f, 0.14f, 0.17f, 0.19f, 0.20f, 0.20f, 0.21f, 0.21f, 0.20f},
+     {-0.29f, -0.37f, -0.41f, -0.42f, -0.44f, -0.44f, -0.44f, -0.44f, -0.44f, -0.41f, -0.38f, -0.30f},
+     {0.1391f, 0.8353f}},
+    {"av_bhead_m", {0.0338f, 0.1781f, -0.1073f}, 0.0150f, 0.00263f, {-0.2105f, 0.9410f, 0.2650f},
+     {-12.8f, -8.2f, 1.0f, 6.2f, 9.5f, 12.5f, 13.5f, 14.0f, 15.0f, 17.2f, 21.8f, 22.8f},
+     {21.0f, 24.2f, 31.0f, 36.2f, 39.0f, 42.0f, 41.5f, 41.2f, 39.5f, 39.8f, 40.5f, 40.5f},
+     {-0.09f, 0.01f, 0.09f, 0.16f, 0.22f, 0.23f, 0.23f, 0.23f, 0.23f, 0.23f, 0.23f, 0.21f},
+     {-0.31f, -0.38f, -0.44f, -0.47f, -0.50f, -0.50f, -0.49f, -0.47f, -0.44f, -0.37f, -0.29f, -0.18f},
+     {0.1451f, 0.8373f}},
+    {"av_bhead_m1", {0.0338f, 0.1781f, -0.1073f}, 0.0150f, 0.00241f, {-0.1904f, 0.9533f, 0.2343f},
+     {-15.5f, -10.8f, -2.2f, 2.8f, 6.0f, 9.0f, 10.0f, 10.0f, 11.0f, 12.5f, 16.0f, 16.5f},
+     {23.8f, 27.0f, 31.2f, 35.2f, 38.0f, 41.0f, 40.5f, 40.0f, 39.0f, 39.5f, 41.5f, 41.5f},
+     {-0.11f, -0.03f, 0.04f, 0.10f, 0.16f, 0.17f, 0.17f, 0.17f, 0.17f, 0.17f, 0.17f, 0.16f},
+     {-0.35f, -0.42f, -0.48f, -0.51f, -0.53f, -0.53f, -0.53f, -0.50f, -0.48f, -0.42f, -0.35f, -0.25f},
+     {0.1446f, 0.8350f}},
+    {"av_bhead_m2", {0.0338f, 0.1781f, -0.1073f}, 0.0150f, 0.00240f, {-0.2457f, 0.9122f, 0.3278f},
+     {-7.5f, -2.3f, 6.8f, 12.5f, 15.5f, 18.0f, 18.5f, 19.0f, 20.8f, 24.0f, 29.3f, 31.2f},
+     {23.2f, 30.0f, 40.2f, 45.5f, 47.5f, 49.0f, 48.5f, 48.5f, 46.8f, 46.5f, 45.0f, 44.8f},
+     {-0.03f, 0.09f, 0.19f, 0.26f, 0.31f, 0.32f, 0.32f, 0.32f, 0.32f, 0.32f, 0.32f, 0.28f},
+     {-0.30f, -0.42f, -0.48f, -0.51f, -0.52f, -0.52f, -0.51f, -0.50f, -0.47f, -0.39f, -0.29f, -0.15f},
+     {0.1435f, 0.8378f}},
+    {"av_bhead_m3", {0.0338f, 0.1781f, -0.1073f}, 0.0150f, 0.00253f, {-0.2102f, 0.9509f, 0.2270f},
+     {-12.0f, -7.8f, 0.0f, 4.5f, 7.5f, 10.2f, 11.0f, 11.5f, 12.5f, 14.2f, 18.8f, 19.5f},
+     {23.2f, 26.0f, 30.5f, 35.0f, 37.5f, 40.0f, 39.5f, 39.5f, 38.2f, 38.8f, 41.0f, 41.0f},
+     {-0.08f, 0.00f, 0.07f, 0.13f, 0.17f, 0.19f, 0.20f, 0.20f, 0.20f, 0.19f, 0.19f, 0.19f},
+     {-0.32f, -0.39f, -0.45f, -0.48f, -0.50f, -0.50f, -0.49f, -0.47f, -0.45f, -0.38f, -0.32f, -0.21f},
+     {0.1451f, 0.8373f}},
+    {"av_bhead_m4", {0.0362f, 0.1797f, -0.1071f}, 0.0146f, 0.00152f, {-0.2468f, 0.9248f, 0.2896f},
+     {-15.8f, -13.0f, -4.0f, 2.0f, 5.8f, 9.0f, 10.5f, 11.0f, 12.2f, 14.5f, 19.2f, 20.2f},
+     {32.2f, 32.0f, 33.0f, 36.5f, 38.2f, 41.0f, 40.5f, 40.2f, 40.0f, 40.5f, 45.2f, 45.5f},
+     {-0.13f, -0.05f, 0.03f, 0.09f, 0.16f, 0.18f, 0.19f, 0.19f, 0.19f, 0.19f, 0.19f, 0.19f},
+     {-0.41f, -0.46f, -0.50f, -0.52f, -0.53f, -0.53f, -0.53f, -0.50f, -0.47f, -0.41f, -0.34f, -0.25f},
+     {0.1451f, 0.8373f}},
+    {"av_bhead_m5", {0.0341f, 0.1785f, -0.1077f}, 0.0154f, 0.00240f, {-0.2100f, 0.9402f, 0.2681f},
+     {-16.2f, -11.2f, -0.8f, 4.8f, 8.5f, 11.5f, 12.0f, 12.5f, 13.5f, 15.2f, 18.8f, 19.5f},
+     {19.0f, 22.5f, 30.2f, 35.8f, 39.0f, 42.0f, 41.0f, 41.0f, 39.5f, 39.2f, 39.5f, 39.5f},
+     {-0.12f, -0.01f, 0.07f, 0.14f, 0.20f, 0.21f, 0.21f, 0.21f, 0.21f, 0.21f, 0.21f, 0.19f},
+     {-0.32f, -0.40f, -0.46f, -0.49f, -0.50f, -0.51f, -0.51f, -0.48f, -0.46f, -0.39f, -0.31f, -0.20f},
+     {0.1451f, 0.8373f}},
+    {"av_bhead_m5s", {0.0341f, 0.1785f, -0.1077f}, 0.0154f, 0.00240f, {-0.2100f, 0.9402f, 0.2681f},
+     {-16.2f, -11.2f, -0.8f, 4.8f, 8.5f, 11.5f, 12.0f, 12.5f, 13.5f, 15.2f, 18.8f, 19.5f},
+     {19.0f, 22.5f, 30.2f, 35.8f, 39.0f, 42.0f, 41.0f, 41.0f, 39.5f, 39.2f, 39.5f, 39.5f},
+     {-0.12f, -0.01f, 0.07f, 0.14f, 0.20f, 0.21f, 0.21f, 0.21f, 0.21f, 0.21f, 0.21f, 0.19f},
+     {-0.32f, -0.40f, -0.46f, -0.49f, -0.50f, -0.51f, -0.51f, -0.48f, -0.46f, -0.39f, -0.31f, -0.20f},
+     {0.1451f, 0.8373f}},
+};
+const int kLidCount = int(sizeof(kLids) / sizeof(kLids[0]));
+
+// a model from vertices (render.cpp's 44-byte layout, 52 skinned) and 32-bit triangles in memory, made at run time
+// (gltf_model.cpp: a controller's model, 0.3.28; astrobleem's controllers patch): bounds, each section's bounds, the
+// buffers. Any buffers m held are freed first
+bool Renderer::createModel(Model& m, const void* vertsIn, uint32_t nv, bool skinned, const uint32_t* idx, uint32_t ni,
+                           const std::vector<Section>& secs, const std::vector<Material>& mats, const char* name) {
+    freeModel(m);
+    const uint8_t* verts = (const uint8_t*)vertsIn;
+    const size_t vsz = skinned ? 52 : 44;
+    m.skinned = skinned;
+    m.sections = secs;
+    m.mats = mats;
+    m.bmin = {1e9f, 1e9f, 1e9f};
+    m.bmax = {-1e9f, -1e9f, -1e9f};
+    for (uint32_t i = 0; i < nv; ++i) {
+        float pos[3];
+        std::memcpy(pos, verts + i * vsz, 12);
+        m.bmin = {std::min(m.bmin.x, pos[0]), std::min(m.bmin.y, pos[1]), std::min(m.bmin.z, pos[2])};
+        m.bmax = {std::max(m.bmax.x, pos[0]), std::max(m.bmax.y, pos[1]), std::max(m.bmax.z, pos[2])};
+    }
+    m.secMin.assign(secs.size(), Vec3{1e9f, 1e9f, 1e9f});
+    m.secMax.assign(secs.size(), Vec3{-1e9f, -1e9f, -1e9f});
+    for (size_t s = 0; s < secs.size(); ++s)
+        for (uint32_t k = secs[s].first; k < secs[s].first + secs[s].count && k < ni; ++k) {
+            if (idx[k] >= nv) continue;
+            float pos[3];
+            std::memcpy(pos, verts + size_t(idx[k]) * vsz, 12);
+            Vec3& lo = m.secMin[s];
+            Vec3& hi = m.secMax[s];
+            lo = {std::min(lo.x, pos[0]), std::min(lo.y, pos[1]), std::min(lo.z, pos[2])};
+            hi = {std::max(hi.x, pos[0]), std::max(hi.y, pos[1]), std::max(hi.z, pos[2])};
+        }
+    glGenVertexArrays(1, &m.vao);
+    glBindVertexArray(m.vao);
+    glGenBuffers(1, &m.vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    glBufferData(GL_ARRAY_BUFFER, nv * vsz, verts, GL_STATIC_DRAW);
+    glGenBuffers(1, &m.ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, size_t(ni) * 4, idx, GL_STATIC_DRAW);
+    const GLsizei v = (GLsizei)vsz;
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, v, (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, v, (void*)12);
+    glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, v, (void*)24);
+    glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, v, (void*)32);
+    glEnableVertexAttribArray(4); glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, v, (void*)40);
+    if (skinned) {
+        glEnableVertexAttribArray(5); glVertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_FALSE, v, (void*)44);
+        glEnableVertexAttribArray(6); glVertexAttribPointer(6, 4, GL_UNSIGNED_BYTE, GL_TRUE, v, (void*)48);
+    }
+    glBindVertexArray(0);
+    LOGI("model %s: %u verts %u tris %u sections (made at run time)", name, nv, ni / 3, (unsigned)secs.size());
+    return true;
+}
+
+// a model's vertices replaced in place (THE LIVE HAND: the same count and layout, posed on the CPU)
+void Renderer::updateVertices(Model& m, const void* verts, size_t bytes) {
+    if (!m.vbo) return;
+    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)bytes, verts);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+// a model's buffers and vertex arrays freed, and the textures made for it alone; m left empty
+void Renderer::freeModel(Model& m) {
+    if (m.vaoLod) glDeleteVertexArrays(1, &m.vaoLod);
+    if (m.iboLod) glDeleteBuffers(1, &m.iboLod);
+    if (m.vao) glDeleteVertexArrays(1, &m.vao);
+    if (m.vbo) glDeleteBuffers(1, &m.vbo);
+    if (m.ibo) glDeleteBuffers(1, &m.ibo);
+    for (GLuint t : m.ownTextures) glDeleteTextures(1, &t);
+    m = Model();
+}
+
+// a texture from RGBA8 pixels in memory (mipmapped, repeating), not cached: its owner frees it
+GLuint Renderer::createTexture(int w, int h, const uint8_t* rgba, bool srgb) {
+    GLuint t = 0;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexImage2D(GL_TEXTURE_2D, 0, srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    return t;
+}
+
 bool Renderer::loadModel(const char* name, Model& m) {
     std::vector<uint8_t> d;
     std::string path = std::string(name) + ".mdl";
-    if (!assetRead(path, d) || d.size() < 24 || std::memcmp(d.data(), "SMDL", 4) != 0) {
+    if (!assetRead(path, d) || !unpackModel(d) || d.size() < 24 || std::memcmp(d.data(), "SMDL", 4) != 0) {   // (a slim one expanded)
         LOGE("failed to load model %s", path.c_str());
         return false;
     }
@@ -521,7 +964,14 @@ bool Renderer::loadModel(const char* name, Model& m) {
         std::memcpy(mn, p, 64); p += 64;
         mt.diffuse = loadTexture(dn, true);
         mt.mask = loadTexture(mn, false);
+        mt.eye = std::strstr(dn, "eye") || std::strstr(dn, "iris");   // (THE EYES: the heads' eyeballs, by their texture)
     }
+    for (int i = 0; i < kLidCount; ++i)   // (BLINKING: a head with its own eyes and lids)
+        if (std::strcmp(name, kLids[i].model) == 0) m.lid = i;
+    // FACE 5 and 6 (0.3.27) take the same lighting as every face (0.3.28; the owner, 2026-11-29, in the headset: kept
+    // in the 0.3.27 lighting, their heads no longer matched the neck under them: a line where they meet). Their
+    // normals are no further off than FACE 1's; the faceted jaw was feminine FACE 5's shape (tools/smooth_jaw.py),
+    // and their painted skin is never tinted (charTint: untextured skin only). Model::ownSkin stays for a face that needs it
     m.bmin = {1e9f, 1e9f, 1e9f}; m.bmax = {-1e9f, -1e9f, -1e9f};
     for (uint32_t i = 0; i < nv; ++i) {
         float pos[3]; std::memcpy(pos, verts + i * vsz, 12);
@@ -729,6 +1179,7 @@ bool Renderer::init() {
     uSw_ = glGetUniformLocation(prog_, "uSw");
     uSwC_ = glGetUniformLocation(prog_, "uSwC");
     uSwP_ = glGetUniformLocation(prog_, "uSwP");
+    uSwF_ = glGetUniformLocation(prog_, "uSwF");
     uDesign_ = glGetUniformLocation(prog_, "uDesign");
     uDesCol_ = glGetUniformLocation(prog_, "uDesCol");
     uDesGlow_ = glGetUniformLocation(prog_, "uDesGlow");
@@ -744,10 +1195,26 @@ bool Renderer::init() {
     glUniform1i(glGetUniformLocation(prog_, "uDecalTex"), 5);
     glUniform1i(glGetUniformLocation(prog_, "uSwTex"), 6);
     glUniform1i(glGetUniformLocation(prog_, "uShapeTex"), 7);
+    glUniform1i(glGetUniformLocation(prog_, "uLidTex"), 8);
     su1i(uDecals_, 0);
     su1i(uTuck_, 0);
     uChar_ = glGetUniformLocation(prog_, "uChar");
     uCloth_ = glGetUniformLocation(prog_, "uCloth");
+    uSkin_ = glGetUniformLocation(prog_, "uSkin");
+    uHair_ = glGetUniformLocation(prog_, "uHair");
+    uEyeball_ = glGetUniformLocation(prog_, "uEyeball");
+    uLid_ = glGetUniformLocation(prog_, "uLid");
+    uLidA_ = glGetUniformLocation(prog_, "uLidA");
+    uLidB_ = glGetUniformLocation(prog_, "uLidB");
+    uLidT_ = glGetUniformLocation(prog_, "uLidT");
+    uLidG_ = glGetUniformLocation(prog_, "uLidG");
+    uLidY_ = glGetUniformLocation(prog_, "uLidY");
+    uLidS_ = glGetUniformLocation(prog_, "uLidS");
+    uEyeCol_ = glGetUniformLocation(prog_, "uEyeCol");
+    uLidUV_ = glGetUniformLocation(prog_, "uLidUV");
+    uCharPBR_ = glGetUniformLocation(prog_, "uCharPBR");
+    su4f(uLid_, 0, 0, 0, 0);
+    su4f(uLidS_, 0, 0, 0, 0);
     su1i(uPattern_, 0);
     su4f(g_uUVRect, 1, 1, 0, 0);
 
@@ -935,6 +1402,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         su4fv(uSw_, dp.swish);
         su4fv(uSwC_, dp.swishShape->c);
         su4fv(uSwP_, dp.swishShape->p);
+        su2f(uSwF_, dp.swishFlow[0], dp.swishFlow[1]);
         glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, dp.swishShape->tex);
     }
     const int decals = dp.decalTex ? std::max(0, std::min(2, dp.decals)) : 0;
@@ -985,6 +1453,53 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         const bool cloth = chr && (mt.flags & MAT_CLOTH) && fabricTex_;
         su1i(uChar_, chr ? 1 : 0);
         su1i(uCloth_, cloth ? 1 : 0);
+        // FACE 5 and 6 (Model::ownSkin): their skin as they were made, in the 0.3.27 lighting, untinted
+        const bool ownSkin = m.ownSkin && ch == 4;
+        su1i(uSkin_, chr && ch == 4 && !ownSkin ? 1 : 0);   // (avatar.h CH_SKIN)
+        su1i(uHair_, chr && ch == 6 ? 1 : 0);   // (avatar.h CH_HAIR)
+        const bool eyeball = mt.eye && sh == SH_LIT;
+        su1i(uEyeball_, eyeball ? 1 : 0);
+        if (eyeball && dp.channels) su4fv(uEyeCol_, dp.channels[8]);   // (avatar.h CH_EYE: EYE COLOR)
+        else su4f(uEyeCol_, 0, 0, 0, 0);
+        su1i(uCharPBR_, charPBR_ && !ownSkin ? 1 : 0);
+        // BLINKING: a head's skin and its brows' section (which holds the lashes) close over the eyes (lidClose); its
+        // eyeballs turn lid behind them (lidCover)
+        const bool lidded = m.lid >= 0 && dp.blink > 0.f && sh == SH_LIT;
+        if (lidded && (ch == 4 || ch == 6)) {
+            const LidShape& L = kLids[m.lid];
+            const float deg = 0.0174533f;
+            float g[24];
+            for (int k = 0; k < 12; ++k) { g[k] = L.up[k] * deg; g[12 + k] = std::min(L.turn[k] * deg, L.up[k] * deg - std::asin(std::max(-1.f, std::min(1.f, L.bottom[k])))); }   // (the turn no further than the opening measured from the front: the table carries its last trusted turn on to the corners, past the lower lid there, and the liner closed behind it)
+            su4f(uLid_, L.c[0], L.c[1], L.c[2], L.r);
+            // (uLidA.z, w: the feminine faces' lids close less toward the outer corner, from a fifth of the way out, so
+            // the closed line runs into the liner's wing; the owner, 2026-11-30. The masculine faces have no wing: as they were)
+            const bool winged = L.model[9] == 'f';
+            su4f(uLidA_, L.browD, ch == 6 ? 1.f : 0.f, winged ? 1.f : 0.f, 0.20f);
+            su3fv(uLidB_, L.browN);
+            su1f(uLidT_, dp.blink);
+            glUniform1fv(uLidG_, 24, g);
+            su4f(uLidS_, 0, 0, 0, 0);
+        } else if (lidded && eyeball) {
+            const LidShape& L = kLids[m.lid];
+            float y[24], skin[3] = {0.8f, 0.6f, 0.5f};
+            GLuint skinTex = 0;
+            for (int k = 0; k < 12; ++k) { y[k] = L.top[k]; y[12 + k] = L.bottom[k]; }
+            for (const Material& sm : m.mats)   // (the lid: the face's skin, as its own section is drawn, a little shaded;
+                if (matChannel(sm.flags) == 4) {   // a painted skin's colour where its lid is)
+                    for (int k = 0; k < 3; ++k) skin[k] = sm.tint[k] * dp.tintMul[k] * (dp.channels ? dp.channels[4][k] : 1.f) * 0.93f;
+                    skinTex = sm.diffuse;
+                    break;
+                }
+            if (skinTex) { glActiveTexture(GL_TEXTURE8); glBindTexture(GL_TEXTURE_2D, skinTex); }
+            su4f(uLidUV_, L.uv[0], L.uv[1], skinTex ? 1.f : 0.f, m.ownSkin ? 1.f : 0.f);
+            su4f(uLid_, L.c[0], L.c[1], L.c[2], L.r);
+            su1f(uLidT_, dp.blink);
+            glUniform1fv(uLidY_, 24, y);
+            su4f(uLidS_, skin[0], skin[1], skin[2], dp.blink);
+        } else {
+            su4f(uLid_, 0, 0, 0, 0);
+            su4f(uLidS_, 0, 0, 0, 0);
+        }
         if (cloth) { glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, fabricTex_); }
         if (design) { su4fv(uDesCol_, dp.channels[2]); su4fv(uDesGlow_, dp.channels[3]); }
         if (pat) {
@@ -1031,6 +1546,9 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     su1i(uDesign_, 0);
     su1i(uChar_, 0);
     su1i(uCloth_, 0);
+    su1i(uSkin_, 0);
+    su1i(uHair_, 0);
+    su1i(uEyeball_, 0);
     su1f(uErode_, 0);
     su2f(uRefl_, 0, 0);
     su1i(uShape_, 0);
@@ -1451,7 +1969,7 @@ static const char* kAlphaFS = R"(#version 300 es
 precision highp float;
 uniform sampler2D uTex;
 out vec4 oColor;
-vec3 toSrgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+vec3 toSrgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
 void main() {
     vec4 c = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0);   // linear, premultiplied
     float a = clamp(max(c.a, max(c.r, max(c.g, c.b))), 0.0, 1.0);   // light added over nothing counts as cover

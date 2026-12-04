@@ -1,7 +1,7 @@
 // The Crowd: keeps the app's own files on the phone so it opens at once (and installs as an app). Live data always
 // comes over the WebSocket, never from this cache. Bump VERSION when the files change, and index.html's ?v= with it
 // (the code and style under a new name at each update: 2026-11-20, a phone's browser kept an old app.js for hours).
-const VERSION = 'crowd-8';
+const VERSION = 'crowd-9';
 const V = '?v=' + VERSION;
 const SHELL = ['./', 'index.html', 'style.css' + V, 'app.js' + V, 'nations.js' + V, 'manifest.webmanifest', 'icon-192.png'];
 

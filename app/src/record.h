@@ -18,6 +18,7 @@
 #include <vector>
 #include "game.h"
 
+struct RoomInfo;   // (net.h)
 namespace rec {
 
 constexpr int kKeep = 20;              // recordings kept (the oldest go first)
@@ -66,4 +67,96 @@ struct Replay {
 // the recordings in `dir` beyond the newest `keep` are deleted (names sort by time: match_YYYYMMDD_HHMMSS.par)
 void prune(const std::string& dir, int keep);
 
+// REPLAYS (0.3.28; docs/PLAN_AFTER_LAUNCH.md item 16; the owner, 2026-11-30 and 12-01): the match a player just played
+// in a hosted room, kept on their headset, in memory, when they have REPLAYS on (off by default), to watch after it:
+// every player as this headset drew them (App::viewIn), their looks and names, the balls, the score and the game's
+// events. Never voice. Only a match this headset's player played in, where every player is a person, in a hosted room:
+// never practice, TRAINING, a bot, waiting or watching (keepable). Kept from its start (turned on mid-match, from the
+// next one). Erased quickly (the owner: "the replay should be erased or overwritten quickly"): when this player's next
+// kept match starts, kForgetSeconds after it ended, on leaving the room, or REPLAYS turned off. Out of the tank after it
+// (the queue's turn: waiting) it stays, to watch.
+// (prop, rope: a bot's AIR GUITAR guitar and THE ROPE's rope, 0-255 of the way in; the owner, 2026-12-01: "the replay
+// shows the bot with a guitar but it didn't play with the guitar": the live bot's was drawn on the replay's)
+struct KeptPlayer { Pose head; Pose grip[2]; float trigger[2] = {0, 0}, squeeze[2] = {0, 0}; bool tracked[2] = {false, false};
+                    uint8_t prop = 0, rope = 0; };
+struct KeptFrame {
+    float t = 0;                                  // seconds from the match's start
+    MatchState match = MatchState::InProgress;
+    float roundClock = 0;
+    uint8_t score[kMaxPlayers] = {};
+    KeptPlayer pl[kMaxPlayers];
+    Replay::BallAt ball[kMaxPlayers];
+    uint32_t event0 = 0, eventN = 0;              // its events: events[event0 .. event0 + eventN)
+};
+struct KeptMatch {
+    int np = 2, local = -1;                       // the match's players; this headset's (-1: it watched)
+    AvatarDesc look[kMaxPlayers];
+    char name[kMaxPlayers][17] = {};
+    std::vector<KeptFrame> frames;
+    std::vector<GameEvent> events;
+    bool over = false;                            // it reached its end (MatchEnd)
+    bool withBots = false;                        // a bot played in it (RECORD MY BOT PLAY turned off: it goes)
+    bool bot[kMaxPlayers] = {};                   // which players were bots (drawn as the match had them, not the room now)
+    int arenaKind = -1;                           // the room it was played in (ARENA_*) and its rules, as at its start:
+    Tunables rules;                               //  its replay is drawn there, whatever the room is now
+    float seconds() const { return frames.empty() ? 0.f : frames.back().t; }
+    PlayerInput input(size_t frame, int p) const;   // that player at that frame, as drawn (their look included)
+    // ... u (0-1) of the way to the next frame: head and hands blended (smooth at any picture rate); a hand found or
+    // lost between the two as at the first
+    PlayerInput inputAt(size_t frame, float u, int p) const;
+};
+constexpr float kKeepHz = 45.f;          // frames kept a second (a 3-minute match: about 6 MB)
+constexpr float kForgetSeconds = 300.f;  // the match just played is erased this long after its end (if not sooner)
+// whether a match may be kept now: REPLAYS on, in a hosted room, playing in it (not waiting or watching), not TRAINING,
+// and every player in it a person. botsToo (RECORD MY BOT PLAY; SPEKKIOCT, through the owner, 2026-12-01: "he would want
+// his bot match recorded also for replay"): a match with bots in it too, in a room or in practice (never TRAINING)
+bool keepable(bool replaysOn, bool inRoom, bool playing, bool training, const Game& g, bool botsToo = false);
+class Keeper {
+public:
+    // each frame, after the game's step. on: REPLAYS on and in a hosted room (off, or out of the room: what was kept
+    // goes at once). keep: this match may be kept now (keepable): a match that stops being keepable (its player out to
+    // wait, a bot in a player's place) ends there, what was played kept as the match just played. local: this
+    // headset's player (-1: not playing); drawn: each player as drawn; names: each player's (null: none)
+    void step(const Game& g, bool on, bool keep, int local, const PlayerInput* drawn, const char* const* names);
+    bool keeping() const { return active_; }
+    const KeptMatch* current() const { return active_ && !cur_.frames.empty() ? &cur_ : nullptr; }
+    const KeptMatch* last() const { return last_.frames.empty() ? nullptr : &last_; }   // the match just played
+    float endedAt() const { return endedAt_; }   // (game time: which match just played this is)
+    float forgetIn(float now) const { return last_.frames.empty() ? 0.f : std::max(0.f, endedAt_ + kForgetSeconds - now); }
+    void clear() { cur_ = KeptMatch{}; last_ = KeptMatch{}; active_ = false; }
+private:
+    void finish(bool over, float now);
+    KeptMatch cur_, last_;
+    bool active_ = false;
+    float start_ = 0, nextFrame_ = 0, endedAt_ = 0;
+};
+
+// The hosted room's side (main.cpp replayStep, each frame; here so the room test runs it on real Net nodes): on and
+// keep for Keeper::step, the room's own bot fill counted as a bot (RoomInfo::botMask), and each player's name as the
+// room has them (this headset's own: localName; a bot's: BOT). botsToo (RECORD MY BOT PLAY): bots kept too, and out of
+// a room practice (localSlot: the player's own slot there, -1 when not playing)
+struct RoomKeep { bool on = false, keep = false; const char* names[kMaxPlayers] = {}; };
+
+// MY REPLAYS (0.3.28, the plan's step 2; the owner, 2026-12-01: "go ahead with MY REPLAYS"): a kept match saved on this
+// headset, in the game's folder (replays/, a file a match, replay_YYYYMMDD_HHMMSS.parp; starred: ..._star.parp). The file:
+// "PAREPL", its version, what MY REPLAYS' list shows, the room (MY SAVES' numbers for its rules), each player's look field
+// by field, the frames and the events, "END!". Every value written one by one: files saved now read in later versions
+struct SavedInfo {
+    int64_t savedAt = 0;               // seconds since 1970
+    float seconds = 0;
+    int np = 2, local = -1, arenaKind = -1;
+    char name[kMaxPlayers][17] = {};
+    uint8_t score[kMaxPlayers] = {};   // at its end
+    bool withBots = false, over = false;
+};
+struct SavedRoom { bool experimental = false; int expRoom = 0, players = 2; std::vector<int> rules; };
+bool saveMatch(const std::string& path, const KeptMatch& m, int64_t savedAt, const SavedRoom& room);
+bool loadMatch(const std::string& path, KeptMatch& m, SavedRoom& room, SavedInfo& info);   // (m.rules: the caller's)
+bool readInfo(const std::string& path, SavedInfo& info);   // (its first part only: for the list)
+std::vector<std::string> listSaved(const std::string& dir);   // the files' names, newest first
+// (the owner, 2026-12-01, of the storage: "2": only the matches you save, up to 5, the starred ones among the 5)
+void pruneSaved(const std::string& dir, int keep);            // the oldest not starred deleted until no more than `keep`
+bool roomToSave(const std::string& dir, int keep);            // fewer than `keep` saved, or one not starred to make room
+RoomKeep roomKeep(bool replaysOn, bool inRoom, int localSlot, bool spectating, bool training, const RoomInfo& rm,
+                  const char* localName, const Game& g, bool botsToo = false);
 }  // namespace rec

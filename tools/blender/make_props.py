@@ -3,7 +3,7 @@
   projectile / projectile_shell  ball space, metres; the plasma sphere is 8 cm (the app scales it to the 10 cm ball)
   spawner                        floor space, pad top at 3 cm
   strikezone                     ring in the court's cross-section plane (app YZ = Blender YZ? -> axis X), r 0.75
-  lancer / knuckleguard          grip frame (+X right, +Z thumb up, +Y forward); the knuckle guard matches the
+  lancer / ctlhand / knuckleguard grip frame (+X right, +Z thumb up, +Y forward); the knuckle guard matches the
                                  bumper box (centre (-0.022, 0.137, 0.010), half (0.064, 0.029, 0.048) here)
   shield                         shield frame: plate in X (+-0.20) by Y (+-0.32), thin along Z
   gauntlet_4..6_*                the grapple gauntlets, in the grip frame (see grapple())
@@ -26,6 +26,8 @@ import numpy as np  # noqa: E402
 from mathutils import Matrix, Vector  # noqa: E402
 
 import common  # noqa: E402
+import ctlhand_spec  # noqa: E402
+import live_hand_spec  # noqa: E402
 
 
 def ball(b):
@@ -151,6 +153,40 @@ def lancer(b):
             kind='cone', segs=24, depth=0.08, r1=0.037, r2=0.033)
 
 
+def ctlhand(b):
+    """THE CONTROLLER IN YOUR HAND (0.3.28): the glove round a real controller's model, in the lancer's frame, for the
+    CONTROLLER gauntlet when the game draws the headset's own controller in it (app/src/main.cpp drawGauntlet: the
+    controller's grip frame 60 degrees up from the aim, 4 cm up its handle and 0.8 cm toward the fingers). The lancer's
+    armour (back plate, knuckle plate, wrist ring, bracer) is drawn with it; its controller and its fist are not (the
+    owner, 2026-12-02: "fix the big sausage fingers and hands on there, those models are wrong for the application now").
+    A hand's proportions: a slim palm along the handle's side under the back plate; the fingers are their own models
+    (ctlhand_f0..f4, ctlhand_finger: bent by the game with the trigger and the grip), the index finger curled on the
+    trigger, the other three round the handle with the middle finger's tip on the grip button, the thumb along the face
+    onto the stick. Fitted round the Quest Touch Plus (its handle in this frame: r -0.005..0.026, f -0.014..0.027,
+    u -0.033..0.04; the trigger in front under the head, u 0.05..0.08; the stick's top at u 0.081), each bone clear of
+    it by 0.5-7 mm."""
+    U = Vector((0, 0.5, 0.866))
+    F = Vector((0, 0.866, -0.5))
+    R = Vector((1, 0, 0))
+    fr = Matrix((R, F, U)).transposed()
+
+    def P(r, f, u):
+        return R * r + F * f + U * u
+
+    m = 'glove'
+    # the palm along the handle's side (the back of the hand under the back plate), its heel under the handle's end; the
+    # wrist from the heel through the lancer's wrist ring into its bracer
+    _shaped(b, m, P(0.036, 0.004, 0.012), (0.0105, 0.027, 0.043), fr, segs=24, rings=14)
+    _shaped(b, m, P(0.020, -0.013, -0.034), (0.019, 0.017, 0.020), fr, segs=20, rings=12)
+    # the web between the thumb and the index finger, over the back of the handle under the head
+    _shaped(b, m, P(0.026, -0.010, 0.036), (0.012, 0.018, 0.016), fr, segs=20, rings=12)
+    # the ball of the thumb behind the handle, from the heel to the web: the palm's, so the thumb reads from its knuckle
+    _shaped(b, m, P(0.027, -0.024, 0.014), (0.015, 0.014, 0.032), fr, segs=20, rings=12)
+    _tube(b, m, [P(0.016, -0.012, -0.040), P(0.004, -0.023, -0.060), P(0.004, -0.049, -0.075)], (0.020, 0.025, 0.027),
+          segs=20)
+    # the fingers: ctlhand_f0..f4 (ctlhand_finger), their joints in ctlhand_spec.py
+
+
 # ---------------------------------------------------------------- armoured fists (GAUNTLET builder option)
 def _orient(a, c, wdir, outward):
     """Axes for a box from a to c: y along c - a, x across (toward wdir), z = thickness, turned to `outward`."""
@@ -197,6 +233,63 @@ def _tube(b, mat, pts, r, segs=6, closed=False, up=None, smooth=True):
         for k in range(segs):
             tmp.faces.new((r0[k], r0[(k + 1) % segs], r1[(k + 1) % segs], r1[k]))
     b.add_bmesh(tmp, mat, smooth=smooth)
+
+
+def ctlhand_finger(f):
+    """THE CONTROLLER IN YOUR HAND: one of the glove's fingers (0 index .. 3 little, 4 the thumb; ctlhand_spec.py), its own
+    model so the game can bend it at its joints (tools/build_open_assets.py: three bones, ctlhand.rig). One closed
+    surface through its joints, eased round each bend (a cardinal spline, tension 0.5), with a finger's shape rather than
+    a tube's (the owner, 2026-12-02: "the fingers were pretty sausage-y and fake feeling"): a little flatter on the pad
+    side than across (ctlhand_spec.FLAT), tapering to the tip, a little narrower halfway along each bone than at its
+    joints (4%), and the tip a rounded pad a little longer than it is wide; its knuckle end rounded into the palm."""
+    def make(b):
+        pts, rs = ctlhand_spec.FINGERS[f]
+        J = [Vector(ctlhand_spec.P(*q)) for q in pts]
+        n = len(J)
+        lat0 = Vector(ctlhand_spec.bend_axis([tuple(q) for q in J]))
+        m = [(J[min(i + 1, n - 1)] - J[max(i - 1, 0)]) * (0.5 / (1 if i in (0, n - 1) else 2)) for i in range(n)]
+        sub, segs = 6, 18
+        cen, rad = [], []
+        for i in range(n - 1):
+            for k in range(sub + (1 if i == n - 2 else 0)):
+                t = k / sub
+                h = (2 * t ** 3 - 3 * t ** 2 + 1, t ** 3 - 2 * t ** 2 + t, -2 * t ** 3 + 3 * t ** 2, t ** 3 - t ** 2)
+                cen.append(J[i] * h[0] + m[i] * h[1] + J[i + 1] * h[2] + m[i + 1] * h[3])
+                rad.append((rs[i] + (rs[i + 1] - rs[i]) * t) * (1 - 0.04 * math.sin(math.pi * t)))
+        tmp = bmesh.new()
+
+        def frame(i):
+            t = (cen[min(i + 1, len(cen) - 1)] - cen[max(i - 1, 0)]).normalized()
+            lat = (lat0 - t * lat0.dot(t)).normalized()
+            return t, lat, t.cross(lat)
+
+        def ring(c, t, lat, dep, r, scale=1.0):
+            return [tmp.verts.new(c + (lat * math.cos(2 * math.pi * k / segs) +
+                                       dep * (ctlhand_spec.FLAT * math.sin(2 * math.pi * k / segs))) * (r * scale))
+                    for k in range(segs)]
+        rings = []
+        t0, lat, dep = frame(0)
+        for a in range(4, 0, -1):   # the knuckle's end, rounded back into the palm
+            al = math.pi / 2 * a / 5
+            rings.append(ring(cen[0] - t0 * (rad[0] * 0.9 * math.sin(al)), t0, lat, dep, rad[0], math.cos(al)))
+        first = tmp.verts.new(cen[0] - t0 * (rad[0] * 0.9))
+        for i in range(len(cen)):
+            t, lat, dep = frame(i)
+            rings.append(ring(cen[i], t, lat, dep, rad[i]))
+        t1, lat, dep = frame(len(cen) - 1)
+        for a in range(1, 6):        # the tip: a pad a little longer than it is wide
+            al = math.pi / 2 * a / 6
+            rings.append(ring(cen[-1] + t1 * (rad[-1] * 1.12 * math.sin(al)), t1, lat, dep, rad[-1], math.cos(al)))
+        last = tmp.verts.new(cen[-1] + t1 * (rad[-1] * 1.12))
+        for r0, r1 in zip(rings, rings[1:]):
+            for k in range(segs):
+                tmp.faces.new((r0[k], r0[(k + 1) % segs], r1[(k + 1) % segs], r1[k]))
+        for k in range(segs):
+            tmp.faces.new((first, rings[0][(k + 1) % segs], rings[0][k]))
+            tmp.faces.new((last, rings[-1][k], rings[-1][(k + 1) % segs]))
+        bmesh.ops.recalc_face_normals(tmp, faces=tmp.faces)
+        b.add_bmesh(tmp, 'glove', smooth=True)
+    return make
 
 
 def _slab(b, mat, outer, inner, closed=False):
@@ -743,6 +836,293 @@ def grapple(b_out, style, part):
             gauntlet(b_out, {4: 1, 5: 2}[style], 'cuff')
 
 
+# ---------------------------------------------------------------- EVERY GAUNTLET ROUND THE CONTROLLER
+# (docs/PLAN_AFTER_LAUNCH.md 0.3.28 item 21; the owner, 2026-12-02: "the rest of our gauntlets should get the same kind
+# of treatment to allow some movement and no more gripping a bar in the middle of the hand"). Each plate and grapple
+# gauntlet's armour as pieces that each ride one joint of the hand round the controller: WebXR's generic-hand
+# (live_hand_spec.py), the hand THE LIVE HAND draws, posed by the headset's own joints or by the trigger and grip
+# (app/src/main.cpp). Built on its rest pose (an open hand), in the hand's own space: every piece written with the joint
+# it rides in uv1.x (main()); tools/build_open_assets.py makes gauntlet_K_live_<side>_a / _b of them, skinned models whose
+# bones are those joints (two parts: the game skins nine bones a draw). The glove under the armour is the hand itself.
+# The same lames, knuckle and back plates, thumb and cuff as gauntlet() and grapple(), each style's own details.
+LIVE_STYLES = (0, 1, 2, 4, 5, 6)
+
+
+def _hb(v):
+    """A point or direction in the hand's space (the app's axes) -> Blender's (main() writes x, z, -y back)."""
+    return Vector((float(v[0]), -float(v[2]), float(v[1])))
+
+
+class _JointParts:
+    """One Builder per joint: what rides it."""
+
+    def __init__(self, name):
+        self.name, self.parts = name, {}
+
+    def __getitem__(self, j):
+        if j not in self.parts:
+            self.parts[j] = common.Builder('%s_j%02d' % (self.name, j))
+        return self.parts[j]
+
+
+def _frame_of(x, y, z):
+    return Matrix((x, y, z)).transposed()
+
+
+def live_gauntlet(style):
+    def make(b):
+        S = live_hand_spec
+        jp = _JointParts(b.name)
+        JP = [_hb(S.at(j)) for j in range(26)]
+        JX = [_hb(S.axis(j, 0)) for j in range(26)]
+        JY = [_hb(S.axis(j, 1)) for j in range(26)]
+        JZ = [_hb(S.axis(j, 2)) for j in range(26)]
+        plate, trim = ('gaunt_trim', 'gaunt_dark') if style == 6 else ('gaunt_shell', 'gaunt_trim')
+        heavy = style in (1, 4)
+        t_pl = {0: 0.0016, 1: 0.0024, 2: 0.0012, 4: 0.0026, 5: 0.0012, 6: 0.0018}[style]
+        edge = {0: 0.0013, 1: 0.0019, 2: 0.0010, 4: 0.0020, 5: 0.0010, 6: 0.0015}[style]
+        glow = 'gaunt_glow'
+        # (the back of the hand's pieces ride the middle finger's metacarpal: the hand's skin follows the wrist and the
+        # metacarpals there, and its palm joint has no rest frame of its own, the identity at the origin)
+        HB = 11
+        lift = 0.0010 + (0.0006 if heavy else 0.0)   # the lames' clearance over the glove
+
+        # ---- the fingers: narrow scales over the back of each bone, each a step proud of the next, on its joint
+        for m in S.FINGERS:
+            ch = [m + 1, m + 2, m + 3, m + 4]   # proximal, intermediate, distal, tip
+            rds = [S.dorsal(ch[i], ch[i + 1]) for i in range(3)]
+            for i in range(3):
+                j = ch[i]
+                a_, c_ = JP[j], JP[ch[i + 1]]
+                rr = rds[i] + lift
+                spans = (((0.06, 0.40), (0.34, 0.68), (0.62, 1.02)), ((0.02, 0.54), (0.47, 1.02)), ((0.02, 1.0),))[i]
+                for t0, t1 in spans:
+                    pt = ({0: 0.0065, 5: 0.0075}.get(style, 0.0)) if i == 2 else 0.0
+                    _lame(jp[j], plate, a_ + (c_ - a_) * t0, a_ + (c_ - a_) * t1, rr + 0.0017, math.radians(150), t_pl,
+                          JY[j], n_arc=6, n_len=2, r_end=rr, point=pt)
+                if style == 6:   # gilt edges on every lame's far end
+                    ax = (c_ - a_).normalized()
+                    ring = [a_ + (c_ - a_) * 0.98 + (Matrix.Rotation(ang, 3, ax) @ JY[j]) * (rr + 0.0019)
+                            for ang in np.linspace(-1.2, 1.2, 7)]
+                    _tube(jp[j], trim, ring, 0.0007, segs=4)
+            tip, dj = JP[ch[3]], ch[2]
+            d0 = (JP[ch[3]] - JP[ch[2]]).normalized()
+            if style == 4:   # a hooked talon over the finger tip
+                up = JY[dj]
+                hook = [JP[ch[2]] + (tip - JP[ch[2]]) * 0.4 + up * (rds[2] + 0.002), tip + up * (rds[2] + 0.0015),
+                        tip + d0 * 0.010 + up * 0.0005, tip + d0 * 0.016 - up * 0.004]
+                _tube(jp[dj], trim, hook, (0.0042, 0.0036, 0.0022, 0.0004), segs=6)
+            elif style != 0:   # (STRIKER: the pointed lame, the glove's tip)
+                jp[dj].sphere(plate, tuple(tip - d0 * 0.002), rds[2] + lift + 0.0004, segs=10, rings=6)
+            if style == 5:   # glowing joint nodes
+                for c in ch[1:3]:
+                    jp[c].sphere(glow, tuple(JP[c] + JY[c] * (S.dorsal(c, c + 1) + 0.0042)), 0.0024, segs=8, rings=5)
+
+        # ---- the knuckle plate across the four knuckles, on the middle metacarpal (HB): round the knuckles' line, from a
+        # little toward the wrist to a little past the top of each knuckle (the curled fingers turn down under its edge)
+        mcp = [JP[m + 1] for m in S.FINGERS]
+        rk = [S.back_x(S.at(m + 1)[1], S.at(m + 1)[2]) - S.at(m + 1)[0] + 0.0035 for m in S.FINGERS]
+        ups = [JY[m] for m in S.FINGERS]
+        dists = [-JZ[m] for m in S.FINGERS]   # (along the metacarpals: the same however far the fingers close)
+        knots = [mcp[0] + (mcp[0] - mcp[1]) * 0.45] + mcp + [mcp[3] + (mcp[3] - mcp[2]) * 0.45]
+        kr = [rk[0]] + rk + [rk[3]]
+        ku = [ups[0]] + ups + [ups[3]]
+        kd = [dists[0]] + dists + [dists[3]]
+        line, lr, lu, ld = [], [], [], []
+        for s in range(len(knots) - 1):
+            for k in range(4):
+                t = k / 4
+                p0, p1 = knots[max(s - 1, 0)], knots[s]
+                p2, p3 = knots[s + 1], knots[min(s + 2, len(knots) - 1)]
+                h = (-0.5 * t ** 3 + t ** 2 - 0.5 * t, 1.5 * t ** 3 - 2.5 * t ** 2 + 1, -1.5 * t ** 3 + 2 * t ** 2 + 0.5 * t,
+                     0.5 * t ** 3 - 0.5 * t ** 2)
+                line.append(p0 * h[0] + p1 * h[1] + p2 * h[2] + p3 * h[3])
+                lr.append(kr[s] + (kr[s + 1] - kr[s]) * t)
+                lu.append(ku[s].lerp(ku[s + 1], t))
+                ld.append(kd[s].lerp(kd[s + 1], t))
+        line.append(knots[-1]); lr.append(kr[-1]); lu.append(ku[-1]); ld.append(kd[-1])
+        a0, a1 = math.radians(-28), math.radians({1: 44, 4: 44}.get(style, 38))
+        n_arc = 6
+        outer, inner, mids = [], [], []
+        for i, q in enumerate(line):
+            t = (line[min(i + 1, len(line) - 1)] - line[max(i - 1, 0)]).normalized()
+            up = (lu[i] - t * lu[i].dot(t)).normalized()
+            fw = (ld[i] - t * ld[i].dot(t) - up * ld[i].dot(up)).normalized()
+            bulge = 0.0025 * math.sin(math.pi * i / (len(line) - 1))
+            ro, ri = [], []
+            for jj in range(n_arc + 1):
+                ang = a0 + (a1 - a0) * jj / n_arc
+                d = up * math.cos(ang) + fw * math.sin(ang)
+                ro.append(q + d * (lr[i] + bulge + t_pl * 1.4))
+                ri.append(q + d * (lr[i] + bulge))
+            outer.append(ro)
+            inner.append(ri)
+            mids.append((q, up, fw, lr[i] + bulge + t_pl * 1.4))
+        _slab(jp[HB], plate, outer, inner)
+        for col in (0, -1):   # rolled edges
+            _tube(jp[HB], trim, [row[col] for row in outer], edge, segs=6)
+        if style in (2, 5):
+            _tube(jp[HB], glow, [row[n_arc // 2] + (row[n_arc // 2] - mids[i][0]).normalized() * 0.0006
+                               for i, row in enumerate(outer)], 0.0008, segs=4)
+        for f in range(4):   # each knuckle's spike or stud, on the top of the plate over it
+            q, up, fw, r_ = mids[4 * (f + 1)]
+            d = (up * math.cos(math.radians(14)) + fw * math.sin(math.radians(14))).normalized()
+            if style == 0:
+                _spike(jp[HB], trim, q + d * (r_ - 0.0005), d, 0.0042, 0.0075)
+            elif style == 1:
+                _spike(jp[HB], trim, q + d * (r_ - 0.0005), d, 0.0060, 0.0130)
+            elif style == 4:
+                jp[HB].sphere(trim, tuple(q + d * (r_ + 0.0005)), 0.0032, segs=8, rings=5)
+
+        # ---- the plate over the back of the hand, from the wrist to under the knuckle plate, on HB too
+        ys = np.arange(-0.050, 0.0701, 0.0025)
+        zs = np.arange(-0.035, 0.0651, 0.0025)
+        G = S.back_grid(ys, zs)
+
+        def bx(y, z):   # the back of the hand's height, bilinear
+            fi = min(max((y - ys[0]) / 0.0025, 0), len(ys) - 1.001)
+            fj = min(max((z - zs[0]) / 0.0025, 0), len(zs) - 1.001)
+            i0, j0 = int(fi), int(fj)
+            u, v = fi - i0, fj - j0
+            return (G[i0, j0] * (1 - u) * (1 - v) + G[i0 + 1, j0] * u * (1 - v) + G[i0, j0 + 1] * (1 - u) * v +
+                    G[i0 + 1, j0 + 1] * u * v)
+        mz = [S.at(m + 1)[2] for m in S.FINGERS]
+        my = [S.at(m + 1)[1] for m in S.FINGERS]
+
+        def knuckle_y(z):   # where the knuckle plate begins over z (its wrist edge), the back plate tucked under it
+            return float(np.interp(z, mz, my)) + 0.006
+        y_w = S.at(1)[1] - 0.010
+        KNUCKLE_EASE, KNUCKLE_SINK = 0.55, 0.6
+        nf, nu_ = 8, 9
+        dome = 0.0016 if heavy else 0.0010
+
+        def back_pt(fn, un, lift_=0.0):   # fn -1 the wrist .. 1 the knuckles; un -1 the thumb's side .. 1 the little's
+            s = (fn + 1) / 2
+            zl = -0.010 + (-0.019 + 0.010) * s
+            zh = 0.040 + (0.049 - 0.040) * s
+            z = zl + (zh - zl) * (un + 1) / 2
+            y = y_w + (knuckle_y(z) - y_w) * s
+            # (toward the knuckles it eases down under the knuckle plate, its dome gone: seen from the wrist, as you see
+            # your own hand, it stood over the knuckle plate's lower rim and hid it in the middle, the two shines run
+            # together; "the gauntlets look like they are melted", the owner, 2026-12-03, her headset screenshot)
+            e = min(max((s - KNUCKLE_EASE) / (1 - KNUCKLE_EASE), 0.0), 1.0)
+            e = e * e * (3 - 2 * e)
+            x = bx(y, z) + 0.0025 + dome * (1 - un * un) * (1 - e) + lift_ * (1 - e * KNUCKLE_SINK)
+            return _hb((x, y, z))
+        outer, inner = [], []
+        for i in range(nf + 1):
+            fn = 2 * i / nf - 1
+            ro, ri = [], []
+            for jj in range(nu_ + 1):
+                un = 2 * jj / nu_ - 1
+                ro.append(back_pt(fn, un, t_pl * 1.3))
+                ri.append(back_pt(fn, un))
+            outer.append(ro)
+            inner.append(ri)
+        _slab(jp[HB], plate, outer, inner)
+        _tube(jp[HB], trim, outer[0], edge * 1.2, segs=6)   # rolled wrist edge
+
+        def on_back(fn, un, lift_=0.0):
+            return back_pt(fn, un, t_pl * 1.3 + lift_)
+        if style == 0:   # gothic fluting fanning out from the wrist
+            for un in (-0.55, 0.0, 0.55):
+                _tube(jp[HB], plate, [on_back(fn, un * (0.55 + 0.45 * (fn + 1) / 2), 0.0004) for fn in np.linspace(-0.9, 0.7, 9)],
+                      0.0012, segs=6)
+        elif style == 1:   # a raised central ridge and rivets
+            _tube(jp[HB], plate, [on_back(fn, 0, 0.0006) for fn in np.linspace(-0.92, 0.7, 9)], 0.0022, segs=6)
+            for fn in (-0.75, 0.35):
+                for un in (-0.78, 0.78):
+                    jp[HB].sphere(trim, tuple(on_back(fn, un)), 0.0024, segs=8, rings=4)
+        elif style == 2:   # glowing inlays
+            for un in (-0.5, 0.5):
+                _tube(jp[HB], glow, [on_back(fn, un, 0.0003) for fn in np.linspace(-0.85, 0.6, 8)], 0.0007, segs=4)
+        elif style == 4:   # two hydraulic pistons along the back, and a ridge
+            for un in (-0.62, 0.62):
+                a_, c_ = on_back(-0.95, un, 0.0045), on_back(0.55, un, 0.0045)
+                _tube(jp[HB], 'gaunt_dark', [a_, a_ + (c_ - a_) * 0.55], 0.0036, segs=10)
+                _tube(jp[HB], trim, [a_ + (c_ - a_) * 0.5, c_], 0.0022, segs=8)
+                for t_ in (0.0, 0.5, 1.0):
+                    jp[HB].sphere(trim, tuple(a_ + (c_ - a_) * t_), 0.0042 if t_ != 0.5 else 0.0038, segs=10, rings=6)
+            _tube(jp[HB], plate, [on_back(fn, 0, 0.0008) for fn in np.linspace(-0.92, 0.7, 9)], 0.0024, segs=6)
+        elif style == 5:   # glowing lines
+            for un in (-0.45, 0.0, 0.45):
+                _tube(jp[HB], glow, [on_back(fn, un, 0.0003) for fn in np.linspace(-0.85, 0.6, 8)], 0.0007, segs=4)
+        else:              # REGALIA: filigree scrolls and a faceted jewel in a gilt setting
+            for s_ in (-1, 1):
+                curl = []
+                for i in range(26):
+                    t_ = i / 25
+                    ang = 4.2 * t_
+                    rr = 0.42 * (1 - 0.75 * t_)
+                    curl.append(on_back(-0.15 + 0.55 * math.sin(ang) * rr, s_ * (0.18 + 0.55 * math.cos(ang) * rr * 0.9), 0.0005))
+                _tube(jp[HB], trim, curl, 0.0007, segs=4)
+                _tube(jp[HB], trim, [on_back(fn, s_ * 0.88, 0.0005) for fn in np.linspace(-0.9, 0.65, 9)], 0.0008, segs=4)
+            gc = on_back(0.05, 0.0)
+            gn = JY[HB]
+            gq = gn.to_track_quat('Z', 'Y').to_matrix()
+            tmp = bmesh.new()
+            bmesh.ops.create_uvsphere(tmp, u_segments=8, v_segments=4, radius=1.0)
+            bmesh.ops.scale(tmp, vec=(0.0105, 0.0135, 0.0060), verts=tmp.verts)
+            bmesh.ops.rotate(tmp, verts=tmp.verts, cent=(0, 0, 0), matrix=gq)
+            bmesh.ops.translate(tmp, vec=gc + gn * 0.0030, verts=tmp.verts)
+            jp[HB].add_bmesh(tmp, glow, smooth=False)   # faceted
+            bezel = [gc + gn * 0.0028 + gq @ Vector((math.cos(a) * 0.0118, math.sin(a) * 0.0150, 0))
+                     for a in np.linspace(0, 2 * math.pi, 25)]
+            _tube(jp[HB], trim, bezel, 0.0014, segs=6, closed=True, up=gn)
+            for un in (-0.62, 0.62):   # two small jewels near the wrist
+                q = on_back(-0.72, un)
+                jp[HB].sphere(glow, tuple(q + gn * 0.0022), 0.0034, segs=6, rings=4, smooth=False)
+                ring = [q + gn * 0.0016 + (gq @ Vector((math.cos(a) * 0.0042, math.sin(a) * 0.0042, 0)))
+                        for a in np.linspace(0, 2 * math.pi, 13)]
+                _tube(jp[HB], trim, ring, 0.0008, segs=4, closed=True, up=gn)
+
+        # ---- the thumb: a wing plate over its root, scales on its two bones, its tip
+        A, B_, C, T = (JP[j] for j in S.THUMB)
+        rw = S.dorsal(2, 3) + 0.0030
+        wing = _lame(jp[2], plate, A + (A - B_) * 0.10, A + (B_ - A) * 0.80, rw, math.radians(170), t_pl * 1.2, JY[2],
+                     n_arc=8, n_len=3, r_end=rw * 0.88, bulge=0.0015)
+        for i, (j, a_, c_) in enumerate(((3, B_, C), (4, C, T))):
+            rr = S.dorsal(j, j + 1) + lift
+            spans = (((0.02, 0.55), (0.48, 1.02)), ((0.02, 1.0),))[i]
+            for t0, t1 in spans:
+                _lame(jp[j], plate, a_ + (c_ - a_) * t0, a_ + (c_ - a_) * t1, rr + 0.0017, math.radians(165), t_pl, JY[j],
+                      n_arc=7, n_len=2, r_end=rr, point=({0: 0.006, 5: 0.007}.get(style, 0.0)) if i == 1 else 0.0)
+        d0 = (T - C).normalized()
+        if style == 4:
+            _tube(jp[4], trim, [T, T + d0 * 0.010, T + d0 * 0.015 - JY[4] * 0.004], (0.0040, 0.0024, 0.0004), segs=6)
+        elif style != 0:
+            jp[4].sphere(plate, tuple(T - d0 * 0.002), S.dorsal(4, 5) + lift + 0.0004, segs=10, rings=6)
+        if style == 6:
+            jp[2].sphere(glow, tuple(wing[1][len(wing[1]) // 2] + JY[2] * 0.0015), 0.0030, segs=6, rings=4, smooth=False)
+
+        # ---- the cuff, on the wrist: a leather sleeve, two lames over the wrist, a flared bell with rolled rims (an
+        # existing style's: GRAPPLER TITAN's, ARC CLAW PHANTOM's, REGALIA STRIKER's in gold and black)
+        cs = {0: 0, 1: 1, 2: 2, 4: 1, 5: 2, 6: 0}[style]
+        W, el, up, side = JP[1], JZ[1], JY[1], JX[1]   # the wrist; toward the elbow; the back of the hand; the little's side
+
+        def wq(x, y, z):   # gauntlet()'s cuff coordinates about its wrist: x out of the back, -y toward the elbow, z the thumb's side
+            return W + up * x - el * y - side * z
+        core = 'gaunt_dark' if style in (2, 5) else 'glove'
+        rb = (0.038, 0.042, 0.035)[cs]
+        _shaped(jp[1], core, wq(0, -0.045, -0.004), (1, 1, 1), _frame_of(up, -side, el), kind='cone', segs=24, depth=0.085,
+                r1=rb - 0.003, r2=rb - 0.005)
+        up_out = (up - side * 0.35).normalized()
+        for k, (y0, y1) in enumerate(((0.018, 0.005), (0.009, -0.004))):
+            _lame(jp[1], plate, wq(0, y0, 0.004), wq(0, y1, 0.002), rb + 0.0015 + 0.0016 * k, math.radians(190), t_pl, up_out,
+                  n_arc=10, n_len=1)
+        a_c, c_c = wq(0, -0.003, -0.001), wq(0, -0.086, -0.008)
+        flare = (0.017, 0.024, 0.011)[cs]
+        co = _lame(jp[1], plate, a_c, c_c, rb + 0.002, 0.0, t_pl * 1.3, up_out, n_arc=28, n_len=5, r_end=rb + 0.002 + flare,
+                   ease=2.0, point=(0.022, 0.0, 0.012)[cs], closed=True)
+        ax = (c_c - a_c).normalized()
+        _tube(jp[1], trim, co[-1], edge * 1.8, segs=6, closed=True, up=ax)   # rolled rim at the elbow end
+        _tube(jp[1], trim, co[0], edge * 1.3, segs=6, closed=True, up=ax)    # and at the wrist
+        _tube(jp[1], glow, [q + (q - a_c - ax * ax.dot(q - a_c)).normalized() * 0.0006 for q in co[2]], 0.0008, segs=4,
+              closed=True, up=ax)                                             # a thin glowing line
+        return jp.parts
+    return make
+
+
 def grapple_beam(b):
     """The plasma tether, in its own frame: from the origin along +Y to 1 (the app stretches it to the ball), about
     1 across (scaled down to its width): three crossed ribbons of veined plasma round a bright core."""
@@ -865,7 +1245,8 @@ def torso(b):
 
 
 PROPS = [('projectile', ball), ('projectile_shell', shell), ('spawner', spawner), ('strikezone', strikezone),
-         ('lancer', lancer), ('gauntlet_0', gauntlet_0), ('gauntlet_1', gauntlet_1), ('gauntlet_2', gauntlet_2),
+         ('lancer', lancer), ('ctlhand', ctlhand), *[('ctlhand_f%d' % f, ctlhand_finger(f)) for f in range(5)],
+         ('gauntlet_0', gauntlet_0), ('gauntlet_1', gauntlet_1), ('gauntlet_2', gauntlet_2),
          ('gauntlet_0_hand', _gauntlet_part(0, 'hand')), ('gauntlet_0_cuff', _gauntlet_part(0, 'cuff')),
          ('gauntlet_1_hand', _gauntlet_part(1, 'hand')), ('gauntlet_1_cuff', _gauntlet_part(1, 'cuff')),
          ('gauntlet_2_hand', _gauntlet_part(2, 'hand')), ('gauntlet_2_cuff', _gauntlet_part(2, 'cuff')),
@@ -874,6 +1255,7 @@ PROPS += [('gauntlet_%d_%s' % (k, part), _grapple_part(k, part))
           for k in (4, 5, 6) for part in ('hand', 'cuff', 'f0', 'f1', 'f2', 'f3', 'f4', 'fist', 'rig')]
 PROPS += [('grapple_beam', grapple_beam), ('grapple_flare', grapple_flare)]
 PROPS += [('guitar', guitar)]
+PROPS += [('gauntlet_%d_live' % k, live_gauntlet(k)) for k in LIVE_STYLES]   # (every gauntlet round the controller)
 
 
 def main():
@@ -885,9 +1267,10 @@ def main():
         if only and not any(name.startswith(o) for o in only):
             continue
         bld = common.Builder(name)
-        fn(bld)
-        objs = bld.to_objects()
-        for obj in objs.values():
+        joints = fn(bld)
+        # (a gauntlet round the controller hands back its pieces by the joint each rides: that joint in uv1.x)
+        parts = [(bld, 0.0)] + ([(jb, float(j)) for j, jb in sorted(joints.items())] if isinstance(joints, dict) else [])
+        for obj, tag in [(o, t) for pb, t in parts for o in pb.to_objects().values()]:
             me = obj.data
             me.calc_loop_triangles()
             uvs = np.zeros(len(me.loops) * 2, np.float32)
@@ -908,7 +1291,7 @@ def main():
                     pos.append((p.x, p.z, -p.y))       # app / frame space: x right, y up, -z forward
                     nrm.append((n.x, n.z, -n.y))
                     uv0.append((uvs[li][0], 1.0 - uvs[li][1]))
-                    uv1.append((0.0, 0.0))
+                    uv1.append((tag, 0.0))
                     mat.append(base + poly.material_index)
     np.savez_compressed(out, pos=np.array(pos, np.float32), nrm=np.array(nrm, np.float32), uv0=np.array(uv0, np.float32),
                         uv1=np.array(uv1, np.float32), mat=np.array(mat, np.int32), names=np.array(names),

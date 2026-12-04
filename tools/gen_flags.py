@@ -1666,6 +1666,531 @@ WORLD.append(('RBW', 'RAINBOW', f_rainbow, ('#004DFF', '#FFED00', '#E40303'), ['
 NATIONS += WORLD   # (appended: the first 73 keep their numbers)
 
 
+# --------------------------------------------------------------------------------------------- TEAMS
+# Team logos as flags (astrobleem, 2026-12-01): fictional teams, after EARTH, THE GALAXY and RAINBOW and drawn as they
+# are (a field in a flag's patterns, one bold emblem). Countries in every way the game knows (the kit, the glow, the
+# banners, the jersey's print); "THE " is left out of the builder's A-Z, as THE GALAXY's.
+def team_helpers(Flag, rgb, CW, CH):
+    K = CH / CW   # (one unit of height, across)
+
+    def shp(f, cx, cy, s, pts, c):   # a shape in emblem units (x right, y down; 1 = s of the height) at (cx, cy)
+        f.poly([(cx + x * s * K, cy + y * s) for x, y in pts], c)
+
+    def ell(f, cx, cy, rx, ry, c):   # an ellipse, radii as fractions of the height
+        f.d.ellipse([(cx - rx * K) * CW, (cy - ry) * CH, (cx + rx * K) * CW, (cy + ry) * CH], fill=rgb(c))
+
+    def arc(cx, cy, r, a0, a1, n=24):   # points on a circle (emblem units), degrees, 0 = right, 90 = down
+        return [(cx + r * math.cos(math.radians(a0 + (a1 - a0) * i / n)), cy + r * math.sin(math.radians(a0 + (a1 - a0) * i / n)))
+                for i in range(n + 1)]
+
+    def thick(f, cx, cy, s, pts, w, c):   # a polyline of width w (emblem units), joints rounded
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            f.band((cx + x0 * s * K, cy + y0 * s), (cx + x1 * s * K, cy + y1 * s), w * s, c)
+        for x, y in pts:
+            ell(f, cx + x * s * K, cy + y * s, w * s / 2, w * s / 2, c)
+
+    def flame(x, y, w, h, lean=0.0):   # a flame tongue standing at (x, y), w wide, h tall
+        pts = []
+        for i in range(13):
+            t = i / 12
+            pts.append((x - w / 2 * math.sin(math.pi * t) ** 0.7 * (1 - t) - w / 2 * (1 - t) ** 3 * 0 + lean * t * t * h, y - t * h))
+        for i in range(12, -1, -1):
+            t = i / 12
+            pts.append((x + w / 2 * math.sin(math.pi * (1 - t) / 2) * (1 - t ** 1.6) + lean * t * t * h, y - t * h))
+        return pts
+
+    # ------------------------------------------------------------------------------------------- the teams
+    def titans(f):   # a column against the sky, bronze on purple, a laurel's two arcs
+        f.hs(['#3B1F6E', '#2A1550'], [3, 1])
+        s = 0.40
+        shp(f, 0.5, 0.52, s, [(-0.62, -0.92), (0.62, -0.92), (0.5, -0.78), (-0.5, -0.78)], '#D9A441')   # abacus
+        shp(f, 0.5, 0.52, s, [(-0.46, -0.78), (0.46, -0.78), (0.36, -0.64), (-0.36, -0.64)], '#D9A441')
+        for i in range(4):
+            x = -0.3 + i * 0.2
+            shp(f, 0.5, 0.52, s, [(x - 0.07, -0.64), (x + 0.07, -0.64), (x + 0.07, 0.66), (x - 0.07, 0.66)], '#D9A441')
+        shp(f, 0.5, 0.52, s, [(-0.5, 0.66), (0.5, 0.66), (0.62, 0.92), (-0.62, 0.92)], '#D9A441')
+        for side in (-1, 1):   # the laurel: two branches up from the base
+            stem = [(side * (0.78 * math.sin(math.radians(t))), 0.95 - 1.75 * (1 - math.cos(math.radians(t))) / (1 - math.cos(math.radians(120))) ) for t in range(0, 121, 12)]
+            stem = [(side * 0.95 * math.sin(math.radians(t)), 0.25 - 0.95 * math.cos(math.radians(t))) for t in range(150, 15, -15)]
+            thick(f, 0.5, 0.52, s, stem, 0.04, '#6E9E3F')
+            for (x0, y0), (x1, y1) in zip(stem, stem[1:]):
+                dx, dy = x1 - x0, y1 - y0
+                n = math.hypot(dx, dy)
+                nx, ny = -dy / n, dx / n
+                d = (dx / n, dy / n)
+                for o in (1, -1):   # a pointed leaf each side, leaning up the branch
+                    tx, ty = x0 + (nx * o * 0.17 + d[0] * 0.12), y0 + (ny * o * 0.17 + d[1] * 0.12)
+                    mx, my = (x0 + tx) / 2, (y0 + ty) / 2
+                    px, py = -(ty - y0) * 0.28, (tx - x0) * 0.28
+                    shp(f, 0.5, 0.52, s, [(x0, y0), (mx + px, my + py), (tx, ty), (mx - px, my - py)], '#8FBF5A')
+
+    def banshees(f):   # a wailing hooded ghost, mouth open, on night teal
+        f.rect(0, 0, 1, 1, '#0E2F36')
+        f.poly([(0.62, 0), (1, 0), (1, 1), (0.38, 1)], '#123E47')
+        s = 0.42
+        body = arc(0, -0.25, 0.62, 180, 360) + [(0.62, 0.55), (0.42, 0.95), (0.25, 0.62), (0.05, 1.0), (-0.12, 0.64), (-0.32, 0.98), (-0.48, 0.6), (-0.62, 0.62)]
+        shp(f, 0.5, 0.48, s, body, '#E6F6F2')
+        shp(f, 0.5, 0.48, s, arc(0, -0.2, 0.42, 180, 360) + [(0.42, 0.35), (-0.42, 0.35)], '#0E2F36')   # the hood's dark
+        ell(f, 0.5 - 0.15 * s * K, 0.48 - 0.18 * s, 0.07 * s, 0.1 * s, '#7FFFE0')
+        ell(f, 0.5 + 0.15 * s * K, 0.48 - 0.18 * s, 0.07 * s, 0.1 * s, '#7FFFE0')
+        ell(f, 0.5, 0.48 + 0.12 * s, 0.1 * s, 0.17 * s, '#7FFFE0')
+        for i, (dx, dy) in enumerate([(-0.95, -0.1), (0.95, -0.1)]):   # the wail
+            for k in range(3):
+                pts = arc(dx * (1 + 0.0 * k), dy, 0.18 + 0.14 * k, 140 if dx < 0 else -40, 220 if dx < 0 else 40, 10)
+                thick(f, 0.5, 0.48, s, pts, 0.05, '#7FFFE0')
+
+    def furies(f):   # three flames, black and crimson
+        f.vs(['#111111', '#A3001B', '#111111'], [1, 2, 1])
+        s = 0.42
+        for x, h, w, c in [(-0.42, 1.3, 0.5, '#FF6A00'), (0.42, 1.3, 0.5, '#FF6A00'), (0, 1.7, 0.62, '#FFC21A')]:
+            shp(f, 0.5, 0.5, s, flame(x, 0.85, w, h), c)
+            shp(f, 0.5, 0.5, s, flame(x, 0.85, w * 0.45, h * 0.5), '#FFF1B0')
+
+    def rebels(f):   # a broken chain, on red, a black hoist triangle
+        f.rect(0, 0, 1, 1, '#C1121F')
+        f.hoist_tri(0.38, '#111111')
+        s = 0.36
+        def link(cx, cy, ang, c):
+            a = math.radians(ang)
+            pts = []
+            for t in range(0, 361, 15):
+                r = math.radians(t)
+                x, y = 0.42 * math.cos(r), 0.24 * math.sin(r)
+                pts.append((cx + x * math.cos(a) - y * math.sin(a), cy + x * math.sin(a) + y * math.cos(a)))
+            thick(f, 0.58, 0.5, s, pts, 0.11, c)
+        link(-0.62, 0.28, -25, '#F4F4F4')
+        link(0.66, -0.3, -25, '#F4F4F4')
+        # the broken middle link: two hooks
+        thick(f, 0.58, 0.5, s, arc(-0.02, 0.02, 0.24, 120, 300, 10), 0.11, '#F4F4F4')
+        thick(f, 0.58, 0.5, s, arc(0.1, -0.06, 0.24, -60, 120, 10), 0.11, '#F4F4F4')
+        for (x, y) in [(0.02, -0.38), (0.16, -0.46), (-0.1, -0.44), (0.06, 0.4), (0.2, 0.34)]:   # sparks
+            shp(f, 0.58, 0.5, s, [(x, y - 0.07), (x + 0.03, y), (x, y + 0.07), (x - 0.03, y)], '#FFD23F')
+
+    def guardians(f):   # a shield with a star, navy and silver, a silver border
+        f.rect(0, 0, 1, 1, '#C9D1D9')
+        f.rect(0.03 * K, 0.03, 1 - 0.03 * K, 0.97, '#14284B')
+        s = 0.40
+        sh = [(-0.72, -0.9), (0.72, -0.9), (0.72, 0.0)] + [(0.72 * math.cos(math.radians(a)) , 0.0 + 1.0 * math.sin(math.radians(a))) for a in range(0, 91, 10)][1:] + \
+             [(-0.72 * math.cos(math.radians(a)), 1.0 * math.sin(math.radians(a))) for a in range(90, -1, -10)][1:] + [(-0.72, 0.0)]
+        shp(f, 0.5, 0.48, s, [(x * 1.12, y * 1.1 - 0.02) for x, y in sh], '#C9D1D9')
+        shp(f, 0.5, 0.48, s, sh, '#1F4E9C')
+        shp(f, 0.5, 0.48, s, [(0, -0.9), (0.72, -0.9), (0.72, 0)] + [(0.72 * math.cos(math.radians(a)), math.sin(math.radians(a))) for a in range(10, 91, 10)], '#163C7A')
+        f.star(0.5, 0.48 + 0.02, 0.22, '#F2F4F7')
+
+    def outlaws(f):   # a hat over a bandana, on desert tan, a red stripe low
+        f.hs(['#D8B47A', '#D8B47A', '#8E2B1F'], [5, 1, 1])
+        s = 0.42
+        shp(f, 0.5, 0.5, s, [(-1.05, -0.2), (-0.62, -0.3), (-0.5, -0.9), (-0.15, -0.78), (0, -0.92), (0.15, -0.78), (0.5, -0.9),
+                             (0.62, -0.3), (1.05, -0.2), (0.85, -0.08), (0, -0.05), (-0.85, -0.08)], '#3A2414')
+        shp(f, 0.5, 0.5, s, [(-0.6, -0.36), (0.6, -0.36), (0.6, -0.26), (-0.6, -0.26)], '#8E2B1F')   # the hat band
+        ell(f, 0.5, 0.5 + 0.05 * s, 0.5 * s, 0.22 * s, '#3A2414')   # the shadowed face
+        ell(f, 0.5 - 0.2 * s * K, 0.5 + 0.06 * s, 0.09 * s, 0.05 * s, '#F2E2C4')
+        ell(f, 0.5 + 0.2 * s * K, 0.5 + 0.06 * s, 0.09 * s, 0.05 * s, '#F2E2C4')
+        shp(f, 0.5, 0.5, s, [(-0.62, 0.16), (0.62, 0.16), (0.5, 0.5), (0, 0.95), (-0.5, 0.5)], '#B3261E')   # the bandana
+        for x, y in [(-0.3, 0.3), (0.3, 0.3), (0, 0.42), (-0.15, 0.62), (0.15, 0.62)]:
+            ell(f, 0.5 + x * s * K, 0.5 + y * s, 0.035 * s, 0.035 * s, '#F2E2C4')
+
+    def firebirds(f):   # the flamin' chicken: a rooster ablaze, on deep red
+        f.rect(0, 0, 1, 1, '#5A0A0A')
+        f.poly([(0, 0.78), (1, 0.62), (1, 1), (0, 1)], '#7A1010')
+        s = 0.40
+        cx, cy = 0.53, 0.55
+        for x, y, h, w, lean, c in [(0.3, 0.2, 1.25, 0.5, 0.3, '#FF6A00'), (0.55, 0.3, 1.05, 0.45, 0.4, '#FF8A00'), (0.0, 0.0, 1.1, 0.45, 0.15, '#FF6A00'),
+                                    (-0.3, -0.6, 0.6, 0.3, 0.2, '#FF8A00')]:
+            shp(f, cx, cy, s, flame(x, y, w, h, lean), c)   # on fire
+            shp(f, cx, cy, s, flame(x, y, w * 0.45, h * 0.55, lean), '#FFD23F')
+        body = arc(-0.05, 0.1, 0.55, 90, 300, 20) + [(0.45, -0.2), (0.6, 0.15), (0.35, 0.55), (0.0, 0.65)]
+        shp(f, cx, cy, s, body, '#FFC21A')
+        shp(f, cx, cy, s, arc(-0.38, -0.45, 0.25, 0, 360, 20), '#FFC21A')   # the head
+        shp(f, cx, cy, s, [(-0.6, -0.5), (-0.85, -0.42), (-0.6, -0.36)], '#FF8A00')   # the beak
+        shp(f, cx, cy, s, [(-0.5, -0.66), (-0.48, -0.9), (-0.36, -0.74), (-0.28, -0.95), (-0.2, -0.72), (-0.1, -0.86), (-0.12, -0.62)], '#E0201B')   # comb
+        shp(f, cx, cy, s, [(-0.56, -0.3), (-0.5, -0.12), (-0.44, -0.3)], '#E0201B')   # wattle
+        ell(f, cx - 0.4 * s * K, cy - 0.5 * s, 0.045 * s, 0.045 * s, '#2A0505')
+        shp(f, cx, cy, s, [(-0.25, 0.0), (0.2, -0.05), (0.3, 0.2), (0.0, 0.35), (-0.25, 0.25)], '#FF8A00')   # the wing
+        for x in (-0.12, 0.12):   # legs
+            thick(f, cx, cy, s, [(x, 0.6), (x, 0.88), (x - 0.12, 0.98)], 0.06, '#FF8A00')
+
+    def mermaids(f):   # a tail rising from the waves, coral on sea teal
+        f.rect(0, 0, 1, 1, '#0B7A86')
+        s = 0.42
+        tail = [(-0.1, 0.55), (-0.18, 0.1), (-0.12, -0.25), (0.02, -0.5), (-0.55, -0.85), (-0.5, -0.95), (0.05, -0.68), (0.6, -0.98),
+                (0.65, -0.88), (0.2, -0.5), (0.25, -0.2), (0.24, 0.2), (0.16, 0.55)]
+        shp(f, 0.5, 0.5, s, tail, '#FF6F61')
+        for y in (-0.25, -0.05, 0.15, 0.35):   # scales
+            thick(f, 0.5, 0.5, s, arc(0.04, y - 0.1, 0.14, 40, 140, 8), 0.035, '#FFB3A7')
+        for k, (y, c) in enumerate([(0.32, '#7FE0D6'), (0.5, '#E8FFFB'), (0.68, '#0B5560')]):
+            pts = [(0, 1)] + [(i / 40, y + 0.05 * math.sin(i / 40 * math.pi * 6 + k)) for i in range(41)] + [(1, 1)]
+            if k == 1:
+                pts = [(0, 1)] + [(i / 40, 0.62 + 0.045 * math.sin(i / 40 * math.pi * 6 + 1)) for i in range(41)] + [(1, 1)]
+            if k == 0:
+                continue
+            f.poly(pts, c)
+        pts = [(0, 1)] + [(i / 40, 0.7 + 0.04 * math.sin(i / 40 * math.pi * 6 + 2.5)) for i in range(41)] + [(1, 1)]
+        f.poly(pts, '#0B5560')
+
+    def tigers(f):   # tiger stripes and two eyes
+        f.rect(0, 0, 1, 1, '#F28C18')
+        for i in range(9):
+            x = -0.05 + i * 0.13
+            for top in (True, False):
+                y0 = 0 if top else 1
+                d = 1 if top else -1
+                f.poly([(x - 0.035, y0), (x + 0.045, y0), (x + 0.02 + 0.04 * ((i % 2) * 2 - 1), y0 + d * (0.3 + 0.08 * (i % 3))),
+                        (x - 0.01, y0 + d * 0.12)], '#1A1208')
+        f.rect(0.2, 0.36, 0.8, 0.64, '#F28C18')
+        for side in (-1, 1):
+            cx = 0.5 + side * 0.15
+            f.poly([(cx - side * 0.11, 0.44), (cx, 0.39), (cx + side * 0.1, 0.48), (cx, 0.58), (cx - side * 0.1, 0.53)], '#1A1208')
+            f.poly([(cx - side * 0.085, 0.455), (cx, 0.415), (cx + side * 0.075, 0.48), (cx, 0.55), (cx - side * 0.08, 0.515)], '#C7E84B')
+            f.poly([(cx - 0.006, 0.42), (cx + 0.006, 0.42), (cx + 0.01, 0.48), (cx + 0.006, 0.55), (cx - 0.006, 0.55), (cx - 0.01, 0.48)], '#1A1208')
+        f.poly([(0.47, 0.6), (0.53, 0.6), (0.5, 0.66)], '#1A1208')
+
+    def witches(f):   # a pointed hat under a crescent moon, purple and green
+        f.hs(['#3C1361', '#3C1361', '#1F7A3A'], [3, 1, 1])
+        f.crescent(0.72, 0.28, 0.16, '#F5E6A8', '#3C1361', off=0.45, k=0.82)
+        for x, y in [(0.2, 0.18), (0.3, 0.36), (0.12, 0.42), (0.86, 0.56)]:
+            f.star(x, y, 0.03, '#F5E6A8')
+        s = 0.42
+        shp(f, 0.47, 0.55, s, [(-0.95, 0.42), (-0.4, 0.25), (-0.18, -0.4), (0.1, -0.85), (0.55, -0.98), (0.3, -0.7), (0.22, -0.3),
+                               (0.4, 0.25), (0.95, 0.42), (0.7, 0.55), (-0.7, 0.55)], '#151515')
+        shp(f, 0.47, 0.55, s, [(-0.4, 0.15), (0.4, 0.15), (0.43, 0.3), (-0.43, 0.3)], '#1F7A3A')   # the band
+        shp(f, 0.47, 0.55, s, [(-0.08, 0.12), (0.08, 0.12), (0.08, 0.33), (-0.08, 0.33)], '#F5E6A8')   # the buckle
+        shp(f, 0.47, 0.55, s, [(-0.04, 0.17), (0.04, 0.17), (0.04, 0.28), (-0.04, 0.28)], '#1F7A3A')
+
+    def warlocks(f):   # a staff and its orb in a ring of runes, green fire on black
+        f.rect(0, 0, 1, 1, '#0C0C12')
+        f.poly([(0, 0), (0.3, 0), (0, 0.45)], '#1B3B1B')
+        f.poly([(1, 1), (0.7, 1), (1, 0.55)], '#1B3B1B')
+        s = 0.42
+        f.ring(0.5, 0.5, 0.36, 0.035, '#39FF7A')
+        for i in range(8):   # runes on the ring
+            a = math.radians(i * 45 + 22.5)
+            x, y = 0.5 + 0.36 * math.cos(a) * K, 0.5 + 0.36 * math.sin(a)
+            f.poly([(x - 0.02 * K, y - 0.035), (x + 0.03 * K, y), (x - 0.02 * K, y + 0.035)], '#39FF7A')
+        thick(f, 0.5, 0.5, s, [(0.0, -0.35), (0.0, 0.85)], 0.11, '#6B4A2B')   # the staff
+        shp(f, 0.5, 0.5, s, [(-0.25, -0.3), (-0.18, -0.75), (-0.06, -0.4), (0.06, -0.4), (0.18, -0.75), (0.25, -0.3), (0, -0.22)], '#6B4A2B')   # the claw
+        ell(f, 0.5, 0.5 - 0.55 * s, 0.2 * s, 0.2 * s, '#39FF7A')
+        ell(f, 0.5, 0.5 - 0.55 * s, 0.11 * s, 0.11 * s, '#D6FFE4')
+
+    def dragons(f):   # a dragon's head breathing fire, green on gold and black
+        f.vs(['#141414', '#C8A23A'], [1, 1])
+        f.rect(0.5, 0, 1, 1, '#141414')
+        f.poly([(0.5, 0), (1, 0), (0.5, 1)], '#C8A23A')
+        f.poly([(0, 1), (0.5, 1), (0.5, 0)], '#C8A23A')
+        s = 0.42
+        cx, cy = 0.44, 0.52
+        head = [(-0.9, 0.2), (-0.8, -0.35), (-0.5, -0.6), (-0.6, -1.0), (-0.25, -0.62), (0.05, -0.55), (-0.05, -0.95), (0.3, -0.5),
+                (0.75, -0.35), (1.05, -0.2), (1.0, -0.02), (0.55, 0.02), (0.95, 0.15), (0.9, 0.3), (0.4, 0.3), (0.1, 0.55), (-0.3, 0.95), (-0.55, 0.6)]
+        shp(f, cx, cy, s, head, '#1E8A3C')
+        shp(f, cx, cy, s, [(0.6, 0.06), (0.92, 0.08), (0.9, 0.12), (0.6, 0.12)], '#141414')   # the mouth
+        shp(f, cx, cy, s, [(0.05, -0.32), (0.32, -0.32), (0.18, -0.2)], '#FFD23F')   # the eye
+        for x in (0.62, 0.72, 0.82):
+            shp(f, cx, cy, s, [(x, 0.02), (x + 0.04, 0.02), (x + 0.02, 0.09)], '#F4F4F4')
+        shp(f, cx, cy, s, [(1.0, 0.06), (1.6, -0.25), (1.45, 0.02), (1.75, 0.12), (1.45, 0.2), (1.6, 0.42)], '#FF6A00')   # fire
+        shp(f, cx, cy, s, [(1.0, 0.08), (1.4, -0.06), (1.32, 0.1), (1.42, 0.24)], '#FFD23F')
+        for y in (0.0, 0.2, 0.4):   # scales on the neck
+            thick(f, cx, cy, s, arc(-0.4, y + 0.1, 0.13, 200, 340, 8), 0.04, '#0F5A26')
+
+    def savages(f):   # three claw marks torn through the field, bone on black
+        f.rect(0, 0, 1, 1, '#1C1C1C')
+        f.poly([(0, 0), (1, 0), (1, 0.12), (0, 0.22)], '#7A1E14')
+        f.poly([(0, 1), (1, 1), (1, 0.88), (0, 0.78)], '#7A1E14')
+        for i in range(3):
+            o = (i - 1) * 0.17
+            f.poly([(0.28 + o, 0.12), (0.34 + o, 0.16), (0.66 + o, 0.86), (0.62 + o, 0.9), (0.47 + o, 0.62)], '#E9E1CF')
+            f.poly([(0.3 + o, 0.16), (0.33 + o, 0.2), (0.6 + o, 0.8), (0.58 + o, 0.82)], '#B22A1A')
+
+    def librarians(f):   # an open book and its ribbon, cream on library green
+        f.rect(0, 0, 1, 1, '#1D4D3A')
+        f.rect(0, 0.84, 1, 1, '#B8863B')
+        s = 0.40
+        for side in (-1, 1):
+            shp(f, 0.5, 0.5, s, [(0, -0.45), (side * 0.55, -0.62), (side * 1.05, -0.5), (side * 1.05, 0.55), (side * 0.55, 0.45), (0, 0.6)], '#8A5A2B')
+            shp(f, 0.5, 0.5, s, [(0, -0.5), (side * 0.5, -0.7), (side * 0.98, -0.6), (side * 0.98, 0.45), (side * 0.5, 0.35), (0, 0.5)], '#F6EBD2')
+            for k in range(5):
+                y = -0.42 + k * 0.17
+                f.band((0.5 + side * 0.18 * s * K, 0.5 + (y + 0.02) * s), (0.5 + side * 0.82 * s * K, 0.5 + (y - 0.05) * s), 0.035 * s, '#B9AC90')
+        shp(f, 0.5, 0.5, s, [(0.25, -0.62), (0.4, -0.66), (0.4, 0.75), (0.325, 0.65), (0.25, 0.75)], '#B3261E')   # the ribbon
+
+    def archivists(f):   # a sealed scroll, sepia, a wax seal
+        f.hs(['#4A2F1B', '#6B4426', '#4A2F1B'], [1, 3, 1])
+        s = 0.40
+        shp(f, 0.5, 0.5, s, [(-0.8, -0.55), (0.8, -0.55), (0.8, 0.55), (-0.8, 0.55)], '#EAD7AE')
+        for x in (-0.8, 0.8):   # the rolls
+            ell(f, 0.5 + x * s * K, 0.5, 0.17 * s, 0.62 * s, '#D2B98A')
+            ell(f, 0.5 + x * s * K, 0.5, 0.08 * s, 0.62 * s, '#BFA272')
+        for k in range(4):
+            y = -0.32 + k * 0.18
+            f.band((0.5 - 0.55 * s * K, 0.5 + y * s), (0.5 + 0.45 * s * K, 0.5 + y * s), 0.04 * s, '#A68A5B')
+        shp(f, 0.5, 0.5, s, [(0.1, 0.3), (0.3, 0.3), (0.38, 0.95), (0.25, 0.82), (0.16, 0.95)], '#8E1B1B')   # the seal's ribbon
+        ell(f, 0.5 + 0.2 * s * K, 0.5 + 0.3 * s, 0.22 * s, 0.22 * s, '#B22222')
+        f.star(0.5 + 0.2 * s * K, 0.5 + 0.3 * s, 0.11 * s / 0.4 * 0.4, '#E05A4A', n=8, inner=0.6)
+
+    def surge(f):   # a lightning bolt across a split field, electric cyan
+        f.rect(0, 0, 1, 1, '#081A33')
+        f.poly([(0.55, 0), (1, 0), (1, 1), (0.25, 1)], '#0D2B57')
+        s = 0.48
+        bolt = [(0.15, -1.0), (0.62, -1.0), (0.2, -0.15), (0.55, -0.15), (-0.35, 1.0), (-0.05, 0.12), (-0.42, 0.12)]
+        shp(f, 0.5, 0.5, s, [(x * 1.15, y * 1.08) for x, y in bolt], '#00E5FF')
+        shp(f, 0.5, 0.5, s, bolt, '#F2FEFF')
+        for y in (0.22, 0.5, 0.78):
+            f.band((0.04, y), (0.2, y), 0.035, '#00E5FF')
+            f.band((0.8, y + 0.04), (0.96, y + 0.04), 0.035, '#00E5FF')
+
+    def hawks(f):   # a hawk diving, wings swept, brown and gold on sky blue
+        f.rect(0, 0, 1, 1, '#3A7BD5')
+        f.rect(0, 0.82, 1, 1, '#24508F')
+        s = 0.44
+        cx, cy = 0.5, 0.48
+        wing = [(0, -0.2), (-0.35, -0.4), (-0.75, -0.75), (-1.15, -0.95), (-1.05, -0.75), (-1.15, -0.7), (-1.0, -0.55), (-1.08, -0.47),
+                (-0.9, -0.38), (-0.95, -0.28), (-0.6, -0.12), (-0.25, 0.05)]
+        shp(f, cx, cy, s, wing, '#6B3E1E')
+        shp(f, cx, cy, s, [(-x, y) for x, y in wing], '#6B3E1E')
+        shp(f, cx, cy, s, [(0, -0.6), (0.16, -0.45), (0.2, 0.2), (0.12, 0.55), (0.3, 0.85), (0, 0.72), (-0.3, 0.85), (-0.12, 0.55), (-0.2, 0.2), (-0.16, -0.45)], '#8A5226')
+        shp(f, cx, cy, s, arc(0, -0.62, 0.17, 180, 360, 12) + [(0.17, -0.55), (0.06, -0.4), (0, -0.3), (-0.06, -0.4), (-0.17, -0.55)], '#F4F0E6')   # head
+        shp(f, cx, cy, s, [(-0.05, -0.5), (0.05, -0.5), (0, -0.38)], '#F2B705')   # the beak
+        for x in (-0.07, 0.07):
+            ell(f, cx + x * s * K, cy - 0.62 * s, 0.025 * s, 0.025 * s, '#111111')
+        for side in (-1, 1):   # gold wing bars
+            f.band((cx + side * 0.3 * s * K, cy - 0.25 * s), (cx + side * 0.8 * s * K, cy - 0.6 * s), 0.05 * s, '#F2B705')
+
+    def phantoms(f):   # a white half mask, on deep violet and black
+        f.vs(['#160B26', '#2B1449'], [1, 1])
+        s = 0.44
+        mask = arc(0, -0.05, 0.62, 180, 270, 12) + [(0.08, -0.67), (0.08, 0.62), (-0.2, 0.68), (-0.48, 0.45), (-0.62, 0.05)]
+        shp(f, 0.5, 0.5, s, mask, '#F7F3EE')
+        shp(f, 0.5, 0.5, s, [(-0.42, -0.16), (-0.24, -0.26), (-0.1, -0.16), (-0.24, -0.08)], '#160B26')   # the eye
+        shp(f, 0.5, 0.5, s, [(0.08, -0.67), (0.6, -0.05), (0.08, 0.62)], '#2B1449')
+        ell(f, 0.5 + 0.28 * s * K, 0.5 - 0.17 * s, 0.07 * s, 0.05 * s, '#B58CFF')   # the other eye, a glint in the dark
+        f.ring(0.5, 0.5, 0.42, 0.02, '#B58CFF')
+
+    def marauders(f):   # crossed axes over a horned helm, black and blood red
+        f.rect(0, 0, 1, 1, '#8B0D0D')
+        f.band((0, 0), (1, 1), 0.2, '#1A1A1A')
+        f.band((0, 1), (1, 0), 0.2, '#1A1A1A')
+        s = 0.42
+        for side in (-1, 1):
+            thick(f, 0.5, 0.5, s, [(side * -0.85, 0.85), (side * 0.6, -0.6)], 0.09, '#6B4A2B')
+            hx, hy = side * 0.6, -0.6
+            shp(f, 0.5, 0.5, s, [(hx - side * 0.12, hy - 0.1), (hx + side * 0.25, hy - 0.42), (hx + side * 0.45, hy + 0.0),
+                                 (hx + side * 0.25, hy + 0.2), (hx + side * 0.06, hy + 0.1)], '#C8CDD2')
+        shp(f, 0.5, 0.5, s, arc(0, 0.25, 0.42, 180, 360, 16) + [(0.42, 0.45), (-0.42, 0.45)], '#C8CDD2')   # the helm
+        shp(f, 0.5, 0.5, s, [(-0.42, 0.3), (0.42, 0.3), (0.42, 0.4), (-0.42, 0.4)], '#8E959C')
+        for side in (-1, 1):
+            shp(f, 0.5, 0.5, s, [(side * 0.35, 0.05), (side * 0.75, -0.2), (side * 0.85, -0.6), (side * 0.6, -0.25), (side * 0.38, -0.08)], '#EDE3CC')
+
+    def krakens(f):   # tentacles from the deep
+        f.hs(['#0A2342', '#0D3B66'], [2, 1])
+        s = 0.42
+        for k, (x0, lean, c) in enumerate([(-0.75, -0.4, '#8E3B8E'), (-0.25, 0.35, '#A14BA1'), (0.25, -0.3, '#A14BA1'), (0.75, 0.45, '#8E3B8E')]):
+            pts = []
+            for i in range(21):
+                t = i / 20
+                pts.append((x0 + lean * math.sin(t * 2.6) * t, 0.95 - t * 1.7))
+            for i, (x, y) in enumerate(pts):
+                w = 0.2 * (1 - i / 22) + 0.03
+                ell(f, 0.5 + x * s * K, 0.5 + y * s, w * s, w * s, c)
+            for i in range(2, 18, 3):   # suckers
+                x, y = pts[i]
+                ell(f, 0.5 + (x + 0.06) * s * K, 0.5 + y * s, 0.04 * s, 0.04 * s, '#F2C6E8')
+        pts = [(0, 1)] + [(i / 40, 0.82 + 0.035 * math.sin(i / 40 * math.pi * 8)) for i in range(41)] + [(1, 1)]
+        f.poly(pts, '#0D3B66')
+
+    def comets(f):   # a comet and its tail, across a night sky
+        f.rect(0, 0, 1, 1, '#0B0F2E')
+        rnd = __import__('random').Random(7)
+        for i in range(30):
+            f.disc(rnd.random(), rnd.random(), 0.005, '#C9D6FF')
+        for w, c in [(0.32, '#1D3A8A'), (0.22, '#2F6FE0'), (0.12, '#8FD3FF')]:
+            f.poly([(0.06, 0.1), (0.66, 0.62 - w / 2), (0.66, 0.62 + w / 2)], c)
+        f.disc(0.66, 0.62, 0.15, '#BFE9FF')
+        f.disc(0.66, 0.62, 0.1, '#FFFFFF')
+
+    def wolves(f):   # a wolf sitting, howling at the moon
+        f.rect(0, 0, 1, 1, '#1B2A41')
+        f.disc(0.55, 0.34, 0.3, '#E8EEF2')
+        f.disc(0.66, 0.22, 0.045, '#CDD6DD')
+        f.disc(0.68, 0.48, 0.06, '#CDD6DD')
+        s = 0.46
+        wolf = [(-0.62, 1.0), (-0.66, 0.6), (-0.55, 0.2), (-0.42, -0.05), (-0.3, -0.3), (-0.22, -0.48), (-0.3, -0.8), (-0.12, -0.62),
+                (-0.1, -0.84), (0.02, -0.62), (0.42, -0.9), (0.46, -0.84), (0.22, -0.66), (0.4, -0.64), (0.38, -0.6), (0.16, -0.52),
+                (0.08, -0.38), (0.06, -0.2), (0.16, 0.1), (0.2, 0.5), (0.18, 0.92), (0.3, 1.0)]
+        shp(f, 0.42, 0.52, s, wolf, '#0B1320')
+        shp(f, 0.42, 0.52, s, [(-0.62, 0.95), (-0.95, 0.9), (-1.05, 0.7), (-0.8, 0.8), (-0.6, 0.78)], '#0B1320')   # the tail
+        f.rect(0, 0.92, 1, 1, '#0B1320')
+
+    def volcanoes(f):   # a volcano erupting
+        f.rect(0, 0, 1, 1, '#2A1B1B')
+        f.rect(0, 0, 1, 0.45, '#4A1F1F')
+        f.poly([(0.12, 1), (0.42, 0.42), (0.58, 0.42), (0.88, 1)], '#3B2B26')
+        f.poly([(0.42, 0.42), (0.58, 0.42), (0.55, 0.55), (0.6, 0.72), (0.5, 0.62), (0.44, 0.8), (0.45, 0.55)], '#FF5A1F')
+        for x, y, r in [(0.5, 0.22, 0.12), (0.4, 0.14, 0.08), (0.6, 0.1, 0.1), (0.5, 0.06, 0.07)]:
+            f.disc(x, y, r, '#5C5050')
+        for x, y in [(0.3, 0.3), (0.7, 0.28), (0.36, 0.08), (0.65, 0.38)]:
+            f.disc(x, y, 0.025, '#FFB21F')
+        f.poly([(0.47, 0.42), (0.53, 0.42), (0.6, 0.18), (0.5, 0.3), (0.4, 0.18)], '#FF8A1F')
+
+    def ninjas(f):   # a throwing star, steel on black and red
+        f.rect(0, 0, 1, 1, '#111111')
+        f.disc(0.5, 0.5, 0.4, '#B3001B')
+        s = 0.36
+        pts = []
+        for i in range(8):
+            a = math.radians(i * 45 - 90)
+            r = 1.0 if i % 2 == 0 else 0.32
+            pts.append((r * math.cos(a), r * math.sin(a)))
+            a2 = math.radians(i * 45 - 90 + 22.5)
+            pts.append((0.3 * math.cos(a2), 0.3 * math.sin(a2)))
+        shp(f, 0.5, 0.5, s, pts, '#C9CED4')
+        ell(f, 0.5, 0.5, 0.1 * s, 0.1 * s, '#111111')
+        for i in range(0, 8, 2):   # each blade's edge
+            a = math.radians(i * 45 - 90)
+            f.band((0.5 + 0.2 * s * math.cos(a) * K, 0.5 + 0.2 * s * math.sin(a)), (0.5 + 0.9 * s * math.cos(a) * K, 0.5 + 0.9 * s * math.sin(a)), 0.02, '#F2F5F7')
+
+    def robots(f):   # a robot's head, its antenna and eyes, on circuit green
+        f.rect(0, 0, 1, 1, '#123524')
+        for y in (0.2, 0.5, 0.8):
+            f.band((0, y), (0.25, y), 0.025, '#2FA36B')
+            f.band((0.75, y), (1, y), 0.025, '#2FA36B')
+            f.disc(0.25, y, 0.025, '#2FA36B')
+            f.disc(0.75, y, 0.025, '#2FA36B')
+        s = 0.42
+        shp(f, 0.5, 0.55, s, [(-0.62, -0.5), (0.62, -0.5), (0.62, 0.62), (-0.62, 0.62)], '#B8C2CC')
+        shp(f, 0.5, 0.55, s, [(-0.78, -0.15), (-0.62, -0.15), (-0.62, 0.25), (-0.78, 0.25)], '#8994A0')
+        shp(f, 0.5, 0.55, s, [(0.78, -0.15), (0.62, -0.15), (0.62, 0.25), (0.78, 0.25)], '#8994A0')
+        thick(f, 0.5, 0.55, s, [(0, -0.5), (0, -0.85)], 0.06, '#8994A0')
+        ell(f, 0.5, 0.55 - 0.9 * s, 0.1 * s, 0.1 * s, '#FF3B30')
+        for x in (-0.28, 0.28):
+            ell(f, 0.5 + x * s * K, 0.55 - 0.1 * s, 0.15 * s, 0.15 * s, '#123524')
+            ell(f, 0.5 + x * s * K, 0.55 - 0.1 * s, 0.09 * s, 0.09 * s, '#4DFFB0')
+        shp(f, 0.5, 0.55, s, [(-0.35, 0.28), (0.35, 0.28), (0.35, 0.42), (-0.35, 0.42)], '#123524')
+        for x in (-0.2, 0.0, 0.2):
+            shp(f, 0.5, 0.55, s, [(x - 0.04, 0.28), (x + 0.04, 0.28), (x + 0.04, 0.42), (x - 0.04, 0.42)], '#B8C2CC')
+
+    def rockets(f):   # a rocket climbing, its flame, on deep blue with an orbit
+        f.rect(0, 0, 1, 1, '#14213D')
+        f.ring(0.5, 0.5, 0.42, 0.03, '#FCA311')
+        s = 0.44
+        a = math.radians(-35)
+        def rot(pts):
+            return [(x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a)) for x, y in pts]
+        shp(f, 0.5, 0.5, s, rot([(-0.14, 0.55), (0, 1.05), (0.14, 0.55)]), '#FCA311')   # the flame
+        shp(f, 0.5, 0.5, s, rot([(-0.07, 0.55), (0, 0.82), (0.07, 0.55)]), '#FFE8A3')
+        shp(f, 0.5, 0.5, s, rot([(-0.2, 0.55), (-0.2, -0.4), (0, -0.85), (0.2, -0.4), (0.2, 0.55)]), '#E5E5E5')
+        shp(f, 0.5, 0.5, s, rot([(-0.2, 0.15), (-0.45, 0.6), (-0.2, 0.5)]), '#D62828')
+        shp(f, 0.5, 0.5, s, rot([(0.2, 0.15), (0.45, 0.6), (0.2, 0.5)]), '#D62828')
+        shp(f, 0.5, 0.5, s, rot([(-0.2, -0.4), (0, -0.85), (0.2, -0.4)]), '#D62828')
+        cx, cy = rot([(0, -0.1)])[0]
+        ell(f, 0.5 + cx * s * K, 0.5 + cy * s, 0.1 * s, 0.1 * s, '#14213D')
+        ell(f, 0.5 + cx * s * K, 0.5 + cy * s, 0.06 * s, 0.06 * s, '#8ECAE6')
+
+    def stingers(f):   # a hornet's striped body and stinger, yellow and black
+        f.rect(0, 0, 1, 1, '#141414')
+        for i in range(-3, 9):
+            x = i * 0.14
+            f.poly([(x, 0), (x + 0.07, 0), (x + 0.07 - 0.25, 1), (x - 0.25, 1)], '#1F1F1F')
+        s = 0.42
+        a = math.radians(30)
+        def rot(pts):
+            return [(x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a)) for x, y in pts]
+        for side in (-1, 1):   # wings
+            shp(f, 0.5, 0.5, s, rot([(0, -0.25)] + [(side * (0.15 + 0.55 * math.sin(math.radians(t))), -0.25 - 0.45 * math.sin(math.radians(t * 2)) * 0.9 - 0.05) for t in range(0, 91, 10)] + [(side * 0.12, -0.1)]), '#BFE6F5')
+        body = [(0.38 * math.cos(math.radians(t)), 0.15 + 0.62 * math.sin(math.radians(t))) for t in range(0, 360, 12)]
+        shp(f, 0.5, 0.5, s, rot(body), '#FFC20E')
+        for y in (0.0, 0.25, 0.5):
+            shp(f, 0.5, 0.5, s, rot([(-0.37, y), (0.37, y), (0.32, y + 0.1), (-0.32, y + 0.1)]), '#141414')
+        shp(f, 0.5, 0.5, s, rot([(-0.08, 0.74), (0.08, 0.74), (0, 1.05)]), '#141414')
+        shp(f, 0.5, 0.5, s, rot(arc(0, -0.58, 0.24, 0, 360, 16)), '#141414')
+        for x in (-0.12, 0.12):
+            p = rot([(x, -0.62)])[0]
+            ell(f, 0.5 + p[0] * s * K, 0.5 + p[1] * s, 0.06 * s, 0.06 * s, '#FFC20E')
+
+    def eclipse(f):   # the sun eclipsed: a black disc in its corona
+        f.rect(0, 0, 1, 1, '#120A24')
+        for i in range(24):
+            a = math.radians(i * 15)
+            r = 0.36 if i % 2 else 0.43
+            f.band((0.5, 0.5), (0.5 + r * math.cos(a) * K, 0.5 + r * math.sin(a)), 0.03, '#FFB000')
+        f.disc(0.5, 0.5, 0.27, '#FFE29A')
+        f.disc(0.5, 0.5, 0.25, '#000000')
+        f.disc(0.5 - 0.17 * K, 0.5 - 0.17, 0.035, '#FFF6D8')   # the diamond ring
+
+    def sharks(f):   # a fin cutting the water
+        f.rect(0, 0, 1, 1, '#0F4C81')
+        s = 0.5
+        shp(f, 0.5, 0.6, s, [(-0.6, 0.12), (-0.2, -0.5), (0.25, -0.95), (0.18, -0.55), (0.35, -0.1), (0.6, 0.12)], '#5C6B78')
+        shp(f, 0.5, 0.6, s, [(0.25, -0.95), (0.18, -0.55), (0.35, -0.1), (0.6, 0.12), (0.12, 0.12)], '#3F4B56')
+        for k, (y, c) in enumerate([(0.62, '#E8F4FA'), (0.68, '#1565A6'), (0.84, '#0B3A63')]):
+            pts = [(0, 1)] + [(i / 40, y + 0.03 * math.sin(i / 40 * math.pi * 7 + k)) for i in range(41)] + [(1, 1)]
+            f.poly(pts, c)
+
+    WHITE_ = '#FFFFFF'
+    return {k: v for k, v in locals().items() if callable(v) and k not in ('shp', 'ell', 'arc', 'thick', 'flame')}
+
+
+# code, name, the logo, kit (main, trim, accent), glow colours
+TEAM_LIST = [
+    # (the owner's roster, 2026-12-02: astrobleem's 30 as the owner's updated sheet has them, less THE YETIS, THE
+    # WITCHES, THE REBELS, THE TIGERS and THE MARAUDERS ("i don't like the emblem"); THE MERMAIDS, THE WARLOCKS and
+    # THE ARCHIVISTS replaced; nine redrawn; THE SAVAGES' and THE FORGERS' pictures ours; THE SCORPIONS, THE MONARCHS,
+    # TEAM COFFEE and TEAM TEA added (THE VORTEX tried, then left out); THE TITANS, THE OUTLAWS and THE VIPERS new
+    # pictures, and THE FURIES back with the scales (the owner's picks of the options). Teams hadn't shipped: the
+    # numbers laid out afresh, 206 on. 'art': a picture in tools/team_art)
+    ('TTN', 'THE TITANS', 'art', ('#3B1F6E', '#D9A441', '#8FBF5A'), ['#7A4FD0', '#D9A441']),
+    ('BNS', 'THE BANSHEES', 'art', ('#0E2F36', '#E6F6F2', '#7FFFE0'), ['#7FFFE0', '#E6F6F2']),
+    ('FUR', 'THE FURIES', 'art', ('#1A0D26', '#FBBF24', '#E11D48'), ['#F59E0B', '#E11D48']),
+    ('VKY', 'THE VALKYRIES', 'art', ('#8C111B', '#C9D1D9', '#E8B923'), ['#E0102E', '#E8B923']),
+    ('GRD', 'THE GUARDIANS', 'guardians', ('#14284B', '#C9D1D9', '#1F4E9C'), ['#1F4E9C', '#C9D1D9']),
+    ('OUT', 'THE OUTLAWS', 'art', ('#3A2414', '#D8B47A', '#B3261E'), ['#E08A2E', '#B3261E']),
+    ('FBD', 'THE FIREBIRDS', 'art', ('#FFC21A', '#5A0A0A', '#FF6A00'), ['#FF6A00', '#FFC21A']),
+    ('VPR', 'THE VIPERS', 'art', ('#0F2A1C', '#36D66B', '#F4C430'), ['#36D66B', '#B6FF3B']),
+    ('FRG', 'THE FORGERS', 'art', ('#1C1B1F', '#B7C2CF', '#FF8A00'), ['#FF8A00', '#FFD23F']),
+    ('DRG', 'THE DRAGONS', 'dragons', ('#1E8A3C', '#C8A23A', '#141414'), ['#1E8A3C', '#FF6A00']),
+    ('SVG', 'THE SAVAGES', 'art', ('#1C1C1C', '#E9E1CF', '#B22A1A'), ['#B22A1A', '#E9E1CF']),
+    ('LIB', 'THE LIBRARIANS', 'librarians', ('#1D4D3A', '#F6EBD2', '#B3261E'), ['#2E8B57', '#F6EBD2']),
+    ('ALC', 'THE ALCHEMISTS', 'art', ('#1E1B2E', '#FF2E8A', '#BFE3F0'), ['#FF2E8A', '#7FDBFF']),
+    ('SRG', 'THE SURGE', 'art', ('#081A33', '#00E5FF', '#F2FEFF'), ['#00E5FF', '#2F6FE0']),
+    ('HWK', 'THE HAWKS', 'art', ('#6B3E1E', '#F2B705', '#3A7BD5'), ['#F2B705', '#3A7BD5']),
+    ('PHM', 'THE PHANTOMS', 'phantoms', ('#160B26', '#F7F3EE', '#B58CFF'), ['#B58CFF', '#F7F3EE']),
+    ('KRK', 'THE KRAKENS', 'art', ('#0A2342', '#A14BA1', '#F2C6E8'), ['#A14BA1', '#2F6FE0']),
+    ('CMT', 'THE COMETS', 'comets', ('#0B0F2E', '#8FD3FF', '#FFFFFF'), ['#8FD3FF', '#2F6FE0']),
+    ('WLF', 'THE WOLVES', 'art', ('#0B172D', '#E8EEF2', '#03AFD5'), ['#03AFD5', '#E8EEF2']),   # (the ice-blue mascot, option 4, 12-02)
+    ('VLC', 'THE VOLCANOES', 'art', ('#3B2B26', '#FF5A1F', '#FFB21F'), ['#FF5A1F', '#FFB21F']),
+    ('NJA', 'THE NINJAS', 'art', ('#111111', '#B3001B', '#C9CED4'), ['#E0102E', '#C9CED4']),   # (the masked shinobi, 12-02)
+    ('ROB', 'THE ROBOTS', 'robots', ('#B8C2CC', '#123524', '#4DFFB0'), ['#4DFFB0', '#FF3B30']),
+    ('RKT', 'THE ROCKETS', 'rockets', ('#14213D', '#FCA311', '#D62828'), ['#FCA311', '#D62828']),
+    ('STG', 'THE STINGERS', 'art', ('#141414', '#FFC20E', '#BFE6F5'), ['#FFC20E', '#BFE6F5']),
+    ('ECL', 'THE ECLIPSE', 'eclipse', ('#120A24', '#FFB000', '#FFE29A'), ['#FFB000', '#9F7BFF']),
+    ('SHK', 'THE SHARKS', 'sharks', ('#0F4C81', '#5C6B78', '#E8F4FA'), ['#1E88E5', '#B0BEC5']),
+    ('SCP', 'THE SCORPIONS', 'art', ('#1C1820', '#E3A646', '#E5233A'), ['#E3A646', '#E5233A']),
+    ('MNR', 'THE MONARCHS', 'art', ('#4A1236', '#F2B01E', '#3FB6F2'), ['#F2B01E', '#9C27B0']),
+    # (the owner's, 2026-12-02: "two more team tea and team coffee", each its option 3: the to-go cup, the teacup and tag)
+    ('CFE', 'TEAM COFFEE', 'art', ('#1A1412', '#C07A45', '#E37B2E'), ['#E37B2E', '#C07A45']),
+    ('TEA', 'TEAM TEA', 'art', ('#1B2440', '#F2F5FA', '#22C55E'), ['#22C55E', '#E6F6F2']),
+]
+
+
+# TEAM LOGO pictures (tools/team_art/<code>.png, 1600 x 1050 or any 3:2-ish size): scaled to fill the flag, the middle
+# kept. Most from the owner's (drawn by the owner's tools, 2026-12-02); SCORPIONS, FORGERS and SAVAGES by
+# tools/draw_team_art.py
+ART = os.path.join(ROOT, 'tools', 'team_art')
+
+
+def art(code):
+    def fn(f):
+        im = Image.open(os.path.join(ART, code.lower() + '.png')).convert('RGB')
+        k = max(CW / im.width, CH / im.height)
+        im = im.resize((round(im.width * k), round(im.height * k)), Image.LANCZOS)
+        x, y = (im.width - CW) // 2, (im.height - CH) // 2
+        f.im.paste(im.crop((x, y, x + CW, y + CH)), (0, 0))
+    return fn
+
+
+_TEAM_FN = team_helpers(Flag, rgb, CW, CH)
+TEAMS = [(code, name, art(code) if fn == 'art' else _TEAM_FN[fn], kit, team) for code, name, fn, kit, team in TEAM_LIST]
+NATIONS += TEAMS   # (appended from 206; 240 the last below SIDE COLOR's)
+
+
 def lin(c):   # sRGB 0..255 -> linear 0..1
     c = np.array(c) / 255.0
     return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
@@ -1700,14 +2225,18 @@ def web_name(name):   # UNITED STATES -> United States ("and", "of", "the" stay 
 
 
 def main():
-    assert len(NATIONS) <= 255
+    assert len(NATIONS) < 241, 'country numbers from 241 are SIDE COLOR (avatar.h kSideBase)'
     codes = [n[0] for n in NATIONS]
     assert len(set(codes)) == len(codes), 'duplicate code'
+    # (--only CODE,CODE: those flags' pictures written, the rest left as they are; another Pillow draws the old ones a
+    # pixel or two differently. The table and the web app's list are always written whole)
+    only = set(sys.argv[sys.argv.index('--only') + 1].upper().split(',')) if '--only' in sys.argv else None
     os.makedirs(TEX, exist_ok=True)
     ims = []
     for n in NATIONS:
         im = draw(n)
-        write_tex(os.path.join(TEX, 'flag_%s.tex' % n[0].lower()), im)
+        if only is None or n[0] in only:
+            write_tex(os.path.join(TEX, 'flag_%s.tex' % n[0].lower()), im)
         ims.append(im)
     lines = ['// Generated by tools/gen_flags.py: do not edit. NATIONS (country presets): APPEND-ONLY, the position + 1 is',
              '// the country number in AvatarDesc. kit = jersey primary, secondary, accent (sRGB); team = glow colours (linear,',
@@ -1730,7 +2259,8 @@ def main():
     web = os.path.join(ROOT, 'server', 'crowd_web')
     os.makedirs(os.path.join(web, 'flags'), exist_ok=True)
     for im, n in zip(ims, NATIONS):
-        im.resize((96, 64), Image.LANCZOS).save(os.path.join(web, 'flags', n[0].lower() + '.png'), optimize=True)
+        if only is None or n[0] in only:
+            im.resize((96, 64), Image.LANCZOS).save(os.path.join(web, 'flags', n[0].lower() + '.png'), optimize=True)
     rows = ',\n'.join('  ["%s", "%s", "#%02x%02x%02x"]' % ((n[0], web_name(n[1])) + tuple(rgb(n[3][0]))) for n in NATIONS)
     open(os.path.join(web, 'nations.js'), 'w', encoding='utf-8', newline='\n').write(
         "// Generated by tools/gen_flags.py: do not edit. NATIONS[n] = [code, name, kit colour] (n = the game's country\n"

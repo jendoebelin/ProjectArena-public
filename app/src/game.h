@@ -551,6 +551,9 @@ struct BotSkill {
                                 // right in turn (curved round you when your body is in the way); one throw in seven at where
                                 // you usually stand; with 3 strikes or more (a big, fast ball), nearly every throw at you,
                                 // mostly straight, some off a side wall. Its throws go exactly where it aims (no aim assist)
+    float shaped;               // SPEKKIOCT, 2026-12-01 (they "do not hit the walls and do curve shots as often or frequently
+                                // as humans do"; the owner: "way less frequency on the straight shots"): the share of its
+                                // throws at a person curved or off a side wall (the levels that hunt: their shapes' table)
 };
 constexpr int kBotLevels = 6;
 // how the bot holds its hands when it has nothing to do (owner, 2026-10-27: more than the one "kitten hands"): one
@@ -769,13 +772,20 @@ struct PlayerState {
     int botIntent = 0;                     // BotSkill::hunts: this throw is for a strike (0) or at the player (1)
     bool botPounce = false;                // BOT STYLES, ADVANCED's duellist: throwing now, at an opponent without a shield
     int botStrikeSide = 1;                 // ... the side of the ring the next strike goes (it alternates)
-    int botStyle = 0;                      // ... this throw's shape (straight, curved, off a wall, curved off a wall, off the floor)
+    int botStyle = 0;                      // ... this throw's shape (straight, curved, off a wall, curved off a wall, off the floor,
+                                           // a lob off the ceiling)
     bool botPre = false;                   // ... its slap's shape being planned while its ball comes back to it
     Vec3 botOppSpot;                       // ... where its opponent usually stands (a slow average of their head)
     bool botOppSpotSet = false;
     float botThrowT = 0;
     Vec3 botShotDir, botShotSpin;          // the throw it will make, and how good it looked (planned shots)
     float botShotScore = -1e9f;
+    // SPEKKIOCT's shapes (2026-12-01), at a person only (bots at bots throw as before: their matches score as they did):
+    // this ball's throw curved or off a wall if one of those works (BotSkill::shaped), and the throw chosen off a wall
+    // (as for a curve, no AIM ASSIST: it turned a bank back toward the player; off the floor or the ceiling too)
+    bool botShapeFirst = false, botShotBank = false;
+    int botPrefKind = 0;                   // ... and which shape this ball's is to be: 0 off a wall, 1 curved, 2 off the
+                                           // floor, 3 a lob off the ceiling (35, 35, 15, 15 %; ALL-STAR's tries favour it)
     int botShotsTried = 0;
     int botTarget = -1;                    // four players: whom it throws at next (-1: to choose)
     // TRAINING's coach (a bot): it throws only when told (fire), exactly the throw it is given, from `from` with the

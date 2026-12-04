@@ -14,6 +14,9 @@ each is credited here, and as the author of a credit commit, so GitHub lists the
   of the avatars' anatomy and clothing (brought in by tools/import_pr25.py).
 - **PELURU** (pull request #30, 0.3.22): the PELURU TUXEDO, the PELURU LAYERED DRESS, the SOMBRERO and the SUGAR SKULL
   mask, fitted to every body and face by tools/build_peluru.py.
+- **HOPLITE** (pull request #32, 0.3.28): the HOPLITE CUIRASS and HOPLITE CLOAK suits, the HOPLITE HELM and the leather
+  strips, which the game wears as the HOPLITE SKIRT, a lower body of its own; brought in by tools/import_hoplite.py, with
+  the cloak's and the helm's horsehair's movement and the set's country colours added in the game.
 
 ## grantponting
 

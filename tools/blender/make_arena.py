@@ -22,6 +22,11 @@ HX, HY, H = 9.5, 2.5, 4.0
 FOUL = 4.75
 RIBS = [-9.5, -7.125, -4.75, -2.375, 0.0, 2.375, 4.75, 7.125, 9.5]
 SQ3 = math.sqrt(3.0)
+# a glow card (additive: it writes no depth, only tested against what is under it) is never flush with an opaque top
+# under it: flush, it flickers in and out on the headset, the farther the more (the owner, 2026-12-03: "z fighting ...
+# the far side of the court's arena lines"). 5 mm up: too little to see, 15 times what the depth can tell apart at the
+# court's far end (tools/build_open_assets.py fix_flush parts every other flush pair in the exports)
+GLOW_LIFT = 0.005
 rnd = random.Random(7)
 
 
@@ -67,11 +72,14 @@ def neon(b, a, c, tone, r=0.011, glow=0.13, pulse=True):
     side1 = ax.cross(Vector((0, 0, 1)) if abs(ax.z) < 0.9 else Vector((1, 0, 0))).normalized()
     side2 = ax.cross(side1).normalized()
     halo = 'halo' if tone == 'white' else 'halo_' + tone
+    # (a tube along the floor: its flat halo and its pulse lie in the floor's plane, so they sit GLOW_LIFT above it)
+    on_floor = abs(a.z) < 1e-6 and abs(c.z) < 1e-6
+    lift = Vector((0, 0, GLOW_LIFT if on_floor else 0.0))
     for sd in (side1, side2):
-        b.card(halo, mid, sd, ax, glow, ln + glow * 0.5, double=True)
+        b.card(halo, mid + (lift if abs(sd.z) < 1e-6 else Vector((0, 0, 0))), sd, ax, glow, ln + glow * 0.5, double=True)
     if pulse:
         reps = max(1.0, round(ln / 1.2))
-        b.card('pulse_' + tone, mid, side1, ax, glow * 0.55, ln, uv=((0, 0), (1, 0), (1, reps), (0, reps)), double=True)
+        b.card('pulse_' + tone, mid + lift, side1, ax, glow * 0.55, ln, uv=((0, 0), (1, 0), (1, reps), (0, reps)), double=True)
 
 
 def build_court(b):
@@ -104,8 +112,8 @@ def build_court(b):
         b.box('center_mark', (0, k * 0.42, 0.001), (0.025, 0.24, 0.002))
     for x in (-7.0, 7.0):
         b.ring('area_' + tm(x), (x, 0, 0.0015), 0.86, 0.90, 0.003, segs=96)
-        b.ring('halo_' + tm(x), (x, 0, 0.003), 0.78, 0.98, 0.0, segs=96)
-    b.disc('emblem_fx', (0, 0, 0.003), 1.05, segs=64)
+        b.ring('halo_' + tm(x), (x, 0, 0.003 + GLOW_LIFT), 0.78, 0.98, 0.0, segs=96)   # (over the ring's top, 0.003)
+    b.disc('emblem_fx', (0, 0, 0.003 + GLOW_LIFT), 1.05, segs=64)   # (over the centre marks' and rings' tops)
 
     # ---- glass: side walls, roof, back walls (team-tinted in the end zones), hex energy on the end-zone glass
     for side in (-1, 1):

@@ -87,7 +87,7 @@ done
 
 echo "== linking"
 "$CXX" --target=$TARGET --sysroot=$SYSROOT -shared -o "$OUT/apk/lib/arm64-v8a/libprojectarena.so" "${objs[@]}" \
-  -L"$OXR/jni/arm64-v8a" -lopenxr_loader -landroid -llog -lEGL -lGLESv3 -laaudio -lm \
+  -L"$OXR/jni/arm64-v8a" -lopenxr_loader -landroid -llog -lEGL -lGLESv3 -laaudio -lmediandk -lm \
   -static-libstdc++ -Wl,--gc-sections -Wl,-u,ANativeActivity_onCreate -Wl,--no-undefined -Wl,-z,max-page-size=16384
 cp "$OXR/jni/arm64-v8a/libopenxr_loader.so" "$OUT/apk/lib/arm64-v8a/"
 if [ "$STORE" = store ]; then cp "$PSDK" "$OUT/apk/lib/arm64-v8a/"; fi   # Meta's loader: the store build only
@@ -102,6 +102,21 @@ MUSIC_ARGS=()
 if [ "$ASSET_SET" = open ] && ls "$MUSIC_DIR"/music/*.wav >/dev/null 2>&1; then MUSIC_ARGS=(-A "$MUSIC_DIR"); fi
 "$BT/aapt2$EXE" link -o "$OUT/base.apk" --manifest "$ROOT/app/AndroidManifest.xml" -I "$PLATFORM" \
   -A "$ASSET_DIR" "${MUSIC_ARGS[@]}" --min-sdk-version 32 --target-sdk-version 34 --no-compile-sdk-metadata -0 wav   # models, textures and collision compressed (the game reads assets with AAsset_read)
+# the sounds in the APK as IMA ADPCM, a quarter of their size (0.3.28; the repository keeps them as PCM)
+# (each step's failure stops the build: it had gone on with the raw files, a far bigger APK nobody meant; review 12-03)
+python -I "$ROOT/tools/compress_audio.py" pack "$OUT/base.apk" "$OUT/base_snd.apk" || { echo "compress_audio failed" >&2; exit 1; }
+mv -f "$OUT/base_snd.apk" "$OUT/base.apk"
+# and the models slim (0.3.28: their vertices at the precision nobody sees; model_pack.h expands them on load)
+python -I "$ROOT/tools/compress_models.py" pack "$OUT/base.apk" "$OUT/base_mdl.apk" || { echo "compress_models failed" >&2; exit 1; }
+mv -f "$OUT/base_mdl.apk" "$OUT/base.apk"
+# and the textures as ASTC, which the headset's graphics chip reads as they are (0.3.28; ARM's astcenc in build/tools).
+# PA_RAW_TEXTURES=1 keeps them raw: for PICO's emulator (OpenGL ES 3.1 on a desktop graphics card, no ASTC)
+if [ -z "${PA_RAW_TEXTURES:-}" ]; then
+  python -I "$ROOT/tools/compress_textures.py" pack "$OUT/base.apk" "$OUT/base_tex.apk" || { echo "compress_textures failed" >&2; exit 1; }
+  mv -f "$OUT/base_tex.apk" "$OUT/base.apk"
+else
+  echo "textures kept raw (PA_RAW_TEXTURES)"
+fi
 # add native libs uncompressed (extractNativeLibs=false) then page-align
 python -I "$ROOT/tools/add_libs.py" "$OUT/base.apk" "$OUT/apk" "$OUT/unaligned.apk"
 "$BT/zipalign$EXE" -f -p 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
@@ -118,11 +133,14 @@ APK="$ROOT/build/ProjectArena-$MODE-$ASSET_SET${STORE:+-store}.apk"
 if [ "$MODE" = release ] && { [ -z "$PROJECTARENA_KEYSTORE" ] || [ -z "$PROJECTARENA_KEY_PASS" ]; }; then
   echo "release builds need your release key: set PROJECTARENA_KEYSTORE, PROJECTARENA_KEY_ALIAS and PROJECTARENA_KEY_PASS" >&2; exit 1
 fi
-KSUSE="${PROJECTARENA_KEYSTORE:-$KS}"; ALIAS="${PROJECTARENA_KEY_ALIAS:-androiddebugkey}"; PASS="${PROJECTARENA_KEY_PASS:-android}"
-JAVA_HOME="$JAVA_HOME" PATH="$JAVA_HOME/bin:$PATH" "$BT/apksigner.bat" sign --ks "$KSUSE" --ks-pass "pass:$PASS" \
+KSUSE="${PROJECTARENA_KEYSTORE:-$KS}"; ALIAS="${PROJECTARENA_KEY_ALIAS:-androiddebugkey}"
+# (the password through the environment, never on apksigner's command line, where any program could read it: review 12-03)
+export PA_SIGN_PASS="${PROJECTARENA_KEY_PASS:-android}"
+JAVA_HOME="$JAVA_HOME" PATH="$JAVA_HOME/bin:$PATH" "$BT/apksigner.bat" sign --ks "$KSUSE" --ks-pass env:PA_SIGN_PASS \
   --ks-key-alias "$ALIAS" --out "$APK" "$OUT/aligned.apk" 2>/dev/null || \
-JAVA_HOME="$JAVA_HOME" PATH="$JAVA_HOME/bin:$PATH" "$BT/apksigner" sign --ks "$KSUSE" --ks-pass "pass:$PASS" \
+JAVA_HOME="$JAVA_HOME" PATH="$JAVA_HOME/bin:$PATH" "$BT/apksigner" sign --ks "$KSUSE" --ks-pass env:PA_SIGN_PASS \
   --ks-key-alias "$ALIAS" --out "$APK" "$OUT/aligned.apk"
+unset PA_SIGN_PASS
 JAVA_HOME="$JAVA_HOME" PATH="$JAVA_HOME/bin:$PATH" "$BT/apksigner.bat" verify "$APK" 2>/dev/null || \
 JAVA_HOME="$JAVA_HOME" PATH="$JAVA_HOME/bin:$PATH" "$BT/apksigner" verify "$APK"
 ls -la "$APK"

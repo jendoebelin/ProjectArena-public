@@ -434,6 +434,7 @@ try {
 const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
 const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isAndroid = /Android/.test(navigator.userAgent);
 
 function keyBytes(b64) {
   const s = atob(b64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - b64.length % 4) % 4));
@@ -524,7 +525,16 @@ async function notifyOn() {
   notifyBusy = true;
   try {
     const perm = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission;
-    if (perm !== 'granted') { showHelp(helpText() || 'Notifications were not allowed. Tap the switch to ask again.'); return; }
+    if (perm !== 'granted') {
+      // (Android: Chrome won't take a tap on its question while another app draws over the screen, and says "Close any
+      // bubbles or overlays from other apps"; the owner's own phone, 2026-11-30)
+      showHelp(helpText() || (isAndroid
+        ? 'Notifications weren\'t turned on. If your phone said to close bubbles or overlays, close any chat bubbles ' +
+          '(Messenger and others), floating videos or screen filters, then tap the switch again. Or allow them for this ' +
+          'site: tap the icon left of the address, then <b>Permissions</b>, and turn on <b>Notifications</b>.'
+        : 'Notifications were not allowed. Tap the switch to ask again.'));
+      return;
+    }
     const reg = await navigator.serviceWorker.ready;
     pushSub = (await reg.pushManager.getSubscription()) ||
       await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(vapidKey) });

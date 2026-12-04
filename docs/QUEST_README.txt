@@ -54,6 +54,12 @@ Playing
   - CUSTOMIZE > PRESET > COUNTRY FLAG: play for your country (a team kit, and your end of the court in its colours).
   - MENU > MY STATS: your career from online matches against other players (public in the game; DELETE MY STATS
     erases it). Privacy: https://github.com/jendoebelin/ProjectArena-public/blob/main/docs/PRIVACY.md
+  - Clips and score cards (REPLAYS > MY REPLAYS) go to the headset's gallery: Movies > Project Arena and
+    Pictures > Project Arena. To get them to your phone: in the headset, Settings > Camera > Sync photos and videos
+    (or one file: Library > Gallery > More actions > Sync); then in the Meta Horizon app, Menu > Gallery > the clip >
+    Download, or on a computer, meta.com/gallery. Or with a USB cable: connect the headset to a computer, allow access
+    in the headset, and open its Internal shared storage > Movies > Project Arena. (The MY REPLAYS page's
+    GET CLIPS OFF HEADSET button says the same.)
 
 Project Arena is free and open source: https://github.com/jendoebelin/ProjectArena-public
 Questions: vrsportsfan@gmail.com
