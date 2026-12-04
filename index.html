@@ -117,7 +117,7 @@ a { color: var(--link); }
           <option value="tex">Textures (T)</option>
           <option value="snd">Sounds (S)</option>
           <option value="code">Effects drawn in code (C)</option>
-          <option value="flags">Country flags (F)</option>
+          <option value="flags">Country flags and team logos (F)</option>
         </select></div>
       <div class="row"><label for="find">Go to an ID</label><input id="find" type="text" placeholder="V12, P04, S12, F001 ..." autocomplete="off" spellcheck="false"></div>
     </section>
@@ -151,6 +151,8 @@ a { color: var(--link); }
       <div class="legend" id="legend" hidden></div>
       <label class="check"><input type="checkbox" id="wire"> Wireframe</label>
       <label class="check"><input type="checkbox" id="ghost"> Transparent surface</label>
+      <label class="check"><input type="checkbox" id="blink"> Blinking</label>
+      <label class="check" title="The physically based character lighting (render.cpp charLight); off: as 0.3.27"><input type="checkbox" id="pbr" checked> Physically based characters</label>
       <label class="check" id="bonesRow"><input type="checkbox" id="bones"> Joint and bone overlay</label>
       <label class="check"><input type="checkbox" id="grid" checked> Floor grid</label>
       <div class="btns" id="views">
@@ -209,13 +211,15 @@ const PATTERNS = ['', 'circuit', 'stripes', 'chevron', 'hex', 'split', 'pixel', 
 const FIELD_ORDER = ['BODY TYPE', 'BUILD', 'COUNTRY', 'HEADGEAR', 'HAIR', 'FACE', 'FACIAL HAIR', 'FACE SHIELD', 'MASK', 'SUIT', 'PATTERN',
   'GAUNTLET', 'LOWER BODY'];
 const COLOR_FIELDS = [['SIDE COLOR', 'sidecolor'], ['MAIN COLOR', 'primary'], ['TRIM COLOR', 'secondary'], ['GLOW', 'glow'],
-  ['HAIR COLOR', 'haircolor'], ['SHIELD TINT', 'visortint'], ['SKIN', 'skin']];
+  ['HAIR COLOR', 'haircolor'], ['SHIELD TINT', 'visortint'], ['SKIN', 'skin'], ['EYE COLOR', 'eyecolor']];   // (EYE COLOR: 0.3.28)
 const KEY = { 'BODY TYPE': 'body', FACE: 'face', SUIT: 'suit', BUILD: 'build', 'LOWER BODY': 'lower', GAUNTLET: 'gauntlet',
   PATTERN: 'pattern', HAIR: 'hair', HEADGEAR: 'headgear', 'FACE SHIELD': 'visor', MASK: 'mask', COUNTRY: 'nation',
-  'FACIAL HAIR': 'facialhair', 'SIDE COLOR': 'sidecolor' };
+  'FACIAL HAIR': 'facialhair', 'SIDE COLOR': 'sidecolor', 'EYE COLOR': 'eyecolor' };
+// HAIR COLOR's NEON (avatar.cpp kNeonHair: 12; 0.3.28's shades come after it): the hair in the glow colour
+const neonHair = (look) => (field('HAIR COLOR').options[look.haircolor | 0] || {}).name === 'NEON';
 
 let D = null;                      // data.json
-const state = { section: 'avatar', look: null, pose: 'ready', team: 0, surface: 0, wire: false, ghost: false, bones: false,
+const state = { section: 'avatar', look: null, pose: 'ready', team: 0, surface: 0, wire: false, ghost: false, bones: false, blink: false,
   grid: true, item: null, focus: 'full', animRun: null };
 // (0.3.26) ANIMATIONS: the practice bot at ease, its taunts, celebrations and victory poses, and the skirts' swing
 // (tools/bot_anims.cpp: the game's own bot and rig), a file a body and build (anims/anims_<body><build>.json, 12 frames a
@@ -316,6 +320,7 @@ function animStep(now) {
     g.attributes.normal.array.set(nrm); g.attributes.normal.needsUpdate = true;
   }
   for (const m of live.heads) m.matrix.fromArray(rig.head);
+  HEADM.value.setFromMatrix4(new THREE.Matrix4().fromArray(rig.head));
   for (const h of live.hands) h.mesh.matrix.fromArray(rig.hands[h.hand][h.slot]);
   placeProp(fr);
   return true;
@@ -410,6 +415,8 @@ const VS = `
 in vec2 aUV0;
 in vec2 aUV1;
 in vec4 aCol;
+in vec3 aRest;   // (SKIN AND EYES, BLINKING: the vertex as modelled, before the rig)
+in vec3 aRestN;
 in vec3 aDec0;   // (NATIONS: where the point lies in each print's box, bind space: worked out before skinning, as the game)
 in vec3 aDec1;
 in vec2 aDecN;
@@ -418,15 +425,108 @@ out vec3 vN;
 out vec3 vW;
 out vec2 vUV;
 out vec4 vCol;
+out vec3 vTint;
 out vec3 vDec0;
 out vec3 vDec1;
 out vec2 vDecN;
+// (as render.cpp kVS: SKIN AND EYES, BLINKING; the viewer skins on the CPU, so the lids' move is worked out in head
+// space and turned with the head: uHeadM)
+uniform highp int uSkin;
+uniform highp int uHair;
+uniform highp int uEyeball;
+uniform vec4 uLid;
+uniform vec4 uLidA;
+uniform vec3 uLidB;
+uniform float uLidT;
+uniform float uLidG[24];
+uniform mat3 uHeadM;
+out vec3 vLidP;
+float lidAt(float u, int o) {   // uLidG's curve o (0: the rim, 12: the turn) at u across the eye
+    float f = clamp((u + 1.0) * 5.5, 0.0, 10.999);
+    int i = int(f);
+    return mix(uLidG[o + i], uLidG[o + i + 1], f - float(i));
+}
+float lidShade = 1.0;
+void lidClose(inout vec3 p, inout vec3 n) {
+    float sx = p.x >= 0.0 ? 1.0 : -1.0;
+    vec3 c = vec3(uLid.x * sx, uLid.yz);
+    vec3 d = p - c;
+    float r = uLid.w;
+    float a = -d.z, b = d.y;   // (forward and up, in the plane across the eye's axis)
+    if (a <= 0.0) return;
+    bool lash = uLidA.y > 0.5;
+    float el = atan(b, a), u = d.x * sx / r, up = lidAt(u, 0), turn = lidAt(u, 12);
+    // the lid: from its rim up to the crease, round the eyeball, to its corners. The lashes (and a FACE's eyeliner):
+    // all of them over the rim come down whole; the liner round the outer corner, between the rims, is drawn together
+    // toward the lower one, so shut they lie in one line along the closed lid's edge
+    if (!lash) {   // (the lower lid's rim, which the shut lid meets: rounded on into the lid and in its shade, not a
+                   // pale line under the lashes catching the light)
+        float k = uLidT * smoothstep(up - turn - 0.30, up - turn - 0.12, el) * (1.0 - smoothstep(up - 0.20, up - 0.10, el))
+                * (1.0 - smoothstep(r + 0.002, r + 0.005, length(d))) * (1.0 - smoothstep(1.2, 1.6, abs(u)));
+        lidShade = 1.0 - 0.35 * k;
+        n = normalize(mix(n, d / max(length(d), 1e-4), k));
+    }
+    float w = lash ? clamp((el - up + turn) / turn, 0.0, 1.0) * (1.0 - smoothstep(r + 0.016, r + 0.022, length(d)))
+                     * (1.0 - smoothstep(0.85, 1.45, abs(u)))
+                   : smoothstep(up - 0.105, up - 0.017, el) * (1.0 - smoothstep(up + 0.244, up + 0.838, el))
+                     * (1.0 - smoothstep(r + 0.005, r + 0.010, length(d))) * (1.0 - smoothstep(1.10, 1.50, abs(u)));
+    w *= 1.0 - smoothstep(uLidA.x - (lash ? 0.0008 : 0.003), uLidA.x + (lash ? 0.0002 : 0.002),
+                          dot(vec3(d.x * sx, d.yz), uLidB));   // (never the brows)
+    if (w <= 0.0) return;
+    float th = uLidT * (lidAt(u, 12) + 0.07) * w;   // (the rim to the lower lid's, and 4 degrees over it)
+    float cs = cos(th), sn = sin(th);
+    p.y = c.y + b * cs - a * sn;
+    p.z = c.z - (a * cs + b * sn);
+    float na = -n.z, nb = n.y;
+    n.y = nb * cs - na * sn;
+    n.z = -(na * cs + nb * sn);
+    n = normalize(mix(n, normalize(p - c), uLidT * w));   // (a shut lid: smooth over the eyeball)
+}
+// SKIN AND EYES, NOT ONE FLAT COLOUR (0.3.28), per vertex: p where it is as modelled (bind space; a head's parts in head
+// space: +y up, the face toward -z, the eyes at y 0.17 - 0.18 and x +-0.034, the nose's tip at (0, 0.133, -0.155), the
+// body below y 0.05). Broad shapes only: what still reads across the arena (no blotches, no strands)
+float bump(vec3 p, vec3 c, vec3 r) { vec3 d = (p - c) / r; return exp(-dot(d, d)); }
+vec3 charTint(vec3 p, vec3 nrm) {
+    if (uEyeball == 1) {   // an eyeball (a sphere): its top in the lid's shade, the corners pinker
+        vec3 en = normalize(nrm);
+        return (1.0 - 0.40 * smoothstep(-0.10, 0.30, en.y)) * mix(vec3(1.0), vec3(0.80, 0.62, 0.62), smoothstep(0.45, 0.80, abs(en.x)));
+    }
+    if (uSkin == 1 && p.y > 0.04) {   // the face: redder where the blood is near the surface, the lips, under the eyes
+        vec3 s = vec3(abs(p.x), p.yz);
+        float flush = clamp(0.9 * bump(p, vec3(0.0, 0.133, -0.150), vec3(0.016, 0.016, 0.030))     // the nose
+                          + 0.6 * bump(s, vec3(0.045, 0.140, -0.115), vec3(0.025, 0.022, 0.040))   // the cheeks
+                          + 0.8 * bump(s, vec3(0.088, 0.180, -0.005), vec3(0.015, 0.030, 0.030))   // the ears
+                          + 0.3 * bump(p, vec3(0.0, 0.070, -0.120), vec3(0.020, 0.015, 0.030)), 0.0, 1.0);   // the chin
+        vec3 t = mix(vec3(1.0), vec3(1.0, 0.82, 0.80), 0.55 * flush);
+        t *= mix(vec3(1.0), vec3(0.92, 0.66, 0.68), 0.75 * bump(p, vec3(0.0, 0.096, -0.130), vec3(0.022, 0.009, 0.020)));
+        return t * (vec3(1.0) - 0.14 * bump(s, vec3(0.034, 0.160, -0.118), vec3(0.016, 0.007, 0.020)) * vec3(1.0, 1.04, 0.96));
+    }
+    if (uHair == 1) {   // the layers lying on the scalp in the shade of the ones over them (not the brows or a beard)
+        float d = length((p - vec3(0.0, 0.172, -0.030)) / vec3(0.092, 0.115, 0.100));
+        float scalp = p.y > 0.13 && !(p.z < -0.09 && p.y < 0.215) ? 1.0 : 0.0;
+        return vec3(mix(1.0, mix(0.70, 1.0, smoothstep(1.03, 1.13, d)), scalp));
+    }
+    return vec3(1.0);
+}
 void main() {
-  vec4 w = modelMatrix * vec4(position, 1.0);
+  vec3 pos = position, nrm = normal;
+  vTint = charTint(aRest, aRestN);
+  vLidP = vec3(0.0);
+  if (uLid.w > 0.0 && uLidT > 0.0) {
+    if (uEyeball == 1) { float sx = aRest.x >= 0.0 ? 1.0 : -1.0; vLidP = (aRest - vec3(uLid.x * sx, uLid.yz)) * vec3(sx, 1.0, 1.0) / uLid.w; }
+    else {
+      vec3 rp = aRest, rn = aRestN;
+      lidClose(rp, rn);
+      pos += uHeadM * (rp - aRest);
+      if (rp != aRest || rn != aRestN) nrm = uHeadM * rn;
+    }
+  }
+  vec4 w = modelMatrix * vec4(pos, 1.0);
   vW = w.xyz;
-  vN = mat3(modelMatrix) * normal;
+  vN = mat3(modelMatrix) * nrm;
   vUV = uUV == 1 ? aUV1 : aUV0;
   vCol = aCol;
+  vCol.r *= lidShade;   // (BLINKING: lidClose)
   vDec0 = aDec0; vDec1 = aDec1; vDecN = aDecN;
   gl_Position = projectionMatrix * viewMatrix * w;
 }`;
@@ -435,6 +535,7 @@ in vec3 vN;
 in vec3 vW;
 in vec2 vUV;
 in vec4 vCol;
+in vec3 vTint;
 uniform int uShader;
 uniform vec4 uTint;
 uniform vec4 uEmissive;
@@ -455,6 +556,30 @@ uniform vec4 uDesCol;
 uniform vec4 uDesGlow;
 uniform int uChar;
 uniform int uCloth;
+uniform highp int uSkin;
+uniform highp int uHair;
+uniform highp int uEyeball;
+uniform int uCharPBR;
+// EYE COLOR (0.3.28, render.cpp uEyeCol): the iris in this colour (a 1: chosen; 0: the face's own), each texel keeping
+// its own light and dark against the ring's average
+uniform vec4 uEyeCol;
+// BLINKING (render.cpp lidCover): the eyeball, as its lids close, lid
+in vec3 vLidP;
+uniform highp float uLidY[24];
+uniform vec4 uLidS;
+uniform float uLidF;   // (the viewer: how far shut, for an eyeball; render.cpp has it in uLidS.a)
+uniform vec4 uLidUV;        // (a painted skin: xy where the lid is on it, z 1; w 1: the skin in the 0.3.27 lighting)
+uniform sampler2D uLidTex;  // (that skin's texture)
+float lidCover() {
+    if (uLidF <= 0.0 || vLidP.z >= 0.0) return 0.0;
+    float f = clamp((vLidP.x + 1.0) * 5.5, 0.0, 10.999);
+    int i = int(f);
+    float k = f - float(i);
+    float top = mix(uLidY[i], uLidY[i + 1], k), bottom = mix(uLidY[12 + i], uLidY[13 + i], k);
+    float edge = mix(top, bottom - 0.05, uLidF);   // (shut: a little past the lower lid's rim, behind it)
+    float aa = max(fwidth(vLidP.y), 0.01);
+    return smoothstep(edge - aa, edge + aa, vLidP.y);
+}
 uniform sampler2D uFabric;
 uniform int uMode;      // the viewer's SURFACE: 0 the game's look, 1 neutral clay, 2 colour channels
 uniform vec3 uFlat;     // (2: this material's channel colour)
@@ -478,11 +603,84 @@ float printCover() {   // COUNTRY KIT: under a print a suit's own glow gives way
   return a;
 }
 vec3 arenaEnv(vec3 r) {
-  float band = exp(-pow((r.y - 0.10) / 0.09, 2.0));
-  float cols = pow(0.5 + 0.5 * sin(atan(r.z, r.x) * 26.0), 6.0);
+  float band = exp(-((r.y - 0.10) / 0.09) * ((r.y - 0.10) / 0.09));
+  float cols = pow(max(0.5 + 0.5 * sin(atan(r.z, r.x) * 26.0), 0.0), 6.0);
   vec3 c = mix(vec3(0.004, 0.006, 0.012), vec3(0.04, 0.055, 0.08), smoothstep(-0.2, 1.0, r.y));
   float sides = smoothstep(0.35, 0.85, abs(r.z));
   return c + vec3(0.42, 0.47, 0.55) * band * sides * (0.15 + 0.85 * cols);
+}
+// PHYSICALLY BASED CHARACTERS (0.3.28): the avatars lit as skin, cloth and plastic under the arena's lights instead of
+// by a light carried by the viewer (the old fill from the eye lit every face from the front: the cartoon look).
+// The palette's gloss (tools/blender/palette.py, emissive.a; matte < 0) as a GGX roughness: skin 0.05 -> 0.45,
+// suits 0.10 -> 0.41, armour 0.45 -> 0.25, visor 1.0 -> 0.10, cloth -0.6 -> 0.79, hair -0.85 -> 0.89
+float charRough(float gloss) {
+    return gloss < 0.0 ? 0.55 + 0.4 * min(-gloss, 1.0) : mix(0.55, 0.10, sqrt(clamp(gloss, 0.0, 1.0)));
+}
+// arenaEnv as a rough surface reflects it: the slat band spread wider (as bright in all), its columns averaged out
+vec3 arenaEnvRough(vec3 r, float rough) {
+    float w = 0.09 + 0.55 * rough * rough;
+    float x = (r.y - 0.10) / w;
+    float band = (0.09 / w) / (1.0 + x * x * (1.0 + 0.5 * x * x));   // (exp(-x^2), near enough, without the exp)
+    float cols = 0.23;   // (the columns blur out on all but the glossy: visors, armour. rough is the material's, so a
+    if (rough < 0.3) {   //  whole draw takes the same branch)
+        float q = 0.5 + 0.5 * sin(atan(r.z, r.x) * 26.0);
+        q *= q;
+        cols = mix(q * q * q, 0.23, smoothstep(0.15, 0.3, rough));
+    }
+    vec3 c = mix(vec3(0.004, 0.006, 0.012), vec3(0.04, 0.055, 0.08), smoothstep(-0.2 - rough, 1.0, r.y));
+    float sides = smoothstep(0.35 - 0.3 * rough, 0.85, abs(r.z));
+    return c + vec3(0.42, 0.47, 0.55) * band * sides * (0.15 + 0.85 * cols);
+}
+// the light falling on a surface facing n from the arena itself (the old fill came from the viewer): the dim ceiling
+// and floor, and the bright galleries all round the horizon, brightest along the long sides (z)
+vec3 arenaIrr(vec3 n) {
+    float hx = (n.y - 0.05) / 0.75;
+    float horizon = 1.0 / (1.0 + hx * hx * (1.0 + 0.5 * hx * hx));   // (exp(-x^2), near enough)
+    float sides = 0.65 + 0.35 * smoothstep(0.0, 0.9, abs(n.z));
+    return vec3(0.05 + 0.10 * (0.5 + 0.5 * n.y)) + vec3(0.24, 0.253, 0.28) * horizon * sides;
+}
+// an avatar part: alb its colour, skin: light scattered under the skin, eye: the wet cornea (render.cpp charLight)
+vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int skin, int eye) {
+    float rough = charRough(gloss);
+    if (cloth == 1) rough = max(rough, 0.8);
+    if (skin == 1) rough = max(rough, 0.42);
+    if (eye == 1) rough = 0.07;
+    // specular anti-aliasing (Tokuyoshi & Kaplanyan): roughness widened where the normal changes fast across a pixel,
+    // or thin rims and visors sparkle in the headset (MSAA does not reach a highlight inside a triangle). Only the
+    // glossy need it (rough comes from the material, so the whole draw takes the same branch)
+    float r2 = rough * rough;
+    float a2 = r2 * r2;
+    if (rough < 0.35) { vec3 dx = dFdx(n), dy = dFdy(n); a2 += min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18); }
+    a2 = clamp(a2, 0.002, 1.0);
+    vec3 l = -uLightDir;
+    vec3 h = normalize(v + l);
+    float nlRaw = dot(n, l), nl = max(nlRaw, 0.0), nv = max(dot(n, v), 1e-3);
+    float nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
+    // reflectance head on: plastic, cloth and hair 4 %, skin 2.8 %, the glossiest (visors' mirror coat, trim) up to 50 %
+    float f0 = skin == 1 ? 0.028 : eye == 1 ? 0.025 : 0.04 + 0.46 * smoothstep(0.5, 1.0, max(gloss, 0.0));
+    const float KEY = 0.80;   // the key light (uLightDir): stronger than the old key, the fill it replaced was the viewer's
+    // the key's highlight: GGX, Schlick's Fresnel, Smith-Schlick visibility (k = alpha / 2). 1 - nh^2 as |n x h|^2
+    // (Filament): this shader is mediump, and at half precision 1 - nh * nh is lost near the peak (visors banded)
+    vec3 nxh = cross(n, h);
+    float d = dot(nxh, nxh) + nh * nh * a2;
+    float k = 0.5 * sqrt(a2);
+    float spec = a2 / (3.14159 * d * d) * 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
+    float fv = 1.0 - vh, fv2 = fv * fv;
+    spec = min(spec * (f0 + (1.0 - f0) * fv2 * fv2 * fv), 24.0) * nl * KEY * 3.14159;
+    // the arena reflected, by roughness (Karis's fit of the split-sum lookup for mobile), dimmed in creases
+    vec4 rr = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a004 = min(rr.x * rr.x, exp2(-9.28 * nv)) * rr.x + rr.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + rr.zw;
+    vec3 env = arenaEnvRough(reflect(-v, n), rough) * (f0 * ab.x + ab.y) * ao;
+    // the key wrapped a little (the arena's lights are wide, not a point; normalised, so no brighter); skin wraps red
+    // furthest, green less, blue least: most of what tells skin from painted plastic
+    vec3 w = skin == 1 ? vec3(0.55, 0.32, 0.25) : vec3(0.25);
+    vec3 key = clamp((vec3(nlRaw) + w) / ((1.0 + w) * (1.0 + w)), 0.0, 1.0);
+    vec3 amb = arenaIrr(n) * (skin == 1 ? vec3(1.10, 0.97, 0.92) : vec3(1.0));   // skin: its shadows warm, not grey
+    vec3 diff = alb * (1.0 - f0) * (amb + KEY * key);
+    float e1 = 1.0 - nv;
+    if (cloth == 1) diff += alb * 0.30 * e1 * e1 * e1 * amb;   // fibres catching the light edge-on
+    return diff + spec + env;
 }
 void main() {
   vec3 n = normalize(vN);
@@ -502,7 +700,7 @@ void main() {
   if (uHasDiffuse == 1) base *= texture(uDiffuse, vUV);
   if (uShader == 5) {
     vec3 r = reflect(-v, n);
-    float fres = pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    float fres = pow(max(1.0 - max(dot(n, v), 0.0), 0.0), 5.0);
     vec3 F = uEmissive.rgb + (vec3(1.0) - uEmissive.rgb) * fres * 0.6;
     oColor = vec4(base.rgb + arenaEnv(r) * F * uEmissive.a, base.a);
     return;
@@ -519,7 +717,7 @@ void main() {
     float metal = clamp(uEmissive.a, 0.0, 1.0);
     vec3 r = reflect(-v, n);
     vec3 env = mix(vec3(0.010, 0.014, 0.026), vec3(0.16, 0.24, 0.34), smoothstep(-0.2, 0.9, r.y));
-    float fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    float fres = 0.04 + 0.96 * pow(max(1.0 - max(dot(n, v), 0.0), 0.0), 5.0);
     vec3 spec = env * mix(vec3(0.04 + fres * 0.3), alb * 1.1 + 0.03, metal);
     vec3 diff = alb * (1.0 - 0.85 * metal) * (0.05 + 0.85 * m.g * m.g);
     vec3 glow = (uTeam0.rgb * m.r * m.r * uTeam0.a + uTeam1.rgb * m.b * m.b * uTeam1.a) * 0.30;
@@ -550,34 +748,146 @@ void main() {
       if (uDecals > 1) alb = printed(alb, vDec1, vDecN.y, cover);
       glowAdd *= 1.0 - cover;
     }
+    if (uEyeball == 1 && uEyeCol.a > 0.5 && uHasDiffuse == 1) {   // EYE COLOR (render.cpp)
+      float r = length(vUV - vec2(0.497, 0.497));
+      float avg = max(dot(textureLod(uDiffuse, vec2(0.562, 0.497), 3.0).rgb, vec3(0.299, 0.587, 0.114)), 1e-3);
+      float k = dot(alb, vec3(0.299, 0.587, 0.114)) / avg;
+      float w = smoothstep(0.032, 0.044, r) * (1.0 - smoothstep(0.092, 0.104, r)) * (1.0 - smoothstep(1.8, 2.6, k));
+      alb = mix(alb, uEyeCol.rgb * clamp(k, 0.45, 1.7), w);
+    }
+    if (uChar == 1 && (uHasDiffuse == 0 || uEyeball == 1)) alb *= vTint;   // SKIN AND EYES (charTint)
+    float lid = uEyeball == 1 ? lidCover() : 0.0;   // BLINKING: the eyeball, closing, lid
+    if (lid > 0.0) alb = mix(alb, uLidS.rgb * (uLidUV.z > 0.5 ? textureLod(uLidTex, uLidUV.xy, 3.0).rgb : vec3(1.0)), lid);
+    float gloss = lid > 0.5 ? 0.0 : uEmissive.a;
     float hemi = 0.5 + 0.5 * n.y;
     float ndl = max(dot(n, -uLightDir), 0.0);
     vec3 h = normalize(v - uLightDir);
     float nv = max(dot(n, v), 0.0);
-    float matte = uEmissive.a < 0.0 ? -uEmissive.a : 0.0;
+    float matte = gloss < 0.0 ? -gloss : 0.0;
     float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.25 * (1.0 - matte);
     vec3 c = alb * (0.10 + 0.18 * hemi + 0.80 * ndl) + spec + uEmissive.rgb + glowAdd;
-    if (uChar == 1) {
+    if (uChar == 1 && uCharPBR == 1 && !(lid > 0.5 && uLidUV.w > 0.5)) {   // PHYSICALLY BASED CHARACTERS (charLight, render.cpp)
+      if (uCloth == 1) alb *= 0.82 + 0.36 * texture(uFabric, vUV * 28.0).r;
+      c = charLight(alb, n, v, vCol.r, gloss, uCloth, lid > 0.5 ? 1 : uSkin, lid > 0.5 ? 0 : uEyeball) + uEmissive.rgb + glowAdd;
+    } else if (uChar == 1) {   // (the 0.3.27 character lighting)
       float wrap = clamp((dot(n, -uLightDir) + 0.5) / 1.5, 0.0, 1.0);
       float fill = max(dot(n, v), 0.0);
       float diff = 0.10 + 0.12 * hemi + 0.42 * wrap + 0.36 * fill;
       if (uCloth == 1) {
         float fab = texture(uFabric, vUV * 28.0).r;
         alb *= 0.82 + 0.36 * fab;
-        float sheen = pow(1.0 - nv, 3.0);
+        float sheen = pow(max(1.0 - nv, 0.0), 3.0);
         c = alb * (diff + 0.45 * sheen) + vec3(0.025) * sheen + uEmissive.rgb + glowAdd;
       } else {
         c = alb * diff + spec + uEmissive.rgb + glowAdd;
       }
     }
-    if (uEmissive.a > 0.0 && uCloth == 0) {
-      float fres = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
-      c += arenaEnv(reflect(-v, n)) * (0.25 + fres) * (uEmissive.a * 1.5) + pow(max(dot(n, h), 0.0), 96.0) * uEmissive.a * 0.8;
+    if ((uChar == 0 || uCharPBR == 0) && gloss > 0.0 && uCloth == 0) {
+      float fres = 0.04 + 0.96 * pow(max(1.0 - nv, 0.0), 5.0);
+      c += arenaEnv(reflect(-v, n)) * (0.25 + fres) * (gloss * 1.5) + pow(max(dot(n, h), 0.0), 96.0) * gloss * 0.8;
     }
-    c += uRim.rgb * (uRim.a * pow(1.0 - nv, 2.5) * (1.0 - 0.75 * matte));
+    c += uRim.rgb * (uRim.a * pow(max(1.0 - nv, 0.0), 2.5) * (1.0 - 0.75 * matte));
     oColor = vec4(c, base.a);
   }
 }`;
+// BLINKING (render.cpp kLids, lidClose, lidCover): each FACE's eyes and lids, as render.cpp's table (its comment says
+// what each is)
+const LIDS = {
+  av_bhead_f: { c: [0.0345, 0.1711, -0.0997], r: 0.0165, browD: 0.00802, browN: [-0.1828, 0.9755, 0.1223],
+    up: [-8.0, -5.5, 2.5, 5.0, 6.5, 8.0, 9.0, 10.0, 11.2, 13.2, 15.2, 15.8],
+    turn: [36.2, 36.2, 36.8, 36.0, 35.5, 36.0, 37.2, 38.5, 40.2, 45.0, 44.5, 44.8],
+    top: [-0.06, 0.03, 0.08, 0.11, 0.14, 0.16, 0.17, 0.18, 0.18, 0.18, 0.18, 0.15],
+    bottom: [-0.38, -0.44, -0.46, -0.47, -0.47, -0.47, -0.47, -0.47, -0.46, -0.43, -0.41, -0.28], uv: [0.1391, 0.8353] },
+  av_bhead_f1: { c: [0.0345, 0.1711, -0.0997], r: 0.0165, browD: 0.00799, browN: [-0.1764, 0.9738, 0.1434],
+    up: [-10.2, -7.2, 1.5, 4.5, 6.5, 7.5, 8.5, 9.5, 10.8, 12.5, 15.0, 15.2],
+    turn: [34.2, 36.0, 37.0, 36.5, 36.5, 36.5, 37.5, 39.5, 41.8, 46.5, 51.8, 52.0],
+    top: [-0.07, 0.02, 0.07, 0.11, 0.13, 0.15, 0.16, 0.17, 0.17, 0.17, 0.17, 0.15],
+    bottom: [-0.39, -0.45, -0.47, -0.48, -0.49, -0.49, -0.49, -0.49, -0.48, -0.46, -0.43, -0.34], uv: [0.1391, 0.8353] },
+  av_bhead_f2: { c: [0.0345, 0.1711, -0.0997], r: 0.0165, browD: 0.00802, browN: [-0.1871, 0.9785, 0.0868],
+    up: [-3.5, -1.2, 5.0, 7.2, 8.5, 9.5, 10.5, 11.8, 24.0, 27.8, 34.0, 34.5],
+    turn: [36.5, 36.5, 36.2, 35.2, 34.5, 35.0, 36.0, 36.8, 49.0, 50.5, 66.0, 67.5],
+    top: [-0.01, 0.07, 0.11, 0.14, 0.16, 0.18, 0.2, 0.37, 0.37, 0.36, 0.36, 0.32],
+    bottom: [-0.35, -0.4, -0.42, -0.43, -0.43, -0.43, -0.43, -0.43, -0.41, -0.38, -0.31, -0.31], uv: [0.1369, 0.8344] },
+  av_bhead_f3: { c: [0.0345, 0.1711, -0.0997], r: 0.0165, browD: 0.00747, browN: [-0.2001, 0.9668, 0.1587],
+    up: [-11.0, -8.0, 0.2, 3.2, 5.2, 6.5, 7.8, 9.0, 10.0, 12.0, 14.5, 15.0],
+    turn: [35.5, 36.5, 36.8, 36.2, 36.2, 36.5, 37.8, 39.5, 41.5, 46.8, 52.0, 52.5],
+    top: [-0.08, 0.0, 0.05, 0.08, 0.11, 0.13, 0.15, 0.16, 0.16, 0.16, 0.16, 0.14],
+    bottom: [-0.4, -0.46, -0.48, -0.49, -0.5, -0.5, -0.5, -0.5, -0.49, -0.47, -0.44, -0.35], uv: [0.1391, 0.8353] },
+  av_bhead_f4: { c: [0.0345, 0.1711, -0.0997], r: 0.0165, browD: 0.00825, browN: [-0.2206, 0.9669, 0.1285],
+    up: [-9.0, -6.2, 2.2, 5.0, 7.0, 8.0, 9.2, 10.5, 12.0, 14.2, 17.2, 18.0],
+    turn: [30.8, 33.2, 35.0, 35.0, 35.0, 35.0, 36.2, 38.0, 40.5, 44.8, 47.8, 47.5],
+    top: [-0.06, 0.03, 0.08, 0.12, 0.14, 0.16, 0.18, 0.19, 0.19, 0.19, 0.19, 0.17],
+    bottom: [-0.37, -0.42, -0.45, -0.45, -0.46, -0.46, -0.46, -0.46, -0.44, -0.42, -0.39, -0.29], uv: [0.1391, 0.8353] },
+  av_bhead_f5: { c: [0.0345, 0.1711, -0.0997], r: 0.0165, browD: 0.00677, browN: [-0.1663, 0.9711, 0.1712],
+    up: [-7.0, -4.0, 3.0, 5.5, 7.5, 8.2, 10.0, 11.2, 12.5, 15.2, 20.2, 21.2],
+    turn: [22.3, 26.8, 31.5, 33.0, 33.5, 34.0, 36.0, 38.2, 40.0, 45.0, 51.8, 52.5],
+    top: [-0.04, 0.04, 0.09, 0.13, 0.14, 0.17, 0.19, 0.2, 0.2, 0.21, 0.21, 0.2],
+    bottom: [-0.29, -0.37, -0.41, -0.42, -0.44, -0.44, -0.44, -0.44, -0.44, -0.41, -0.38, -0.3], uv: [0.1391, 0.8353] },
+  av_bhead_m: { c: [0.0338, 0.1781, -0.1073], r: 0.0150, browD: 0.00263, browN: [-0.2105, 0.941, 0.265],
+    up: [-12.8, -8.2, 1.0, 6.2, 9.5, 12.5, 13.5, 14.0, 15.0, 17.2, 21.8, 22.8],
+    turn: [21.0, 24.2, 31.0, 36.2, 39.0, 42.0, 41.5, 41.2, 39.5, 39.8, 40.5, 40.5],
+    top: [-0.09, 0.01, 0.09, 0.16, 0.22, 0.23, 0.23, 0.23, 0.23, 0.23, 0.23, 0.21],
+    bottom: [-0.31, -0.38, -0.44, -0.47, -0.5, -0.5, -0.49, -0.47, -0.44, -0.37, -0.29, -0.18], uv: [0.1451, 0.8373] },
+  av_bhead_m1: { c: [0.0338, 0.1781, -0.1073], r: 0.0150, browD: 0.00241, browN: [-0.1904, 0.9533, 0.2343],
+    up: [-15.5, -10.8, -2.2, 2.8, 6.0, 9.0, 10.0, 10.0, 11.0, 12.5, 16.0, 16.5],
+    turn: [23.8, 27.0, 31.2, 35.2, 38.0, 41.0, 40.5, 40.0, 39.0, 39.5, 41.5, 41.5],
+    top: [-0.11, -0.03, 0.04, 0.1, 0.16, 0.17, 0.17, 0.17, 0.17, 0.17, 0.17, 0.16],
+    bottom: [-0.35, -0.42, -0.48, -0.51, -0.53, -0.53, -0.53, -0.5, -0.48, -0.42, -0.35, -0.25], uv: [0.1446, 0.835] },
+  av_bhead_m2: { c: [0.0338, 0.1781, -0.1073], r: 0.0150, browD: 0.00240, browN: [-0.2457, 0.9122, 0.3278],
+    up: [-11.8, -7.2, 4.2, 10.8, 14.8, 18.0, 18.5, 19.0, 20.8, 24.0, 29.3, 31.2],
+    turn: [15.5, 19.8, 39.5, 46.8, 51.2, 54.2, 57.5, 56.0, 54.8, 57.5, 61.2, 63.2],
+    top: [-0.08, 0.05, 0.16, 0.24, 0.31, 0.32, 0.32, 0.32, 0.32, 0.32, 0.32, 0.28],
+    bottom: [-0.26, -0.44, -0.52, -0.57, -0.58, -0.63, -0.63, -0.63, -0.58, -0.49, -0.42, -0.31], uv: [0.1435, 0.8378] },
+  av_bhead_m3: { c: [0.0338, 0.1781, -0.1073], r: 0.0150, browD: 0.00253, browN: [-0.2102, 0.9509, 0.227],
+    up: [-12.0, -7.8, 0.0, 4.5, 7.5, 10.2, 11.0, 11.5, 12.5, 14.2, 18.8, 19.5],
+    turn: [23.2, 26.0, 30.5, 35.0, 37.5, 40.0, 39.5, 39.5, 38.2, 38.8, 41.0, 41.0],
+    top: [-0.08, 0.0, 0.07, 0.13, 0.17, 0.19, 0.2, 0.2, 0.2, 0.19, 0.19, 0.19],
+    bottom: [-0.32, -0.39, -0.45, -0.48, -0.5, -0.5, -0.49, -0.47, -0.45, -0.38, -0.32, -0.21], uv: [0.1451, 0.8373] },
+  av_bhead_m4: { c: [0.0362, 0.1797, -0.1071], r: 0.0146, browD: 0.00152, browN: [-0.2468, 0.9248, 0.2896],
+    up: [-15.8, -13.0, -4.0, 2.0, 5.8, 9.0, 10.5, 11.0, 12.2, 14.5, 19.2, 20.2],
+    turn: [32.2, 32.0, 33.0, 36.5, 38.2, 41.0, 40.5, 40.2, 40.0, 40.5, 45.2, 45.5],
+    top: [-0.13, -0.05, 0.03, 0.09, 0.16, 0.18, 0.19, 0.19, 0.19, 0.19, 0.19, 0.19],
+    bottom: [-0.41, -0.46, -0.5, -0.52, -0.53, -0.53, -0.53, -0.5, -0.47, -0.41, -0.34, -0.25], uv: [0.1451, 0.8373] },
+  av_bhead_m5: { c: [0.0341, 0.1785, -0.1077], r: 0.0154, browD: 0.00240, browN: [-0.21, 0.9402, 0.2681],
+    up: [-16.2, -11.2, -0.8, 4.8, 8.5, 11.5, 12.0, 12.5, 13.5, 15.2, 18.8, 19.5],
+    turn: [19.0, 22.5, 30.2, 35.8, 39.0, 42.0, 41.0, 41.0, 39.5, 39.2, 39.5, 39.5],
+    top: [-0.12, -0.01, 0.07, 0.14, 0.2, 0.21, 0.21, 0.21, 0.21, 0.21, 0.21, 0.19],
+    bottom: [-0.32, -0.4, -0.46, -0.49, -0.5, -0.51, -0.51, -0.48, -0.46, -0.39, -0.31, -0.2], uv: [0.1451, 0.8373] },
+  av_bhead_m5s: { c: [0.0341, 0.1785, -0.1077], r: 0.0154, browD: 0.00240, browN: [-0.21, 0.9402, 0.2681],
+    up: [-16.2, -11.2, -0.8, 4.8, 8.5, 11.5, 12.0, 12.5, 13.5, 15.2, 18.8, 19.5],
+    turn: [19.0, 22.5, 30.2, 35.8, 39.0, 42.0, 41.0, 41.0, 39.5, 39.2, 39.5, 39.5],
+    top: [-0.12, -0.01, 0.07, 0.14, 0.2, 0.21, 0.21, 0.21, 0.21, 0.21, 0.21, 0.19],
+    bottom: [-0.32, -0.4, -0.46, -0.49, -0.5, -0.51, -0.51, -0.48, -0.46, -0.39, -0.31, -0.2], uv: [0.1451, 0.8373] },
+};
+// FACE 5 and 6 (render.cpp kOwnSkin): their skin lit as in 0.3.27, untinted
+const OWN_SKIN = new Set(['av_bhead_m4', 'av_bhead_m5', 'av_bhead_m5s', 'av_bhead_f4', 'av_bhead_f5']);
+const HEADM = { value: new THREE.Matrix3() };   // (the head's turn: the lids move in head space, the viewer skins on the CPU)
+const CHARPBR = { value: 1 };                    // (VIEW > Physically based characters: render.cpp setCharacterLighting)
+// BLINKING (main.cpp blinkAt): how far the eyelids are closed at t (s) for the avatar with this key; one uniform shared by
+// every material. VIEW > Blinking plays it; ?blink=0.6 in the address holds the lids there (for pictures of the lid)
+const BLINK = { value: 0 };
+const BLINK_HELD = (() => { const m = /[?&]blink=([0-9.]+)/.exec(location.search); return m ? Math.min(1, +m[1]) : null; })();
+if (BLINK_HELD !== null) BLINK.value = BLINK_HELD;
+function blinkAt(key, t) {
+  const hash01 = (slot, salt) => {
+    let x = (Math.imul(slot >>> 0, 2654435761) ^ Math.imul(key >>> 0, 40503) ^ Math.imul(salt, 0x9E3779B9)) >>> 0;
+    x ^= x >>> 15; x = Math.imul(x, 0x2C1B3C6D) >>> 0; x ^= x >>> 12; x = Math.imul(x, 0x297A2D39) >>> 0; x ^= x >>> 15;
+    return (x & 0xFFFFFF) / 16777216;
+  };
+  const shut = (dt) => {
+    if (dt < 0 || dt > 0.18) return 0;
+    const x = dt < 0.07 ? dt / 0.07 : 1 - (dt - 0.07) / 0.11;
+    return x * x * (3 - 2 * x);
+  };
+  const slot = 4.5, k = Math.floor(t / slot);
+  let best = 0;
+  for (let s = k - 1; s <= k; s++) {
+    const start = s * slot + hash01(s, 1) * (slot - 0.6);
+    best = Math.max(best, shut(t - start));
+    if (hash01(s, 2) < 0.2) best = Math.max(best, shut(t - start - 0.28));
+  }
+  return best;
+}
 const LIGHT = new THREE.Vector3(0.3, -1.0, 0.2).normalize();
 
 // a section's material as render.cpp draw() sets it up; ctx: channels (8 rgb), rim (rgba), pattern (texture),
@@ -591,6 +901,8 @@ function material(mt, ctx) {
   const em = [mt.em[0], mt.em[1], mt.em[2], mt.em[3]];
   if (ctx.emAdd) for (let k = 0; k < 3; k++) em[k] += ctx.emAdd[k];
   const ch = (mt.flags >> 8) & 0xff;
+  const lids = sh === SH.LIT && ctx.model ? LIDS[ctx.model] : null;   // (BLINKING: a head's lids and eyes)
+  const ownSkin = OWN_SKIN.has(ctx.model) && ch === 4;   // (FACE 5 and 6: render.cpp Model::ownSkin)
   const C = ctx.channels;
   if (C && ch && ch < 8) for (let k = 0; k < 3; k++) tint[k] *= C[ch][k];
   const pat = !!(C && ctx.pattern && (mt.flags & MAT_PATTERN) && sh === SH.LIT);
@@ -601,7 +913,14 @@ function material(mt, ctx) {
   const fabric = tex('open_fabric', false);
   const cloth = chr && (mt.flags & MAT_CLOTH) && !!fabric;
   const diffuse = tex(mt.diffuse, true);
+  const eyeball = sh === SH.LIT && /eye|iris/.test(mt.diffuse || '');   // (render.h Material::eye: THE EYES)
   const v4 = (a) => new THREE.Vector4(a[0], a[1], a[2], a[3] ?? 1);
+  // (BLINKING: the lids of a head's skin and brows' section; its eyeballs turn lid behind them, in the skin's colour)
+  const lid = lids && (ch === 4 || ch === 6 || eyeball) ? lids : null;
+  const skinMat = lid && eyeball && ctx.mats ? ctx.mats.find((x) => ((x.flags >> 8) & 0xff) === 4) : null;
+  const lidSkin = [0.8, 0.6, 0.5];
+  if (skinMat) for (let k = 0; k < 3; k++) lidSkin[k] = skinMat.tint[k] * tm[k] * (C ? C[4][k] : 1) * 0.93;
+  const lidTex = skinMat ? tex(skinMat.diffuse, true) : null;
   const flat = CHANNEL_SHOW[ch < 8 ? ch : 0];
   const u = {
     uShader: { value: sh }, uTint: { value: v4(tint) }, uEmissive: { value: v4(em) },
@@ -612,7 +931,18 @@ function material(mt, ctx) {
     uPatCol: { value: C ? v4([mt.tint[0] * tm[0] * C[2][0], mt.tint[1] * tm[1] * C[2][1], mt.tint[2] * tm[2] * C[2][2], 1]) : v4([1, 1, 1, 1]) },
     uPatGlow: { value: C ? v4(C[3]) : v4([0, 0, 0, 0]) }, uDesign: { value: design ? 1 : 0 },
     uDesCol: { value: C ? v4(C[2]) : v4([1, 1, 1, 1]) }, uDesGlow: { value: C ? v4(C[3]) : v4([0, 0, 0, 0]) },
-    uChar: { value: chr ? 1 : 0 }, uCloth: { value: cloth ? 1 : 0 }, uFabric: { value: fabric || white },
+    uChar: { value: chr ? 1 : 0 }, uCloth: { value: cloth ? 1 : 0 }, uSkin: { value: chr && ch === 4 && !ownSkin ? 1 : 0 },
+    uHair: { value: chr && ch === 6 ? 1 : 0 }, uEyeball: { value: eyeball ? 1 : 0 },
+    uEyeCol: { value: v4(eyeball && C && C[8] ? C[8] : [0, 0, 0, 0]) }, uCharPBR: ownSkin ? { value: 0 } : CHARPBR,
+    uLid: { value: lid ? new THREE.Vector4(lid.c[0], lid.c[1], lid.c[2], lid.r) : new THREE.Vector4(0, 0, 0, 0) },
+    uLidA: { value: new THREE.Vector4(lid ? lid.browD : 0, ch === 6 ? 1 : 0, 0, 0) },
+    uLidB: { value: lid ? new THREE.Vector3(...lid.browN) : new THREE.Vector3() }, uLidT: BLINK, uHeadM: HEADM,
+    uLidG: { value: lid ? lid.up.concat(lid.turn).map((x) => x * Math.PI / 180) : new Array(24).fill(0) },
+    uLidY: { value: lid ? lid.top.concat(lid.bottom) : new Array(24).fill(0) },
+    uLidS: { value: new THREE.Vector4(lidSkin[0], lidSkin[1], lidSkin[2], 0) }, uLidF: lid && eyeball ? BLINK : { value: 0 },
+    uLidUV: { value: new THREE.Vector4(lid ? lid.uv[0] : 0, lid ? lid.uv[1] : 0, lidTex ? 1 : 0, OWN_SKIN.has(ctx.model) ? 1 : 0) },
+    uLidTex: { value: lidTex || white },
+    uFabric: { value: fabric || white },
     uUV: { value: mt.uv === 1 ? 1 : 0 }, uMode: { value: state.surface }, uFlat: { value: new THREE.Vector3(...flat) },
     uDecals: { value: ctx.decalTex && (sh === SH.LIT || sh === SH.ADD) ? 2 : 0 }, uDecalTex: { value: ctx.decalTex || white },
   };
@@ -749,7 +1079,7 @@ function parseGrid(buf) {
 async function shapeFor(look) {
   const key = (look.body ? 'f' : 'm') + look.build;
   if (look.build < 4 || !D.shapes || !D.shapes[key]) return null;
-  if (!shapeGrids[key]) shapeGrids[key] = fetch(D.shapes[key]).then((r) => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(parseGrid);
+  if (!shapeGrids[key]) shapeGrids[key] = fetch(D.shapes[key]).then((r) => { if (!r.ok) throw new Error(r.status); return D.shapes[key].endsWith('.b64.txt') ? r.text().then((t) => Uint8Array.from(atob(t.trim()), (c) => c.charCodeAt(0)).buffer) : r.arrayBuffer(); }).then(parseGrid);
   return shapeGrids[key];
 }
 function shapeOffsets(M, G) {   // each vertex's movement: the grid at its bind position, trilinear
@@ -825,6 +1155,8 @@ function meshOf(name, M, ctx, positions, normals, decals) {
   g.setAttribute('aUV0', new THREE.BufferAttribute(M.uv0, 2));
   g.setAttribute('aUV1', new THREE.BufferAttribute(M.uv1, 2));
   g.setAttribute('aCol', new THREE.BufferAttribute(M.col, 4, true));
+  g.setAttribute('aRest', new THREE.BufferAttribute(M.pos, 3));   // (as modelled: the skin's colour, the eyes)
+  g.setAttribute('aRestN', new THREE.BufferAttribute(M.nrm, 3));
   if (decals) {   // (NATIONS: the jersey's prints, decalCoords)
     g.setAttribute('aDec0', new THREE.BufferAttribute(decals[0], 3));
     g.setAttribute('aDec1', new THREE.BufferAttribute(decals[1], 3));
@@ -832,7 +1164,7 @@ function meshOf(name, M, ctx, positions, normals, decals) {
   }
   g.setIndex(new THREE.BufferAttribute(M.idx, 1));
   const mats = [];
-  M.secs.forEach(([first, count, mi], si) => { g.addGroup(first, count, si); mats.push(material(M.mats[mi], ctx)); });
+  M.secs.forEach(([first, count, mi], si) => { g.addGroup(first, count, si); mats.push(material(M.mats[mi], Object.assign({}, ctx, { model: name, mats: M.mats }))); });
   g.computeBoundingSphere();
   g.computeBoundingBox();
   const mesh = new THREE.Mesh(g, mats);
@@ -953,10 +1285,11 @@ function channels(look, team) {
   out[4] = optRGB('SKIN', look.skin);
   const nT = field('SHIELD TINT').options.length, nH = field('HAIR COLOR').options.length;
   out[5] = look.visortint === nT - 1 ? tc.map((x) => x * 0.45) : optRGB('SHIELD TINT', look.visortint);
-  out[6] = look.haircolor === nH - 1 ? out[3].slice() : optRGB('HAIR COLOR', look.haircolor);
+  out[6] = neonHair(look) ? out[3].slice() : optRGB('HAIR COLOR', look.haircolor);
   const metal = [0.50, 0.52, 0.56];
   out[7] = metal.map((m, k) => m * 0.7 + out[2][k] * 0.3);
   out[3] = out[3].map((x) => x * 1.15);
+  out[8] = look.eyecolor ? optRGB('EYE COLOR', look.eyecolor).concat([1]) : [0, 0, 0, 0];   // (EYE COLOR; 0: the face's own)
   return out;
 }
 
@@ -970,28 +1303,40 @@ function partsOf(look) {
     if (!has(model) && /\d$/.test(model) && has(model.replace(/\d$/, ''))) model = model.replace(/\d$/, '');   // (the base head's)
     if (has(model)) out.push(Object.assign({ model, at, field: fieldName }, extra));
   };
-  // (0.3.27: the QIPAO and the POODLE SKIRT under a COUNTRY KIT of MY OUTFIT: their country versions, in the flag's colours)
-  const kitted = !!nationOf(look) && (look.suit === 19 || look.suit === 20);
-  add(kitted ? `av_top_${look.suit}c_${b}` : `av_top_${look.suit}_${b}`, 'skin', 'SUIT');
+  // (0.3.27: the QIPAO and the POODLE SKIRT under a COUNTRY KIT of MY OUTFIT: their country versions, in the flag's colours;
+  // 0.3.28: the HOPLITE CUIRASS and CLOAK too, the bronze in the flag's main colour; the TUXEDO with the HOPLITE SKIRT: its
+  // jacket to the waist, av_top_17s: avatar.h coatWithoutSkirt)
+  const nation = !!nationOf(look);
+  const kitted = nation && (look.suit === 19 || look.suit === 20 || look.suit === 23 || look.suit === 24);
+  add(kitted ? `av_top_${look.suit}c_${b}` : look.suit === 17 && look.lower === 7 ? `av_top_17s_${b}` : `av_top_${look.suit}_${b}`, 'skin', 'SUIT');
   // (the masculine FACE 6: always its plain-skinned head; FACIAL HAIR decides)
   add(fk === 'm5' ? 'av_bhead_m5s' : `av_bhead_${fk}`, 'skin', 'FACE');
   if (look.suit === 18 || look.suit === 19 || look.suit === 20) {}   // (the DRESS, QIPAO, POODLE SKIRT: their skirts in the LOWER BODY's place)
   // (VECTOR and NIGHTFORGE: their own shorts; the TUXEDO, 0.3.27: its own lower bodies, kept inside its coat: avatar.h ownLower)
   else if (look.lower >= 1 && ((look.lower <= 4 && (look.suit === 14 || look.suit === 15)) || (look.lower <= 6 && look.suit === 17))) add(`av_sbottom_${look.suit}_${look.lower}_${b}`, 'skin', 'LOWER BODY');
-  else if (look.lower) add(`av_bottom_${look.lower}_${b}`, 'skin', 'LOWER BODY');
+  else if (look.lower) add(nation && look.lower === 7 ? `av_bottom_7c_${b}` : `av_bottom_${look.lower}_${b}`, 'skin', 'LOWER BODY');   // (the HOPLITE SKIRT with a country: the flag's colour)
   else add(`av_wfade_${b}`, 'skin', 'LOWER BODY');
-  if (look.headgear) add(`av_gear_${look.headgear}_${b}`, 'head', 'HEADGEAR');
+  // SCARAB (HEADGEAR 11, 0.3.28) is a whole machine head: no hair, beard, face shield or mask under it (avatar.h machineHead);
+  // its antennae swing as hair does. The HOPLITE HELM (12): its horsehair crest swings; with a country its shell and crest
+  // are the flag's (av_gear_12c, av_gear_12ac)
+  const machine = look.headgear === 11, kitGear = nation && look.headgear === 12;
+  if (look.headgear) add(kitGear ? `av_gear_12c_${b}` : `av_gear_${look.headgear}_${b}`, 'head', 'HEADGEAR');
+  if (look.headgear === 11) add(`av_gear_11a_${b}`, 'head', 'HEADGEAR');   // (on the head, not kept inside it: main.cpp)
+  if (look.headgear === 12) add(kitGear ? `av_gear_12ac_${b}` : `av_gear_12a_${b}`, 'head', 'HEADGEAR');
   if (look.suit >= 10 && look.suit <= 13) add(`av_tpulse_${look.suit}_${b}`, 'skin', 'SUIT');
-  const neon = look.haircolor === field('HAIR COLOR').options.length - 1;
-  if (look.hair) {
+  const neon = neonHair(look);
+  // (helmets closed round the sides of the head: HIGH PIGTAILS' tails and DREADLOCKS not drawn under them; PONYTAIL's tail
+  // not under the HOPLITE HELM: avatar.h closedHelmet, hiddenUnder)
+  const closed = [1, 2, 3, 4, 7, 8, 12].includes(look.headgear);
+  if (look.hair && !machine && !(look.hair === 10 && closed)) {
     add(`av_hair_${look.hair}_${b}`, 'head', 'HAIR', { hair: true, neon });
-    if (look.hair === 3 || look.hair === 7 || look.hair === 9) add(`av_hair_${look.hair}t_${b}`, 'head', 'HAIR', { hair: true, neon });
+    if ((look.hair === 3 && look.headgear !== 12) || look.hair === 7 || (look.hair === 9 && !closed)) add(`av_hair_${look.hair}t_${b}`, 'head', 'HAIR', { hair: true, neon });
   }
   // FACIAL HAIR (0.3.27): fitted to each face, skinned as the head is, in the hair colour; none under a mask
-  if (look.facialhair && !look.mask) add(`av_fhair_${look.facialhair}_${fk}`, 'skin', 'FACIAL HAIR', { neon });
-  if (look.visor) add(`av_visor_${look.visor}_${fk}`, 'head', 'FACE SHIELD');
-  if (look.mask) add(`av_mask_${look.mask}_${fk}`, 'head', 'MASK');
-  if (look.mask === 4) add(`av_mask_4t_${b}`, 'head', 'MASK', { hair: true });   // (the BANDANA's tails)
+  if (look.facialhair && !look.mask && !machine) add(`av_fhair_${look.facialhair}_${fk}`, 'skin', 'FACIAL HAIR', { neon });
+  if (look.visor && !machine) add(`av_visor_${look.visor}_${fk}`, 'head', 'FACE SHIELD');
+  if (look.mask && !machine) add(`av_mask_${look.mask}_${fk}`, 'head', 'MASK');
+  if (look.mask === 4 && !machine) add(`av_mask_4t_${b}`, 'head', 'MASK', { hair: true });   // (the BANDANA's tails)
   if (look.suit === 18) add(`av_top_18e_${b}`, 'head', 'SUIT', { hair: true });  // (the dress's hoop earrings)
   for (let h = 0; h < 2; h++) {
     if (look.gauntlet !== 3) {   // (plate gauntlets: 0-2, and 4-6 whose fingers open on the trigger: shown closed)
@@ -1014,7 +1359,8 @@ function idFor(fieldName, value) {
 function defaultLook() {
   const p = D.presets[1] || D.presets[0];
   const look = { suit: 0, build: 1, pattern: 0, primary: 0, secondary: 1, glow: 0, hair: 0, haircolor: 0, headgear: 0, visor: 0,
-    visortint: 0, mask: 0, skin: 2, lower: 0, body: 0, gauntlet: 0, face: 0, nation: 0, kit: 0, facialhair: 0, sidecolor: 0 };
+    visortint: 0, mask: 0, skin: 2, lower: 0, body: 0, gauntlet: 0, face: 0, nation: 0, kit: 0, facialhair: 0, sidecolor: 0,
+    eyecolor: 0 };
   return Object.assign(look, p.look);
 }
 
@@ -1060,6 +1406,7 @@ function frame(now) {
   if (document.hidden) return;
   if (controls.update()) dirty = true;
   if (state.animRun && animStep(now || performance.now())) dirty = true;   // (0.3.26: an animation playing)
+  if (state.blink && BLINK_HELD === null) { const b = blinkAt(0, (now || performance.now()) / 1000); if (b !== BLINK.value) { BLINK.value = b; dirty = true; } }
   if (!dirty || !$('flat').hidden) return;
   dirty = false;
   composer.render();
@@ -1139,6 +1486,7 @@ async function showAvatar(keepCamera) {
   const ctx = { channels: C, rim, pattern };
   const flagTex = N ? tex(N.flag, true) : null;
   const head = new THREE.Matrix4().fromArray(rig.head);
+  HEADM.value.setFromMatrix4(head);
   // hair under the headgear and the face shield: their tuck maps (main.cpp hairTuck)
   const maps = [];
   if (look.headgear && tuckMap(`av_gear_${look.headgear}_${b}`)) maps.push(tuckMap(`av_gear_${look.headgear}_${b}`));
@@ -1383,7 +1731,7 @@ function buildAvatarPanel() {
     const sw = el('div', { class: 'swatches', role: 'group', 'aria-label': fname.toLowerCase() });
     f.options.forEach((o, i) => {
       const team = (fname === 'GLOW' && i === 0) || (fname === 'SHIELD TINT' && i === f.options.length - 1) ||
-        (fname === 'HAIR COLOR' && i === f.options.length - 1) || (fname === 'SIDE COLOR' && i === 0);
+        (fname === 'HAIR COLOR' && o.name === 'NEON') || (fname === 'SIDE COLOR' && i === 0);
       const b = el('button', { type: 'button', class: 'swatch' + (team ? ' team' : ''), title: o.name + (team ? ' (the team colour)' : ''),
         'aria-label': o.name, 'data-k': key, 'data-i': String(i) });
       b.style.background = css(team ? teamColor(key === 'sidecolor' ? Object.assign({}, state.look, { sidecolor: 0 }) : state.look, state.team) : o.rgb);
@@ -1433,6 +1781,7 @@ function buildAvatarPanel() {
     if (Math.random() < 0.85) L.nation = 0;   // (a country now and then: its kit covers the suit)
     if (L.nation || Math.random() < 0.75) L.sidecolor = 0;   // (a SIDE COLOR now and then, never with a country)
     if (Math.random() < 0.6) L.facialhair = 0;
+    if (Math.random() < 0.5) L.eyecolor = 0;   // (the face's own eyes half the time)
     state.look = Object.assign(defaultLook(), L);
     state.item = null;
     $('preset').value = '-1';
@@ -1511,7 +1860,7 @@ function buildList() {
     $('listTitle').textContent = 'Effects drawn in code';
     for (const c of D.code) L.append(itemButton(c.id, c.name, '', () => route(c.id)));
   } else if (s === 'flags') {
-    $('listTitle').textContent = 'Country flags (the team kits)';
+    $('listTitle').textContent = 'Country flags and team logos (the team kits; the 30 teams F206-F235, 0.3.28)';
     for (const N of D.nations) L.append(itemButton(N.id, titleCase(N.name), N.code, () => route(N.id)));
   }
   markCurrent();
@@ -1793,6 +2142,8 @@ async function start() {
   $('surface').addEventListener('change', () => { state.surface = +$('surface').value; $('legend').hidden = state.surface !== 2; rebuild(true); });
   $('wire').addEventListener('change', () => { state.wire = $('wire').checked; rebuild(true); });
   $('ghost').addEventListener('change', () => { state.ghost = $('ghost').checked; rebuild(true); });
+  if ($('pbr')) $('pbr').addEventListener('change', () => { CHARPBR.value = $('pbr').checked ? 1 : 0; dirty = true; });
+  $('blink').addEventListener('change', () => { state.blink = $('blink').checked; if (!state.blink && BLINK_HELD === null) { BLINK.value = 0; dirty = true; } });
   $('bones').addEventListener('change', () => { state.bones = $('bones').checked; rebuild(true); });
   $('grid').addEventListener('change', () => { state.grid = $('grid').checked; grid.visible = state.grid && state.section !== 'arena'; dirty = true; });
   $('views').addEventListener('click', (e) => { const v = e.target.closest('[data-v]'); if (v) turn(v.dataset.v); });
