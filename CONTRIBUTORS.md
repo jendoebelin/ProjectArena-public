@@ -17,6 +17,11 @@ each is credited here, and as the author of a credit commit, so GitHub lists the
 - **HOPLITE** (pull request #32, 0.3.28): the HOPLITE CUIRASS and HOPLITE CLOAK suits, the HOPLITE HELM and the leather
   strips, which the game wears as the HOPLITE SKIRT, a lower body of its own; brought in by tools/import_hoplite.py, with
   the cloak's and the helm's horsehair's movement and the set's country colours added in the game.
+- **The lighter TENNIS SKIRT** (pull request #33, 0.3.29): the skirt made again from its source with one point where
+  there were copies, its cloth mapped and its inner layer, seen only from under it, made lighter (about a fifth of the
+  points and three fifths of the triangles, the same from outside), and the LOD tool's guard that keeps a mapped
+  model's far meshes whole; built by tools/build_tennis_skirt.py as plain cloth, as the game's other clothes are. And
+  the finding that the end zones' hex lines need their texture coordinates at full precision.
 
 ## grantponting
 
