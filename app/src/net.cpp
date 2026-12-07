@@ -102,14 +102,22 @@ struct Reader {
     Pose pose() { Pose x; x.q = get<Quat>(); x.p = get<Vec3>(); return x; }
 };
 
+// a hand's tracked byte: 1 tracked, 3 tracked and bare (BARE HANDS, 0.3.29: older builds read anything but 0 as tracked),
+// 7 bare on RELEASE: SWING (0.3.29's third MOJO build: a game before it reads 7 as bare)
+static uint8_t trackedByte(const HandInput& hi) { return hi.tracked ? (hi.bare ? (hi.swing ? 7 : 3) : 1) : 0; }
+static void readTracked(HandInput& hi, uint8_t b) {
+    hi.tracked = b != 0;
+    hi.bare = (b & 2) != 0 && hi.tracked;
+    hi.swing = (b & 4) != 0 && hi.bare;
+}
 static void writeInput(Writer& w, const PlayerInput& in) {
     w.pose(in.head); w.put<uint8_t>(in.headTracked); w.put<uint8_t>(in.buttonA);
-    for (int h = 0; h < 2; ++h) { w.pose(in.hand[h].grip); w.put(in.hand[h].angVel); w.put<uint8_t>(in.hand[h].tracked); w.put(in.hand[h].trigger); w.put(in.hand[h].squeeze); }
+    for (int h = 0; h < 2; ++h) { w.pose(in.hand[h].grip); w.put(in.hand[h].angVel); w.put<uint8_t>(trackedByte(in.hand[h])); w.put(in.hand[h].trigger); w.put(in.hand[h].squeeze); }
     w.put(in.avatar);
 }
 static void readInput(Reader& r, PlayerInput& in) {
     in.head = r.pose(); in.headTracked = r.get<uint8_t>(); in.buttonA = r.get<uint8_t>();
-    for (int h = 0; h < 2; ++h) { in.hand[h].grip = r.pose(); in.hand[h].angVel = r.get<Vec3>(); in.hand[h].tracked = r.get<uint8_t>(); in.hand[h].trigger = r.get<float>(); in.hand[h].squeeze = r.get<float>(); }
+    for (int h = 0; h < 2; ++h) { in.hand[h].grip = r.pose(); in.hand[h].angVel = r.get<Vec3>(); readTracked(in.hand[h], r.get<uint8_t>()); in.hand[h].trigger = r.get<float>(); in.hand[h].squeeze = r.get<float>(); }
     in.avatar = r.get<AvatarDesc>();
     avatar::sanitize(in.avatar);   // never trust indices from the network
 }
@@ -129,7 +137,8 @@ static Quat getQuat(Reader& r) {
 static uint8_t byteOf(float v) { return (uint8_t)std::lround(clampf(v, 0.f, 1.f) * 255.f); }
 static void writeTankInput(Writer& w, const PlayerInput& in) {
     putQuat(w, in.head.q); w.put(in.head.p);
-    w.put<uint8_t>((in.headTracked ? 1 : 0) | (in.buttonA ? 2 : 0) | (in.hand[0].tracked ? 4 : 0) | (in.hand[1].tracked ? 8 : 0));
+    w.put<uint8_t>((in.headTracked ? 1 : 0) | (in.buttonA ? 2 : 0) | (in.hand[0].tracked ? 4 : 0) | (in.hand[1].tracked ? 8 : 0) |
+                   (in.hand[0].tracked && in.hand[0].bare ? 16 : 0) | (in.hand[1].tracked && in.hand[1].bare ? 32 : 0));   // (BARE HANDS, 0.3.29)
     for (int h = 0; h < 2; ++h) { putQuat(w, in.hand[h].grip.q); w.put(in.hand[h].grip.p); w.put(byteOf(in.hand[h].trigger)); w.put(byteOf(in.hand[h].squeeze)); }
     w.put(in.avatar);
 }
@@ -137,6 +146,7 @@ static void readTankInput(Reader& r, PlayerInput& in) {
     in.head.q = getQuat(r); in.head.p = r.get<Vec3>();
     const uint8_t f = r.get<uint8_t>();
     in.headTracked = f & 1; in.buttonA = (f & 2) != 0; in.hand[0].tracked = (f & 4) != 0; in.hand[1].tracked = (f & 8) != 0;
+    in.hand[0].bare = in.hand[0].tracked && (f & 16) != 0; in.hand[1].bare = in.hand[1].tracked && (f & 32) != 0;
     for (int h = 0; h < 2; ++h) {
         in.hand[h].grip.q = getQuat(r); in.hand[h].grip.p = r.get<Vec3>();
         in.hand[h].trigger = r.get<uint8_t>() / 255.f; in.hand[h].squeeze = r.get<uint8_t>() / 255.f;
@@ -148,12 +158,12 @@ static void readTankInput(Reader& r, PlayerInput& in) {
 // waiting players in ROOM packets: poses and look only
 static void writePose(Writer& w, const PlayerInput& in) {
     w.pose(in.head); w.put<uint8_t>(in.headTracked);
-    for (int h = 0; h < 2; ++h) { w.pose(in.hand[h].grip); w.put<uint8_t>(in.hand[h].tracked); }
+    for (int h = 0; h < 2; ++h) { w.pose(in.hand[h].grip); w.put<uint8_t>(trackedByte(in.hand[h])); }
     w.put(in.avatar);
 }
 static void readPose(Reader& r, PlayerInput& in) {
     in.head = r.pose(); in.headTracked = r.get<uint8_t>();
-    for (int h = 0; h < 2; ++h) { in.hand[h].grip = r.pose(); in.hand[h].tracked = r.get<uint8_t>(); }
+    for (int h = 0; h < 2; ++h) { in.hand[h].grip = r.pose(); readTracked(in.hand[h], r.get<uint8_t>()); }
     in.avatar = r.get<AvatarDesc>();
     avatar::sanitize(in.avatar);
 }
@@ -906,9 +916,12 @@ static void writeState(Writer& w, const Game& g) {
     // FOUR CORNERS: the host's clock), so older builds stop before it; never in FIREBALL BLITZ
     // (0.3.26, FULL EFFORT: bits 2 and 3 of the same byte; 0.3.25 reads bits 0 and 1 only, NATURAL and PUNCH: what a
     // FULL EFFORT host would play with them in it)
+    // (0.3.29, THE PICKUP: bit 6, the ball off the spawner only near the palm, as this match plays it (with every
+    // player on 0.3.29); older builds read bits 0 to 5, and with one in the match it plays the old way anyway)
     if (g.tun.feelRoom())
         w.put<uint8_t>((uint8_t)((g.tun.naturalThrowNow() ? 1 : 0) | (g.tun.punchReturnsNow() ? 2 : 0) | (g.tun.fullThrowNow() ? 4 : 0) |
-                                 (g.tun.fullPunchNow() ? 8 : 0) | (g.tun.firmThrowNow() ? 16 : 0) | (g.tun.maxPunchNow() ? 32 : 0)));
+                                 (g.tun.fullPunchNow() ? 8 : 0) | (g.tun.firmThrowNow() ? 16 : 0) | (g.tun.maxPunchNow() ? 32 : 0) |
+                                 (g.tun.pickupCloseNow() ? 64 : 0)));
     // (0.3.26, BOUNCES IN FOUR CORNERS with four players: WALLS, WALL GRIP and BANK ASSIST as they play, and with BANK
     // ASSIST each ball's turn still to come, as two-player rooms have sent since 0.3.22. After the byte above, the last
     // 0.3.25 reads in FOUR CORNERS, so older builds stop before it; two players: the two-player rooms' own, above)
@@ -949,6 +962,14 @@ static void writeState(Writer& w, const Game& g) {
             if (g.pl[p].isBot && g.pl[p].botRope > 0) { held |= (uint8_t)(1u << p); most = std::max(most, g.pl[p].botRope); }
         const int step = held ? std::max(1, std::min(15, (int)std::ceil(most * 15.f))) : 0;
         w.put<uint8_t>((uint8_t)(held | (step << 4)));
+    }
+    // (0.3.29, BARE HANDS: the players the hands rules play for (bits 0-3), as the host plays them, so a guest looks
+    // ahead as it will. After THE ROPE's byte: older builds stop before it; an older host: none)
+    {
+        uint8_t on = 0;
+        for (int p = 0; p < g.np && p < 4; ++p)
+            if (g.pl[p].onHands) on |= (uint8_t)(1u << p);
+        w.put<uint8_t>(on);
     }
 }
 
@@ -1124,12 +1145,16 @@ static bool readState(Reader& r, Game& g, int localIndex) {
             }
         }
     }
-    // (THROW POWER and KNUCKLE RETURNS, hosts from 0.3.25, as the match plays them; an older host: regulation)
+    // (THROW POWER and KNUCKLE RETURNS, hosts from 0.3.25, as the match plays them; an older host: regulation. THE
+    // PICKUP, hosts from 0.3.29: the new way only with bit 6, so an older host, or an older player in the match, the old
+    // way; FIREBALL BLITZ sends no byte: the new way, see Tunables::pickupOldWay)
     g.tun.throwPower = g.tun.knuckleReturns = 0;
+    g.tun.pickupOldWay = g.tun.feelRoom();
     if (g.tun.feelRoom() && r.ok && r.e - r.p >= 1) {
         const uint8_t o = r.get<uint8_t>();
         g.tun.throwPower = (o & 1) ? ((o & 16) ? 3 : (o & 4) ? 2 : 1) : 0;   // (FULL EFFORT: hosts from 0.3.26; FIRM, 0.3.27)
         g.tun.knuckleReturns = (o & 2) ? ((o & 32) ? 3 : (o & 8) ? 2 : 1) : 0;   // (MAX EFFORT, 0.3.27)
+        g.tun.pickupOldWay = !(o & 64);   // (THE PICKUP, hosts from 0.3.29)
     }
     // (BOUNCES IN FOUR CORNERS, four players, hosts from 0.3.26, as the match plays them; an older host: STANDARD)
     if (np == 4 && g.tun.cornersBounceRoom()) {
@@ -1167,6 +1192,11 @@ static bool readState(Reader& r, Game& g, int localIndex) {
         uint8_t o = 0;
         if (r.ok && r.e - r.p >= 1) o = r.get<uint8_t>();
         for (int p = 0; p < kMaxPlayers; ++p) g.pl[p].botRope = p < np && ((o >> p) & 1) ? (float)(o >> 4) / 15.f : 0.f;
+    }
+    {   // (BARE HANDS, hosts from 0.3.29: who plays with the hands rules; an older host: nobody)
+        uint8_t o = 0;
+        if (r.ok && r.e - r.p >= 1) o = r.get<uint8_t>();
+        for (int p = 0; p < kMaxPlayers; ++p) g.pl[p].onHands = p < np && ((o >> p) & 1);
     }
     return r.ok;
 }
@@ -2518,6 +2548,14 @@ bool Net::snapshotInto(const Game& g, Game& into, size_t cut) {
     Writer w; writeState(w, g);
     Reader r{w.b.data(), w.b.data() + w.b.size() - std::min(cut, w.b.size())};
     return readState(r, into, -1);
+}
+
+bool Net::inputInto(const PlayerInput& in, PlayerInput& into, bool waiting) {
+    Writer w;
+    if (waiting) writePose(w, in); else writeInput(w, in);
+    Reader r{w.b.data(), w.b.data() + w.b.size()};
+    if (waiting) readPose(r, into); else readInput(r, into);
+    return r.ok;
 }
 
 bool Net::slowStateDue(double now, double& last) {

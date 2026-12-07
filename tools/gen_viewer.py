@@ -58,12 +58,10 @@ ARENA = [
      "glass and, faint in the team's colour, on the back walls, the faint floor grid, the overhead light shafts (0.3.27: "
      'no rings on the back walls or in the floor; the only rings are the strike zones).',
      'make_arena.py: halo_line / hex_card / neon'),
-    ('A04', 'court_pulse', 'Energy pulses', 'Cards along each neon tube that the game scrolls so energy pulses race '
-     'around the outline (texture T12).', 'make_arena.py: neon (pulse cards)'),
     ('A05', 'floor_reflect', 'Floor reflection', 'The court mirrored below the floor; seen through the glossy floor it '
      'makes the reflections.', 'tools/build_open_assets.py: mirrored()'),
-    ('A06', 'environment', 'Stadium', 'Dais rim, the slat light galleries, tiered stands with the crowd, the overhead rig '
-     'with spotlights, the screen block and the sky dome.', 'make_arena.py: build_environment'),
+    ('A06', 'environment', 'Stadium', 'Dais rim, the slat light galleries, tiered stands with the crowd, the halo ring of '
+     'soft light over the court, the screen pod and the sky dome.', 'make_arena.py: build_environment'),
     ('A07', 'env_fx', 'Crowd lights', 'Twinkling phone and light-stick glows in the crowd (texture T07, scrolled by the '
      'game).', 'make_arena.py: seat_row (twinkle cards)'),
     ('A08', 'stadium_fx', 'Stadium glow', "The stadium's light beams and halos (hidden in PASSTHROUGH).",
@@ -116,9 +114,8 @@ TEXTURES = [
     ('T07', 'open_twinkle', 'Twinkle strip', 'Crowd light brightness over time.'),
     ('T08', 'open_veins', 'Plasma veins', 'Energy veins on the ball.'),
     ('T09', 'open_emblem', 'Project Arena emblem', 'The centre-court logo and the screens.'),
-    ('T10', 'open_screen', 'Screen face', 'The hanging screen block.'),
+    ('T10', 'open_screen', 'Screen face', 'The hanging screen pod.'),
     ('T11', 'open_font', 'Stroke font', 'Every letter on the scoreboard, the menus and the hub.'),
-    ('T12', 'open_pulse', 'Energy pulse', 'Pulses racing along the neon tubes.'),
     ('T13', 'open_court_lm', 'Court lightmap', 'Baked light on the court and floor (from the neon, galleries and rig).'),
     ('T14', 'open_env_lm', 'Stadium lightmap', 'Baked light on the stands, dais and rig.'),
     ('T15', 'open_fabric', 'Fabric knit', 'The knit every garment shows up close (repeated across the cloth).'),
@@ -237,14 +234,23 @@ DESC = {
              'in the flag\'s colours.',
              'A felt circle skirt with a poodle on its lead, a white blouse, a neck scarf and a buttoned belt; the skirt '
              'swishes and twirls as you move (see THE SWISH under Pose or animation) and takes the LOWER BODY\'s place '
-             '(0.3.27). With a COUNTRY and MY OUTFIT, in the flag\'s colours.'],
+             '(0.3.27). With a COUNTRY and MY OUTFIT, in the flag\'s colours.',
+             'A gunmetal machine body, panelled and jointed (0.3.28); its own head is the SCARAB HEADGEAR. One bot in '
+             'eight is a machine.',
+             'A ribbed metal frame, a machine\'s skeleton, worn with any head (0.3.28).',
+             'A bronze cuirass over a tunic, with shoulder guards and sleeves (0.3.28; a community contribution). With a '
+             'COUNTRY, the bronze in the flag\'s main colour and the tunic in its second.',
+             'The HOPLITE CUIRASS with a cloak that flows behind you (0.3.28; a community contribution). With a COUNTRY, '
+             'in the flag\'s colours.'],
     'LOWER BODY': ['The body ends at the waist in an energy fade.',
                    'Athletic shorts with a split hem and white piping; the thighs fade above the knee.',
                    'Long circuit shorts with glowing lines down the legs and on the waistband.',
                    'Bike shorts with side panels in the trim colour.',
                    'Opaque long shorts that cover the thighs.',
                    'A tennis skirt over undershorts; it swings as you move (the viewer shows it at rest).',
-                   'A kilt over undershorts; it swings as you move (the viewer shows it at rest).'],
+                   'A kilt over undershorts; it swings as you move (the viewer shows it at rest).',
+                   'Leather strips over undershorts that sway as you move, worn with any suit (0.3.28; a community '
+                   'contribution). With a COUNTRY, in the flag\'s main colour.'],
     'GAUNTLET': ['Gothic plate: pointed finger scales, knuckle gadlings, a fluted back plate, a pointed bell cuff.',
                  'Heavy plate: thick scales, a spiked knuckle ridge, a riveted back plate, a wide bell cuff.',
                  'Light plate over a dark glove with glowing inlays and a slim cuff.',
@@ -281,7 +287,12 @@ DESC = {
                  'An open-faced samurai-style helmet: a ribbed bowl, a laced neck guard, cheek wings and a glowing '
                  'crescent crest.',
                  'A wide-brimmed sombrero with embroidered bands and a flower cluster, made with a member of the '
-                 'community.'],
+                 'community.',
+                 'A whole machine head with antennae that wiggle as you move (0.3.28): no hair, facial hair, face shield '
+                 'or mask under it.',
+                 'A bronze helm with cheek guards and a horsehair crest that swings (0.3.28; a community contribution). '
+                 'With a COUNTRY, in the flag\'s colours; PONYTAIL\'s tail, HIGH PIGTAILS\' tails and DREADLOCKS stay '
+                 'inside it.'],
     'FACE SHIELD': ['', 'Wraparound glass band over the eyes, glowing edges.', 'Smooth glass dome over the whole face.',
                     'Sunglasses.', 'Round goggles on a strap.', 'A VR headset on a strap.',
                     'A glowing ring orbiting the head, with a slim eye line.', 'Opaque plate with a glowing eye slit.'],
@@ -307,8 +318,9 @@ PARTS = [
     ('FACIAL HAIR', 'facialhair', lambda i: ['av_fhair_%d_%s%s' % (i, b, f or '') for b in 'mf' for f in range(6)], 'head',
      {'mask': 0}),   # (under a mask none shows)
     ('SUIT', 'suit', lambda i: ['av_top_%d_m' % i, 'av_top_%d_f' % i] + (['av_top_18e_m', 'av_top_18e_f'] if i == 18 else []) +
-     (['av_top_%dc_m' % i, 'av_top_%dc_f' % i] if i in (19, 20) else []), 'full', {}),
-    ('LOWER BODY', 'lower', lambda i: ['av_bottom_%d_m' % i, 'av_bottom_%d_f' % i] if i else ['av_wfade_m', 'av_wfade_f'], 'full', {}),
+     (['av_top_%dc_m' % i, 'av_top_%dc_f' % i] if i in (19, 20, 23, 24) else []), 'full', {}),
+    ('LOWER BODY', 'lower', lambda i: (['av_bottom_%d_m' % i, 'av_bottom_%d_f' % i] if i else ['av_wfade_m', 'av_wfade_f']) +
+     (['av_bottom_7c_m', 'av_bottom_7c_f'] if i == 7 else []), 'full', {}),
     ('GAUNTLET', 'gauntlet', lambda i: ['lancer'] if i == 3 else ['gauntlet_%d_hand' % i, 'gauntlet_%d_cuff' % i] +
      (['gauntlet_%d_fist' % i] + ['gauntlet_%d_f%d' % (i, k) for k in range(5)] if i >= 4 else []), 'hands', {}),
     ('BUILD', 'build', lambda i: ['av_top_0_m (sized by the rig)'], 'full', {}),
@@ -317,7 +329,10 @@ PARTS = [
      'full', {'suit': 5}),
     ('HAIR', 'hair', lambda i: ['av_hair_%d_m' % i, 'av_hair_%d_f' % i] + (['av_hair_%dt_m' % i, 'av_hair_%dt_f' % i] if i in (3, 7, 9) else []),
      'head', {'headgear': 0}),
-    ('HEADGEAR', 'headgear', lambda i: ['av_gear_%d_m' % i, 'av_gear_%d_f' % i], 'head', {}),
+    ('HEADGEAR', 'headgear', lambda i: ['av_gear_%d_m' % i, 'av_gear_%d_f' % i] +
+     (['av_gear_11a_m', 'av_gear_11a_f'] if i == 11 else []) +
+     (['av_gear_12a_m', 'av_gear_12a_f', 'av_gear_12c_m', 'av_gear_12c_f', 'av_gear_12ac_m', 'av_gear_12ac_f'] if i == 12 else []),
+     'head', {}),
     ('FACE SHIELD', 'visor', lambda i: ['av_visor_%d_m' % i, 'av_visor_%d_f' % i], 'head', {}),
     ('MASK', 'mask', lambda i: ['av_mask_%d_m' % i, 'av_mask_%d_f' % i] + (['av_mask_4t_m', 'av_mask_4t_f'] if i == 4 else []),
      'head', {}),
@@ -382,7 +397,8 @@ def presets(opt):
     keys = {'SUIT': 'suit', 'BUILD': 'build', 'PATTERN': 'pattern', 'MAIN COLOR': 'primary', 'TRIM COLOR': 'secondary',
             'GLOW': 'glow', 'HAIR': 'hair', 'HAIR COLOR': 'haircolor', 'HEADGEAR': 'headgear', 'FACE SHIELD': 'visor',
             'SHIELD TINT': 'visortint', 'MASK': 'mask', 'SKIN': 'skin', 'LOWER BODY': 'lower', 'BODY TYPE': 'body',
-            'GAUNTLET': 'gauntlet', 'FACE': 'face', 'FACIAL HAIR': 'facialhair', 'SIDE COLOR': 'sidecolor'}
+            'GAUNTLET': 'gauntlet', 'FACE': 'face', 'FACIAL HAIR': 'facialhair', 'SIDE COLOR': 'sidecolor',
+            'EYE COLOR': 'eyecolor'}
     names = {f['name']: [o['name'] for o in f['options']] for f in opt['fields']}
     out = []
     for i, name in enumerate(opt['presets']):
@@ -422,14 +438,17 @@ PUBLISHED = {'BODY TYPE': 2, 'FACE': 4, 'SUIT': 16, 'LOWER BODY': 7, 'GAUNTLET':
              'HEADGEAR': 9, 'FACE SHIELD': 8, 'MASK': 6, 'FACIAL HAIR': 1}
 PUBLISHED_PRESETS = 14
 # what the release doesn't have yet says "from" this version in the viewer (as COUNTRY KIT does); None once it's out
-UNRELEASED = '0.3.22'
+UNRELEASED = None   # (0.3.28 out: every preset is in the release)
 # the waves after the first, each with the counts it had when it was published and the version its parts say they're
 # from: V73-V83 (published 2026-11-24, gh-pages 500e9ff, "from 0.3.22" as they were), then 0.3.27's (V84 on). A new
 # wave goes on the end, so a published ID never changes
 WAVES = [
     ({'BODY TYPE': 2, 'FACE': 4, 'SUIT': 19, 'LOWER BODY': 7, 'GAUNTLET': 7, 'BUILD': 4, 'PATTERN': 8, 'HAIR': 11,
       'HEADGEAR': 11, 'FACE SHIELD': 8, 'MASK': 7, 'FACIAL HAIR': 1}, '0.3.22'),
-    (None, '0.3.27'),   # (the rest: FACE 5 and 6, FACIAL HAIR, the QIPAO and the POODLE SKIRT, BUILD 4 and 5, four hairstyles)
+    # (FACE 5 and 6, FACIAL HAIR, the QIPAO and the POODLE SKIRT, BUILD 4 and 5, four hairstyles)
+    ({'BODY TYPE': 2, 'FACE': 6, 'SUIT': 21, 'LOWER BODY': 7, 'GAUNTLET': 7, 'BUILD': 6, 'PATTERN': 8, 'HAIR': 15,
+      'HEADGEAR': 11, 'FACE SHIELD': 8, 'MASK': 7, 'FACIAL HAIR': 5}, '0.3.27'),
+    (None, '0.3.28'),   # (the rest: SCARAB, SENTINEL, the HOPLITE CUIRASS, CLOAK, HELM and SKIRT)
 ]
 
 

@@ -19,10 +19,12 @@ const PATTERNS = ['', 'circuit', 'stripes', 'chevron', 'hex', 'split', 'pixel', 
 const FIELD_ORDER = ['BODY TYPE', 'BUILD', 'COUNTRY', 'HEADGEAR', 'HAIR', 'FACE', 'FACIAL HAIR', 'FACE SHIELD', 'MASK', 'SUIT', 'PATTERN',
   'GAUNTLET', 'LOWER BODY'];
 const COLOR_FIELDS = [['SIDE COLOR', 'sidecolor'], ['MAIN COLOR', 'primary'], ['TRIM COLOR', 'secondary'], ['GLOW', 'glow'],
-  ['HAIR COLOR', 'haircolor'], ['SHIELD TINT', 'visortint'], ['SKIN', 'skin']];
+  ['HAIR COLOR', 'haircolor'], ['SHIELD TINT', 'visortint'], ['SKIN', 'skin'], ['EYE COLOR', 'eyecolor']];   // (EYE COLOR: 0.3.28)
 const KEY = { 'BODY TYPE': 'body', FACE: 'face', SUIT: 'suit', BUILD: 'build', 'LOWER BODY': 'lower', GAUNTLET: 'gauntlet',
   PATTERN: 'pattern', HAIR: 'hair', HEADGEAR: 'headgear', 'FACE SHIELD': 'visor', MASK: 'mask', COUNTRY: 'nation',
-  'FACIAL HAIR': 'facialhair', 'SIDE COLOR': 'sidecolor' };
+  'FACIAL HAIR': 'facialhair', 'SIDE COLOR': 'sidecolor', 'EYE COLOR': 'eyecolor' };
+// HAIR COLOR's NEON (avatar.cpp kNeonHair: 12; 0.3.28's shades come after it): the hair in the glow colour
+const neonHair = (look) => (field('HAIR COLOR').options[look.haircolor | 0] || {}).name === 'NEON';
 
 let D = null;                      // data.json
 const state = { section: 'avatar', look: null, pose: 'ready', team: 0, surface: 0, wire: false, ghost: false, bones: false, blink: false,
@@ -366,6 +368,9 @@ uniform highp int uSkin;
 uniform highp int uHair;
 uniform highp int uEyeball;
 uniform int uCharPBR;
+// EYE COLOR (0.3.28, render.cpp uEyeCol): the iris in this colour (a 1: chosen; 0: the face's own), each texel keeping
+// its own light and dark against the ring's average
+uniform vec4 uEyeCol;
 // BLINKING (render.cpp lidCover): the eyeball, as its lids close, lid
 in vec3 vLidP;
 uniform highp float uLidY[24];
@@ -551,6 +556,13 @@ void main() {
       if (uDecals > 1) alb = printed(alb, vDec1, vDecN.y, cover);
       glowAdd *= 1.0 - cover;
     }
+    if (uEyeball == 1 && uEyeCol.a > 0.5 && uHasDiffuse == 1) {   // EYE COLOR (render.cpp)
+      float r = length(vUV - vec2(0.497, 0.497));
+      float avg = max(dot(textureLod(uDiffuse, vec2(0.562, 0.497), 3.0).rgb, vec3(0.299, 0.587, 0.114)), 1e-3);
+      float k = dot(alb, vec3(0.299, 0.587, 0.114)) / avg;
+      float w = smoothstep(0.032, 0.044, r) * (1.0 - smoothstep(0.092, 0.104, r)) * (1.0 - smoothstep(1.8, 2.6, k));
+      alb = mix(alb, uEyeCol.rgb * clamp(k, 0.45, 1.7), w);
+    }
     if (uChar == 1 && (uHasDiffuse == 0 || uEyeball == 1)) alb *= vTint;   // SKIN AND EYES (charTint)
     float lid = uEyeball == 1 ? lidCover() : 0.0;   // BLINKING: the eyeball, closing, lid
     if (lid > 0.0) alb = mix(alb, uLidS.rgb * (uLidUV.z > 0.5 ? textureLod(uLidTex, uLidUV.xy, 3.0).rgb : vec3(1.0)), lid);
@@ -728,7 +740,8 @@ function material(mt, ctx) {
     uPatGlow: { value: C ? v4(C[3]) : v4([0, 0, 0, 0]) }, uDesign: { value: design ? 1 : 0 },
     uDesCol: { value: C ? v4(C[2]) : v4([1, 1, 1, 1]) }, uDesGlow: { value: C ? v4(C[3]) : v4([0, 0, 0, 0]) },
     uChar: { value: chr ? 1 : 0 }, uCloth: { value: cloth ? 1 : 0 }, uSkin: { value: chr && ch === 4 && !ownSkin ? 1 : 0 },
-    uHair: { value: chr && ch === 6 ? 1 : 0 }, uEyeball: { value: eyeball ? 1 : 0 }, uCharPBR: ownSkin ? { value: 0 } : CHARPBR,
+    uHair: { value: chr && ch === 6 ? 1 : 0 }, uEyeball: { value: eyeball ? 1 : 0 },
+    uEyeCol: { value: v4(eyeball && C && C[8] ? C[8] : [0, 0, 0, 0]) }, uCharPBR: ownSkin ? { value: 0 } : CHARPBR,
     uLid: { value: lid ? new THREE.Vector4(lid.c[0], lid.c[1], lid.c[2], lid.r) : new THREE.Vector4(0, 0, 0, 0) },
     uLidA: { value: new THREE.Vector4(lid ? lid.browD : 0, ch === 6 ? 1 : 0, 0, 0) },
     uLidB: { value: lid ? new THREE.Vector3(...lid.browN) : new THREE.Vector3() }, uLidT: BLINK, uHeadM: HEADM,
@@ -1080,10 +1093,11 @@ function channels(look, team) {
   out[4] = optRGB('SKIN', look.skin);
   const nT = field('SHIELD TINT').options.length, nH = field('HAIR COLOR').options.length;
   out[5] = look.visortint === nT - 1 ? tc.map((x) => x * 0.45) : optRGB('SHIELD TINT', look.visortint);
-  out[6] = look.haircolor === nH - 1 ? out[3].slice() : optRGB('HAIR COLOR', look.haircolor);
+  out[6] = neonHair(look) ? out[3].slice() : optRGB('HAIR COLOR', look.haircolor);
   const metal = [0.50, 0.52, 0.56];
   out[7] = metal.map((m, k) => m * 0.7 + out[2][k] * 0.3);
   out[3] = out[3].map((x) => x * 1.15);
+  out[8] = look.eyecolor ? optRGB('EYE COLOR', look.eyecolor).concat([1]) : [0, 0, 0, 0];   // (EYE COLOR; 0: the face's own)
   return out;
 }
 
@@ -1097,28 +1111,40 @@ function partsOf(look) {
     if (!has(model) && /\d$/.test(model) && has(model.replace(/\d$/, ''))) model = model.replace(/\d$/, '');   // (the base head's)
     if (has(model)) out.push(Object.assign({ model, at, field: fieldName }, extra));
   };
-  // (0.3.27: the QIPAO and the POODLE SKIRT under a COUNTRY KIT of MY OUTFIT: their country versions, in the flag's colours)
-  const kitted = !!nationOf(look) && (look.suit === 19 || look.suit === 20);
-  add(kitted ? `av_top_${look.suit}c_${b}` : `av_top_${look.suit}_${b}`, 'skin', 'SUIT');
+  // (0.3.27: the QIPAO and the POODLE SKIRT under a COUNTRY KIT of MY OUTFIT: their country versions, in the flag's colours;
+  // 0.3.28: the HOPLITE CUIRASS and CLOAK too, the bronze in the flag's main colour; the TUXEDO with the HOPLITE SKIRT: its
+  // jacket to the waist, av_top_17s: avatar.h coatWithoutSkirt)
+  const nation = !!nationOf(look);
+  const kitted = nation && (look.suit === 19 || look.suit === 20 || look.suit === 23 || look.suit === 24);
+  add(kitted ? `av_top_${look.suit}c_${b}` : look.suit === 17 && look.lower === 7 ? `av_top_17s_${b}` : `av_top_${look.suit}_${b}`, 'skin', 'SUIT');
   // (the masculine FACE 6: always its plain-skinned head; FACIAL HAIR decides)
   add(fk === 'm5' ? 'av_bhead_m5s' : `av_bhead_${fk}`, 'skin', 'FACE');
   if (look.suit === 18 || look.suit === 19 || look.suit === 20) {}   // (the DRESS, QIPAO, POODLE SKIRT: their skirts in the LOWER BODY's place)
   // (VECTOR and NIGHTFORGE: their own shorts; the TUXEDO, 0.3.27: its own lower bodies, kept inside its coat: avatar.h ownLower)
   else if (look.lower >= 1 && ((look.lower <= 4 && (look.suit === 14 || look.suit === 15)) || (look.lower <= 6 && look.suit === 17))) add(`av_sbottom_${look.suit}_${look.lower}_${b}`, 'skin', 'LOWER BODY');
-  else if (look.lower) add(`av_bottom_${look.lower}_${b}`, 'skin', 'LOWER BODY');
+  else if (look.lower) add(nation && look.lower === 7 ? `av_bottom_7c_${b}` : `av_bottom_${look.lower}_${b}`, 'skin', 'LOWER BODY');   // (the HOPLITE SKIRT with a country: the flag's colour)
   else add(`av_wfade_${b}`, 'skin', 'LOWER BODY');
-  if (look.headgear) add(`av_gear_${look.headgear}_${b}`, 'head', 'HEADGEAR');
+  // SCARAB (HEADGEAR 11, 0.3.28) is a whole machine head: no hair, beard, face shield or mask under it (avatar.h machineHead);
+  // its antennae swing as hair does. The HOPLITE HELM (12): its horsehair crest swings; with a country its shell and crest
+  // are the flag's (av_gear_12c, av_gear_12ac)
+  const machine = look.headgear === 11, kitGear = nation && look.headgear === 12;
+  if (look.headgear) add(kitGear ? `av_gear_12c_${b}` : `av_gear_${look.headgear}_${b}`, 'head', 'HEADGEAR');
+  if (look.headgear === 11) add(`av_gear_11a_${b}`, 'head', 'HEADGEAR');   // (on the head, not kept inside it: main.cpp)
+  if (look.headgear === 12) add(kitGear ? `av_gear_12ac_${b}` : `av_gear_12a_${b}`, 'head', 'HEADGEAR');
   if (look.suit >= 10 && look.suit <= 13) add(`av_tpulse_${look.suit}_${b}`, 'skin', 'SUIT');
-  const neon = look.haircolor === field('HAIR COLOR').options.length - 1;
-  if (look.hair) {
+  const neon = neonHair(look);
+  // (helmets closed round the sides of the head: HIGH PIGTAILS' tails and DREADLOCKS not drawn under them; PONYTAIL's tail
+  // not under the HOPLITE HELM: avatar.h closedHelmet, hiddenUnder)
+  const closed = [1, 2, 3, 4, 7, 8, 12].includes(look.headgear);
+  if (look.hair && !machine && !(look.hair === 10 && closed)) {
     add(`av_hair_${look.hair}_${b}`, 'head', 'HAIR', { hair: true, neon });
-    if (look.hair === 3 || look.hair === 7 || look.hair === 9) add(`av_hair_${look.hair}t_${b}`, 'head', 'HAIR', { hair: true, neon });
+    if ((look.hair === 3 && look.headgear !== 12) || look.hair === 7 || (look.hair === 9 && !closed)) add(`av_hair_${look.hair}t_${b}`, 'head', 'HAIR', { hair: true, neon });
   }
   // FACIAL HAIR (0.3.27): fitted to each face, skinned as the head is, in the hair colour; none under a mask
-  if (look.facialhair && !look.mask) add(`av_fhair_${look.facialhair}_${fk}`, 'skin', 'FACIAL HAIR', { neon });
-  if (look.visor) add(`av_visor_${look.visor}_${fk}`, 'head', 'FACE SHIELD');
-  if (look.mask) add(`av_mask_${look.mask}_${fk}`, 'head', 'MASK');
-  if (look.mask === 4) add(`av_mask_4t_${b}`, 'head', 'MASK', { hair: true });   // (the BANDANA's tails)
+  if (look.facialhair && !look.mask && !machine) add(`av_fhair_${look.facialhair}_${fk}`, 'skin', 'FACIAL HAIR', { neon });
+  if (look.visor && !machine) add(`av_visor_${look.visor}_${fk}`, 'head', 'FACE SHIELD');
+  if (look.mask && !machine) add(`av_mask_${look.mask}_${fk}`, 'head', 'MASK');
+  if (look.mask === 4 && !machine) add(`av_mask_4t_${b}`, 'head', 'MASK', { hair: true });   // (the BANDANA's tails)
   if (look.suit === 18) add(`av_top_18e_${b}`, 'head', 'SUIT', { hair: true });  // (the dress's hoop earrings)
   for (let h = 0; h < 2; h++) {
     if (look.gauntlet !== 3) {   // (plate gauntlets: 0-2, and 4-6 whose fingers open on the trigger: shown closed)
@@ -1141,7 +1167,8 @@ function idFor(fieldName, value) {
 function defaultLook() {
   const p = D.presets[1] || D.presets[0];
   const look = { suit: 0, build: 1, pattern: 0, primary: 0, secondary: 1, glow: 0, hair: 0, haircolor: 0, headgear: 0, visor: 0,
-    visortint: 0, mask: 0, skin: 2, lower: 0, body: 0, gauntlet: 0, face: 0, nation: 0, kit: 0, facialhair: 0, sidecolor: 0 };
+    visortint: 0, mask: 0, skin: 2, lower: 0, body: 0, gauntlet: 0, face: 0, nation: 0, kit: 0, facialhair: 0, sidecolor: 0,
+    eyecolor: 0 };
   return Object.assign(look, p.look);
 }
 
@@ -1512,7 +1539,7 @@ function buildAvatarPanel() {
     const sw = el('div', { class: 'swatches', role: 'group', 'aria-label': fname.toLowerCase() });
     f.options.forEach((o, i) => {
       const team = (fname === 'GLOW' && i === 0) || (fname === 'SHIELD TINT' && i === f.options.length - 1) ||
-        (fname === 'HAIR COLOR' && i === f.options.length - 1) || (fname === 'SIDE COLOR' && i === 0);
+        (fname === 'HAIR COLOR' && o.name === 'NEON') || (fname === 'SIDE COLOR' && i === 0);
       const b = el('button', { type: 'button', class: 'swatch' + (team ? ' team' : ''), title: o.name + (team ? ' (the team colour)' : ''),
         'aria-label': o.name, 'data-k': key, 'data-i': String(i) });
       b.style.background = css(team ? teamColor(key === 'sidecolor' ? Object.assign({}, state.look, { sidecolor: 0 }) : state.look, state.team) : o.rgb);
@@ -1562,6 +1589,7 @@ function buildAvatarPanel() {
     if (Math.random() < 0.85) L.nation = 0;   // (a country now and then: its kit covers the suit)
     if (L.nation || Math.random() < 0.75) L.sidecolor = 0;   // (a SIDE COLOR now and then, never with a country)
     if (Math.random() < 0.6) L.facialhair = 0;
+    if (Math.random() < 0.5) L.eyecolor = 0;   // (the face's own eyes half the time)
     state.look = Object.assign(defaultLook(), L);
     state.item = null;
     $('preset').value = '-1';
@@ -1640,7 +1668,7 @@ function buildList() {
     $('listTitle').textContent = 'Effects drawn in code';
     for (const c of D.code) L.append(itemButton(c.id, c.name, '', () => route(c.id)));
   } else if (s === 'flags') {
-    $('listTitle').textContent = 'Country flags (the team kits)';
+    $('listTitle').textContent = 'Country flags and team logos (the team kits; the 30 teams F206-F235, 0.3.28)';
     for (const N of D.nations) L.append(itemButton(N.id, titleCase(N.name), N.code, () => route(N.id)));
   }
   markCurrent();

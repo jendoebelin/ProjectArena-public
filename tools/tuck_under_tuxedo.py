@@ -10,6 +10,8 @@ own shorts): each lower body with what the coat covers kept inside it, GAP insid
 height and way round; below the coat's hem it comes out from under it, flaring out no faster than SLOPE over BAND, then
 as it was. The skirts' swing (UV1.x, render.cpp uSwish) none under the coat and back to its own over BAND below the
 hem, so a swinging skirt doesn't come through the tails; their .swish copied (the body's shape is the same).
+(The TENNIS SKIRT's, from 0.3.29: tools/build_tennis_skirt.py, with tuck() here on the full skirt before it's made
+lighter; this leaves it be.)
 (Then, from a player in the avatar builder, the feminine TENNIS SKIRT still showing over the hips: through the coat
 skirt's vent and the gaps between its panels, not through the cloth. tools/line_tuxedo.py lines the coat; run it first,
 then this, which keeps each LOWER BODY inside the lining too, DEEP inside it from DEEP_OVER above the hem.)
@@ -35,11 +37,13 @@ ASSETS = os.path.join(ROOT, 'app', 'assets_open')
 DT = [('p', '<f4', 3), ('n', '<f4', 3), ('u0', '<f4', 2), ('u1', '<f4', 2), ('c', 'u1', 4), ('bi', 'u1', 4), ('bw', 'u1', 4)]
 SKIN = 4                 # (the skin's MAT channel)
 SUIT = 17                # PELURU TUXEDO
+TENNIS = 5               # the TENNIS SKIRT: tools/build_tennis_skirt.py makes its own
 NA, DY = 72, 0.01        # the coat's table: 5 degrees round, 1 cm high
 GAP = 0.004              # inside the coat's inner surface (at its hem)
 DEEP, DEEP_OVER = 0.02, 0.03   # further up under the coat: this far inside it, reached this far above the hem
 BAND, SLOPE = 0.04, 0.6  # below the hem: out from under it no faster than this, over this far
 SKIRT_TOP = -0.30        # the coat skirt's sections lie wholly below this (bind y; the jacket reaches the waist, -0.44)
+EDGE_STEP = 0.002        # (coat()'s hem: a point every 2 mm along the coat's faces' edges)
 
 
 def read(name):
@@ -61,26 +65,43 @@ def smooth(x):
 
 
 def coat(bk):
-    """the coat's inner radius in each (way round, height) cell, its hem each way round, and the middle it's round"""
+    """the coat's inner radius in each (way round, height) cell, its hem each way round, and the middle it's round.
+
+    The hem as low as the coat's faces reach, not only their corners (0.3.29): a long face over a way round with no
+    corner of its own low down left the hem there high (the masculine coat's by 3.7 cm at its back, beside the vent,
+    and by 19 cm at the front where its two sides meet; the feminine's by up to 8 cm), and a lower body came out from
+    under it there while the coat still covered it: tabs of the TENNIS SKIRT through the coat's hem, the KILT at the
+    front of the waist. The lowest a face reaches each way round is on its edges (a point every EDGE_STEP along
+    them). (The inner radius from the corners still: from points over the faces it found the shirt under the jacket at
+    the waist, 4 cm further in, and would pinch every lower body in under the jacket's front)"""
     _, V, I, S, chan = read('av_top_%d_%s' % (SUIT, bk))
-    idx = np.unique(np.concatenate([I[f:f + c] for f, c, m in S if chan[m] != SKIN]))
-    P = V['p'][idx].astype(float)
+    tris = np.concatenate([I[f:f + c] for f, c, m in S if chan[m] != SKIN]).reshape(-1, 3)
+    P = V['p'][np.unique(tris)].astype(float)
     W = read('av_wfade_%s' % bk)[1]['p'].astype(float)
     cx, cz = float(W[:, 0].mean()), float(W[:, 2].mean())
-    a = ((np.arctan2(P[:, 0] - cx, P[:, 2] - cz) / (2 * math.pi) + 0.5) * NA).astype(int) % NA
+
+    def way_round(X):
+        return ((np.arctan2(X[:, 0] - cx, X[:, 2] - cz) / (2 * math.pi) + 0.5) * NA).astype(int) % NA
+
+    a = way_round(P)
     r = np.hypot(P[:, 0] - cx, P[:, 2] - cz)
     y0 = -0.70
     ny = int(round(0.45 / DY))
     inner = np.full((NA, ny), np.nan)
-    hem = np.full(NA, np.nan)
     for k in range(NA):
         sel = a == k
-        if sel.any():
-            hem[k] = P[sel, 1].min()
         for j in range(ny):
             s = sel & (P[:, 1] >= y0 + j * DY) & (P[:, 1] < y0 + (j + 1) * DY)
             if s.any():
                 inner[k, j] = r[s].min()
+    ends = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    A, B = V['p'][ends[:, 0]].astype(float), V['p'][ends[:, 1]].astype(float)
+    steps = np.maximum(1, np.ceil(np.linalg.norm(B - A, axis=1) / EDGE_STEP).astype(int))
+    edge = np.repeat(np.arange(len(ends)), steps + 1)
+    t = (np.arange(len(edge)) - np.repeat(np.cumsum(steps + 1) - (steps + 1), steps + 1)) / steps[edge]
+    E = A[edge] + (B - A)[edge] * t[:, None]
+    hem = np.full(NA, np.nan)
+    np.fmin.at(hem, way_round(E), E[:, 1])
     # (empty cells from their neighbours round the way, then up and down)
     for _ in range(NA):
         if not np.isnan(inner).any():
@@ -140,31 +161,41 @@ def without_skirt(bk):
         SUIT, bk, len(keep), len(S), len(used), len(tris) // 3))
 
 
+def tuck(V, inner, hem, cx, cz, y0, swung):
+    """a lower body's points (V, changed here) kept inside the coat (coat()'s table), out from under its hem below; a
+    swinging skirt's swing none under the coat. Which points moved, and by how far"""
+    P = V['p'].astype(float)
+    a = ((np.arctan2(P[:, 0] - cx, P[:, 2] - cz) / (2 * math.pi) + 0.5) * NA).astype(int) % NA
+    r = np.hypot(P[:, 0] - cx, P[:, 2] - cz)
+    lim = limit(inner, hem, y0, a, P[:, 1])
+    out = r > lim
+    k = np.where(out, lim / np.maximum(r, 1e-6), 1.0)
+    V['p'][:, 0] = (cx + (P[:, 0] - cx) * k).astype(np.float32)
+    V['p'][:, 2] = (cz + (P[:, 2] - cz) * k).astype(np.float32)
+    if swung:   # (no swing under the coat; its own again BAND below the hem)
+        w = smooth((hem[a] - P[:, 1]) / BAND)
+        V['u1'][:, 0] = (V['u1'][:, 0] * w).astype(np.float32)
+        V['u1'][out, 1] = 0.0   # (tucked in: no room kept from the body)
+    return out, np.where(out, r - lim, 0.0)
+
+
 def main():
     for bk in 'mf':
         without_skirt(bk)
         inner, hem, cx, cz, y0 = coat(bk)
         for low in range(1, 7):
+            if low == TENNIS:
+                continue   # (tools/build_tennis_skirt.py: this fit, on the full skirt before it's made lighter)
             src, dst = 'av_bottom_%d_%s' % (low, bk), 'av_sbottom_%d_%d_%s' % (SUIT, low, bk)
             d, V, I, S, chan = read(src)
-            P = V['p'].astype(float)
-            a = ((np.arctan2(P[:, 0] - cx, P[:, 2] - cz) / (2 * math.pi) + 0.5) * NA).astype(int) % NA
-            r = np.hypot(P[:, 0] - cx, P[:, 2] - cz)
-            lim = limit(inner, hem, y0, a, P[:, 1])
-            out = r > lim
-            k = np.where(out, lim / np.maximum(r, 1e-6), 1.0)
-            V['p'][:, 0] = (cx + (P[:, 0] - cx) * k).astype(np.float32)
-            V['p'][:, 2] = (cz + (P[:, 2] - cz) * k).astype(np.float32)
             swung = os.path.exists(os.path.join(ASSETS, src + '.swish'))
-            if swung:   # (no swing under the coat; its own again BAND below the hem)
-                w = smooth((hem[a] - P[:, 1]) / BAND)
-                V['u1'][:, 0] = (V['u1'][:, 0] * w).astype(np.float32)
-                V['u1'][out, 1] = 0.0   # (tucked in: no room kept from the body)
+            out, by = tuck(V, inner, hem, cx, cz, y0, swung)
+            if swung:
                 shutil.copyfile(os.path.join(ASSETS, src + '.swish'), os.path.join(ASSETS, dst + '.swish'))
             d[24:24 + len(V) * 52] = V.tobytes()
             open(os.path.join(ASSETS, dst + '.mdl'), 'wb').write(bytes(d))
             print('%-20s %5d of %5d points kept inside the coat (by up to %.1f cm)%s' % (
-                dst, int(out.sum()), len(V), float(np.max(np.where(out, r - lim, 0.0))) * 100, ', its swing' if swung else ''))
+                dst, int(out.sum()), len(V), float(by.max()) * 100, ', its swing' if swung else ''))
 
 
 if __name__ == '__main__':

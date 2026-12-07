@@ -97,7 +97,8 @@ Submit for Review until the public launch (ROADMAP 4c).
 - **Comfort:** Moderate (play is stationary; the optional spectator mode flies smoothly with the thumbsticks)
 - **Supported controllers / input:** Touch controllers (no hand tracking yet)
   (0.3.27 plays with hands too, and 0.3.28 reads the fingers round the controllers: for the owner, whether the
-  dashboard's input field should now say Touch controllers and hand tracking)
+  dashboard's input field should now say Touch controllers and hand tracking; 0.3.29 plays whole matches with bare
+  hands, HANDS: GRAB as standard)
 - **Internet:** Not required (the dashboard offers only Required or Not required, 2026-11-08; the bots, TRAINING and home Wi-Fi play work offline, and the description says online play needs a connection)
 - **Subscription:** No
 - **Purchase-blocked devices:** Quest (Quest 1) blocked
@@ -231,9 +232,16 @@ and wording, which Meta changes from time to time:
   positions round the controller, used frame by frame on the headset to draw the player's own hands. Not stored, not
   in replays or clips, not sent (others see the hands posed from the trigger and grip). If the dashboard asks whether
   the app uses hand tracking or body data: yes, on the device only; not collected, not shared.
+  From 0.3.29, bare hands: a hand without its controller plays. Each frame its joints become what a controller would
+  give (the palm's place and facing, closed or pinched), sent to the other players in the match and kept in REPLAYS
+  and clips the way a controller's position and trigger are (the server only passes it on); on PUSH TO TALK the
+  joints also see one finger held out (POINT TO TALK). The joints themselves are still not stored, not in replays or
+  clips, not sent. If asked: yes, hand tracking is used; the joints stay on the device; a bare hand's place and grip
+  are game input, sent as a controller's are.
 - **Network:** IP addresses are processed to connect players and are kept only inside reports and the ban list.
-- **Not collected:** name, email, location, contacts, photos, payment, health, fitness or body data; passthrough
-  camera images, room depth and hand tracking stay on the headset.
+- **Not collected:** name, email, location, contacts, photos, payment, health, fitness or body data (EFFORT's
+  estimates, from 0.3.29, stay on the headset and are never sent); passthrough camera images, room depth and the
+  finger joints from hand tracking stay on the headset.
 - **Purpose:** app functionality (online play, statistics shown in the game), safety (reports, bans, abuse checks).
   **Not** advertising, analytics or sale; nothing is shared with third parties.
 - **Deletion:** in the app (MY STATS > DELETE MY STATS) and by email (vrsportsfan@gmail.com).

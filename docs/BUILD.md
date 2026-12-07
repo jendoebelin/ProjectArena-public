@@ -37,7 +37,10 @@ statistics through a local relay), `python server/test_relay.py`, `python server
 ## Art
 
 `python tools/build_open_assets.py` regenerates `app/assets_open` with Blender 4.x / 5.x (the avatar bodies need the
-MPFB2 add-on). `tools/export_glb.py` and `tools/import_glb.py` convert between game models and .glb;
+MPFB2 add-on). `tools\make_lods.bat` writes the avatars' meshes for players far away (`.lod`, by `tools/make_lods.cpp`;
+elsewhere: `c++ -std=c++17 -O2 tools/make_lods.cpp -o build/tools/make_lods`). `python tools/build_tennis_skirt.py`
+makes the tennis skirt from its source with that tool, after `tools/line_tuxedo.py` (the tuxedo's lining: the tuxedo's
+own skirt is fitted inside it). `tools/export_glb.py` and `tools/import_glb.py` convert between game models and .glb;
 `tools/gen_catalog.py` builds the asset catalog with downloads. `tools/gen_flags.py` writes the country table
 (`app/src/nations.inc`) and the flag textures: its list is append-only (a country's position is the number sent over
 the network).

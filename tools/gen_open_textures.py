@@ -156,18 +156,6 @@ def sky():
     save('sky', base, alpha=np.ones((h, w)))
 
 
-def pulse():
-    """Energy pulse travelling along a neon tube: soft across (u), a bright head with a fading tail along (v)."""
-    w, h = 64, 256
-    u, v = grid(w, h)
-    across = np.exp(-((u - 0.5) / 0.16) ** 2)
-    f = np.mod(v, 1.0)
-    head = np.exp(-((f - 0.9) / 0.012) ** 2)
-    tail = np.where(f < 0.9, np.exp(-(0.9 - f) * 9.0), 0.0)
-    a = across * np.clip(head + 0.55 * tail, 0, 1)
-    save('pulse', np.dstack([a] * 3))
-
-
 def twinkle():
     """Crowd lights: brightness varies along u (each light samples one u; the app scrolls u over time)."""
     w, h = 1024, 32
@@ -343,7 +331,7 @@ def patterns():
 
 def trace_pulse():
     """CIRCUIT RUNNER traces: a faint steady glow along the whole trace, and a pulse with a long tail (the game scrolls
-    v). Wider across than pulse() (the strips are only 6 mm wide)."""
+    v). Wide across (the strips are only 6 mm wide)."""
     w, h = 32, 256
     u, v = grid(w, h)
     across = np.exp(-((u - 0.5) / 0.34) ** 2)
@@ -376,7 +364,6 @@ def main():
     slats()
     sky()
     twinkle()
-    pulse()
     trace_pulse()
     pipe_pulse()
     veins()

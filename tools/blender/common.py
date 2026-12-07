@@ -263,9 +263,8 @@ def make_material(name):
 
 
 # ---------------------------------------------------------------- lightmap bake
-def lightmap_bake(obj, size=2048, samples=256, margin=8):
-    """Smart-project lightmap UVs ('LM') and bake diffuse direct + indirect + colour into a float image.
-    Returns an HxWx3 float array (row 0 = top, matching the exported uv1 with v flipped)."""
+def cycles_lighting(samples):
+    """Shared world, path depth and device for arena light maps and specular capture."""
     scn = bpy.context.scene
     scn.render.engine = 'CYCLES'
     scn.cycles.device = 'CPU'
@@ -280,6 +279,12 @@ def lightmap_bake(obj, size=2048, samples=256, margin=8):
     if bg:
         bg.inputs['Color'].default_value = (0.004, 0.006, 0.012, 1)
         bg.inputs['Strength'].default_value = 1.0
+
+
+def lightmap_bake(obj, size=2048, samples=256, margin=8):
+    """Smart-project lightmap UVs ('LM') and bake diffuse direct + indirect + colour into a float image.
+    Returns an HxWx3 float array (row 0 = top, matching the exported uv1 with v flipped)."""
+    cycles_lighting(samples)
     me = obj.data
     lm = me.uv_layers.new(name='LM')
     me.uv_layers.active = lm

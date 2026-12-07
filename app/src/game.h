@@ -170,6 +170,11 @@ struct Tunables {
     // plan, docs/PLAN_HANDS.md: the cameras' depth is less exact than a controller's; owner and a player, 2026-11-15:
     // a ball coming back is hard to catch unless the fist is already made)
     float handsReach = 1.25f;
+    // HANDS, RELEASE: SWING (0.3.29, its player's own choice; FINGERS, the standard, as ever): a bare hand let go as its
+    // swing peaks has its throw measured over this, not throwVelocityWindow: the hand's speed as it lets go, as a
+    // controller's trigger gives it at the swing's fastest (MOJO's throw log, 2026-12-05: a controller's measure 90% of
+    // the swing's fastest; over 0.15 s a bare hand let go that early would read its swing's slow start)
+    float swingThrowWindow = 0.08f;
     // Launch speed
     //   t = clamp((hand - minInputSpeed) / (maxInputSpeed - minInputSpeed), 0, 1)
     //   speed = lerp(minProjectileThrownSpeed, maxProjectileThrownSpeed + strikes * SpeedIncreasePerStrike, t)
@@ -188,6 +193,9 @@ struct Tunables {
     // (0.3.20 is also the Meta competition build, frozen on 11-15 with the FOUL LINE but without THE REACH ROUND THE
     // FIST, KNUCKLES ON THE FIST and ROOMS AND THEIR OPTIONS: those are 0.3.21, so a judge's game plays them as before)
     static constexpr int kVerStrikeSpeed = 3019, kVerFoulLine = 3020, kVerReach = 3021, kVerKnuckle = 3021, kVerAll = 1 << 30;
+    // BARE HANDS (0.3.29): the hands rules (recatchDelay, handsReach, PlayerState::onHands) for a player on bare hands
+    static constexpr int kVerHands = 3029;
+    bool handsRulesNow() const { return matchVersion >= kVerHands; }
     int matchVersion = kVerAll;   // (offline, and every guest: all; guests get the host's rules as they play)
     int strikeSpeedNow() const { return matchVersion >= kVerStrikeSpeed ? std::max(0, std::min(2, strikeSpeed)) : 0; }
     int foulShiftNow() const { return matchVersion >= kVerFoulLine ? std::max(-2, std::min(2, foulShift)) : 0; }
@@ -308,6 +316,24 @@ struct Tunables {
     bool maxPunchNow() const { return fullPunchNow() && knuckleReturns == 3 && matchVersion >= kVerEffortSteps; }
     float throwEffortNow() const { return firmThrowNow() ? firmThrowEffort : fullEffort; }
     float punchEffortNow() const { return maxPunchNow() ? maxPunchEffort : fullEffort; }
+    // THE PICKUP (0.3.29; the owner, 2026-12-07, on MOJO: "the ball is getting picked up by the tractor beam too far
+    // from the ball"; the trigger held, walking up to it, it came 49 to 53 cm off the spawner into her palm). Until
+    // 0.3.28 a ball came off the spawner within the catch's reach (catchHalfHeight and the ball's radius round the
+    // catcher, 22 cm in front of the hand, and round the fist) or, a trigger press, within 25 cm of the launcher, 25 cm
+    // in front; and a held ball sits in the palm since 10-19 (holdOffset; before, 15 to 25 cm out in front), so it
+    // could jump about 55 cm. (The original's catcher reaches as far straight ahead, 57 cm, and less to the sides: a
+    // capsule 12.5 cm round and 50 cm long, along the line the hand points.) Now it comes off only within pickupClose
+    // and the ball's radius of where it will sit in the palm: 20 cm for a standard ball, the hands rules handsReach
+    // times that (25 cm), a press or the trigger held. She tried 25 cm on MOJO as a host option, BALL PICKUP: CLOSE
+    // (557e11a): "close is better, don't make that a choice just make it default", "it could be a little closer but
+    // not much more". A ball caught in flight is caught as ever ("so we can slap shot"); people's pickups only (a bot
+    // reaches for its ball as it always has). FAIR MATCHES: with an older version in the match, the old way. A guest
+    // has it from the host's feel byte (pickupOldWay); FIREBALL BLITZ sends none, so there a guest looks ahead the new
+    // way, and an older host's grab only shows a moment later
+    static constexpr int kVerPickup = 3029;
+    float pickupClose = 0.10f;
+    bool pickupOldWay = false;   // (a guest: its host takes balls off the spawner the old way)
+    bool pickupCloseNow() const { return matchVersion >= kVerPickup && !pickupOldWay; }
     // THE GUTTER (0.3.27; a player's note, the owner, 2026-11-24: "off in the areas we have sharp edges is just not how it
     // should be ... the highlighted area is a gutter, this has function in the game and makes some wild angles and
     // throws"): a curved cove along the room's long edges, where the floor and the ceiling meet the side walls (the
@@ -570,6 +596,12 @@ struct HandInput {
     bool tracked = false;
     float trigger = 0;
     float squeeze = 0;
+    // BARE HANDS (0.3.29): hand tracking stands in for this hand's controller (main.cpp readBareHands). Sent with
+    // tracked (Net): older builds read it as tracked; the host plays the hands rules for the player (stepFrame)
+    bool bare = false;
+    // RELEASE: SWING on this bare hand (its player's HAND SETTINGS): under the hands rules its throw is measured over
+    // Tunables::swingThrowWindow (Game::handVelocity). Sent with tracked too; a game without it reads it as bare
+    bool swing = false;
 };
 
 // Avatar look indices into the option tables in avatar.cpp. Travels with every input so the
@@ -697,7 +729,10 @@ struct HandState {
 
 struct PlayerState {
     PlayerInput in;
-    bool onHands = false;   // HANDS (0.3.27): this headset's own player, playing with hands (set by the app; never sent)
+    // HANDS (0.3.27): playing with hands, the hands rules (recatchDelay, handsReach). Set by the host for each player on
+    // bare hands (0.3.29, main.cpp stepFrame: the player's input says which hands are bare) and sent to the guests in
+    // STATE, so they look ahead as it plays; an older host sends none (none of them)
+    bool onHands = false;
     HandState hands[2];
     Ball ball;
     int score = 0;          // points (this round in Advanced)
@@ -880,6 +915,9 @@ public:
     std::vector<Vec3> aimAt[kMaxPlayers];
     Vec3 assistDir(int p, const Vec3& from, const Vec3& dir) const;
     Vec3 curveAssistSpin(int p, const Vec3& from, const Vec3& dir, float speed, const Vec3& spin) const;   // CURVE ASSIST (0.3.27)
+    // how far a ball thrown at vel with spin (capped at maxSpin) has bent off its line once dist metres on, the game's
+    // own flight with no surfaces (THE THROW LOG, 0.3.29: a throw's spin as its bend)
+    Vec3 bendOver(const Vec3& vel, Vec3 spin, float dist) const;
     // AIM OFF WALLS (0.3.27): the direction, within aimAssistDeg of the throw's own `raw`, whose flight passes nearest a
     // rival's chest; `straight` (today's AIM ASSIST turn) the first tried and kept on a tie
     Vec3 aimOffWallsDir(int p, const Vec3& from, const Vec3& raw, const Vec3& straight, float speed, const Vec3& spin) const;
@@ -977,11 +1015,24 @@ public:
     bool inReach(int p, int h, const Vec3& pos, float r) const {
         return length(catcherPoint(p, h) - pos) < r || (tun.fistReachNow() && length(fistPoint(p, h) - pos) < r);
     }
+    // THE PICKUP (0.3.29, Tunables::pickupClose): where a ball held in hand h sits (its palm), and how near it a ball
+    // comes off the spawner
+    Vec3 palmPoint(int p, int h) const { return handPose(p, h).transform(holdLocal(h)); }
+    float pickupReach(int p) const { return (tun.pickupClose + ballRadius(p)) * (pl[p].onHands ? tun.handsReach : 1.f); }
+    // a person's hand h takes p's ball off the spawner (a bot reaches for it its own way): a trigger press at the ball,
+    // or a swing through it with the trigger already held; from 0.3.29, either only near the palm (the old way with an
+    // older version in the match)
+    bool pickupInReach(int p, int h, const Vec3& pos, bool pressed, float trigger) const {
+        if (tun.pickupCloseNow()) return trigger > 0.5f && length(palmPoint(p, h) - pos) < pickupReach(p);
+        return (pressed && length(launcherPoint(p, h) - pos) < 0.25f * (pl[p].onHands ? tun.handsReach : 1.f)) ||
+               (trigger > 0.5f && inReach(p, h, pos, catchReach(p)));
+    }
     // p's own ball could be taken by hand h now, the trigger pulled (the game shows p it is in reach)
     bool ballInReach(int p, int h) const {
         const Ball& b = pl[p].ball;
         if (!pl[p].in.hand[h].tracked || b.state == BallState::Held || b.scored) return false;
         if (!grabbable(b) && b.state != BallState::Flying && b.state != BallState::Returning) return false;
+        if (grabbable(b) && tun.pickupCloseNow()) return length(palmPoint(p, h) - b.pos) < pickupReach(p);   // (0.3.29)
         return inReach(p, h, b.pos, tun.catchHalfHeight + ballRadius(p));
     }
     // CATCHES ONLINE (a player's report, 2026-11-10: returns hard to catch in someone else's room, not every time). A

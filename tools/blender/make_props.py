@@ -17,13 +17,15 @@ Run: blender -b --factory-startup -P tools/blender/make_props.py -- build/open_s
 """
 import math
 import os
+import re
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bmesh  # noqa: E402
 import bpy  # noqa: E402
 import numpy as np  # noqa: E402
-from mathutils import Matrix, Vector  # noqa: E402
+from mathutils import Euler, Matrix, Vector  # noqa: E402
 
 import common  # noqa: E402
 import ctlhand_spec  # noqa: E402
@@ -233,6 +235,40 @@ def _tube(b, mat, pts, r, segs=6, closed=False, up=None, smooth=True):
         for k in range(segs):
             tmp.faces.new((r0[k], r0[(k + 1) % segs], r1[(k + 1) % segs], r1[k]))
     b.add_bmesh(tmp, mat, smooth=smooth)
+
+
+# STRIKER's flutes (0.3.29): broad, low ridges, 4.5 mm wide and 1.3 mm high, fading into the back plate at both ends.
+# They were thin round tubes 1.2 mm across whose highlights, a pixel wide, popped as the head moved: from a before/after
+# of the tubes, 0.9 mm and 1.3 mm ridges, the owner, 2026-12-05: "stronger" (the popping on them 333 -> 89 pixels)
+FLUTE_W, FLUTE_H = 0.0045, 0.0013
+
+
+def _ridge(b, mat, pts, nrms, w, h, segs=10, sink=0.00005, fade=0.18):
+    """A low ridge along a polyline on a surface (its normal at each point in nrms): across it half a cosine, w wide
+    and h high, its edges a hair under the surface so it rises from it without a seam; along it, it fades into the
+    surface over its first and last 'fade' of its length (no open ends). Broad and low, its shine moves smoothly
+    across it: a thin round tube's narrow highlight pops from pixel to pixel as the head moves."""
+    pts = [Vector(q) for q in pts]
+    n = len(pts)
+    tmp = bmesh.new()
+    rows = []
+    for i, q in enumerate(pts):
+        t = (pts[min(i + 1, n - 1)] - pts[max(i - 1, 0)]).normalized()
+        nn = Vector(nrms[i])
+        nn = (nn - t * nn.dot(t)).normalized()
+        a = t.cross(nn)   # (across: a x t = nn, so the faces below face out)
+        s_ = i / (n - 1)
+        e = min(1.0, s_ / fade, (1.0 - s_) / fade)
+        e = e * e * (3 - 2 * e)
+        row = []
+        for k in range(segs + 1):
+            s = -1 + 2 * k / segs
+            row.append(tmp.verts.new(q + a * (w * 0.5 * s) + nn * (h * e * 0.5 * (1 + math.cos(math.pi * s)) - sink)))
+        rows.append(row)
+    for i in range(n - 1):
+        for k in range(segs):
+            tmp.faces.new((rows[i][k], rows[i][k + 1], rows[i + 1][k + 1], rows[i + 1][k]))
+    b.add_bmesh(tmp, mat, smooth=True)
 
 
 def ctlhand_finger(f):
@@ -487,14 +523,19 @@ def gauntlet(b_out, style, part='all', plate_mat=None, trim_mat=None):
     _slab(b, plate, outer, inner)
     _tube(b, trim, outer[0], edge * 1.2, segs=6)                      # rolled wrist edge
     um, uh = (ua + ub) / 2, (ub - ua) / 2
-    if style == 0:   # gothic fluting fanning out from the wrist
+    if style == 0:   # gothic fluting fanning out from the wrist: broad, low ridges (_ridge)
+        def on_plate(fn, uu):
+            return P(r_back(fn, (uu - um) / uh), f0 + (f1 - f0) * (fn + 1) / 2, uu)
         for un in (-0.55, 0.0, 0.55):
-            line = []
-            for i in range(9):
-                fn = -0.9 + 1.6 * i / 8
+            line, nrm = [], []
+            for i in range(17):
+                fn = -0.9 + 1.6 * i / 16
                 uu = um + uh * un * (0.55 + 0.45 * (fn + 1) / 2)
-                line.append(P(r_back(fn, (uu - um) / uh) + 0.0004, f0 + (f1 - f0) * (fn + 1) / 2, uu))
-            _tube(b, plate, line, 0.0012, segs=6)
+                nv = (on_plate(fn + 0.01, uu) - on_plate(fn - 0.01, uu)).cross(on_plate(fn, uu + 0.0005) -
+                                                                              on_plate(fn, uu - 0.0005))
+                line.append(on_plate(fn, uu))
+                nrm.append(nv if nv.dot(R) > 0 else -nv)
+            _ridge(b, plate, line, nrm, FLUTE_W, FLUTE_H)
     elif style == 1:   # a raised central ridge and rivets
         _tube(b, plate, [P(r_back(fn, 0) + 0.0006, f0 + (f1 - f0) * (fn + 1) / 2, um) for fn in np.linspace(-0.92, 0.7, 9)],
               0.0022, segs=6)
@@ -854,19 +895,132 @@ def _hb(v):
 
 
 class _JointParts:
-    """One Builder per joint: what rides it."""
+    """One Builder per joint: what rides it; or per (joint, piece): a piece of its own on that joint."""
 
     def __init__(self, name):
         self.name, self.parts = name, {}
 
-    def __getitem__(self, j):
-        if j not in self.parts:
-            self.parts[j] = common.Builder('%s_j%02d' % (self.name, j))
-        return self.parts[j]
+    def __getitem__(self, key):
+        if key not in self.parts:
+            j, piece = key if isinstance(key, tuple) else (key, '')
+            self.parts[key] = common.Builder('%s_j%02d%s' % (self.name, j, '_' + piece if piece else ''))
+        return self.parts[key]
+
+
+def _joint_key(key):   # (a joint's pieces in order: its own first, then its pieces apart by name)
+    return key if isinstance(key, tuple) else (key, '')
 
 
 def _frame_of(x, y, z):
     return Matrix((x, y, z)).transposed()
+
+
+def _skin_idx():
+    """THE LIVE HAND's skin triangles (live_hand_spec.POS's vertices), n x 3."""
+    b = open(os.path.join(live_hand_spec.ASSETS, 'hand_live_right.mdl'), 'rb').read()
+    nv, ni = struct.unpack_from('<2I', b, 8)
+    return np.frombuffer(b, '<u4', ni, 24 + nv * 44).reshape(-1, 3).astype(np.int64)
+
+
+def _skin_top(P, idx, Y, Z, r=0.006):
+    """The skin's height (x: the back of the hand) over each point (Y, Z), as live_hand_spec.back_x has it: the highest
+    of its triangles there, at the point and four round it r / 2 off; NaN where there are none. P: the skin's vertices
+    in the hand's space, idx its triangles."""
+    A = P[idx[:, 0]]
+    B, C = P[idx[:, 1]] - A, P[idx[:, 2]] - A
+    det = B[:, 1] * C[:, 2] - B[:, 2] * C[:, 1]
+    keep = np.abs(det) > 1e-12   # (edge-on in y-z: never the top)
+    A, B, C, det = A[keep], B[keep], C[keep], det[keep]
+    Q = np.stack([np.ravel(Y), np.ravel(Z)], 1)
+    out = np.full(len(Q), -np.inf)
+    for dy, dz in ((0, 0), (r / 2, 0), (-r / 2, 0), (0, r / 2), (0, -r / 2)):
+        for s in range(0, len(Q), 256):
+            p = (Q[s:s + 256] + (dy, dz))[:, None, :] - A[None, :, 1:]
+            u = (p[..., 0] * C[:, 2] - p[..., 1] * C[:, 1]) / det
+            v = (B[:, 1] * p[..., 1] - B[:, 2] * p[..., 0]) / det
+            x = np.where((u >= 0) & (v >= 0) & (u + v <= 1), A[:, 0] + u * B[:, 0] + v * C[:, 0], -np.inf)
+            out[s:s + 256] = np.maximum(out[s:s + 256], x.max(1))
+    out[~np.isfinite(out)] = np.nan
+    return out.reshape(np.shape(Y))
+
+
+def _box3(G):
+    P = np.pad(G, 1, mode='edge')
+    return sum(P[1 + di:1 + di + G.shape[0], 1 + dj:1 + dj + G.shape[1]] for di in (-1, 0, 1) for dj in (-1, 0, 1)) / 9.0
+
+
+def _grid_smooth(G):
+    """live_hand_spec.back_grid's finish: holes filled from their neighbours, then smoothed (3 x 3, twice)."""
+    G = G.copy()
+    while np.isnan(G).any():
+        F = G.copy()
+        for i, j in zip(*np.nonzero(np.isnan(G))):
+            nb = G[max(i - 1, 0):i + 2, max(j - 1, 0):j + 2]
+            if (~np.isnan(nb)).any():
+                F[i, j] = np.nanmax(nb)
+        G = F
+    for _ in range(2):
+        G = _box3(G)
+    return G
+
+
+def _turn(axis, deg, about):
+    """A turn of deg degrees about the line through `about` along `axis` (4 x 4, the hand's space)."""
+    axis = np.asarray(axis, dtype=np.float64) / np.linalg.norm(axis)
+    t = math.radians(deg)
+    K_ = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    R = np.eye(3) + math.sin(t) * K_ + (1 - math.cos(t)) * K_ @ K_
+    M = np.eye(4)
+    M[:3, :3] = R
+    M[:3, 3] = about - R @ about
+    return M
+
+
+def _finger_bend(f):
+    """How far finger f (its metacarpal joint) is bent at its knuckle round the controller, degrees."""
+    S = live_hand_spec
+    return math.degrees(math.acos(float(np.clip(S.axis(f + 1, 2) @ S.axis(f, 2), -1.0, 1.0))))
+
+
+def _finger_open(f, deg):
+    """Finger f opened deg degrees about its knuckle (its proximal joint's X), the way that straightens it: the turn
+    of its proximal joint and every joint past it, in the hand's space."""
+    S = live_hand_spec
+    ax, kn = S.axis(f + 1, 0), S.at(f + 1)
+    pd, md = -S.axis(f + 1, 2), -S.axis(f, 2)
+    sg = 1 if (_turn(ax, 5, kn)[:3, :3] @ pd) @ md > pd @ md else -1
+    return _turn(ax, sg * deg, kn)
+
+
+def _opened_skin(turns):
+    """The skin (the hand's space) with fingers opened: turns {a finger's metacarpal joint: its turn, _finger_open}."""
+    S = live_hand_spec
+    J = S._REF.copy()
+    Ti = np.linalg.inv(S._T)
+    for f, M in turns.items():
+        for j in range(f + 1, f + 5):
+            J[j] = Ti @ M @ S._T @ S._REF[j]
+    return S.posed_skin('right', J) @ S._T[:3, :3].T + S._T[:3, 3]
+
+
+def _hand_pts(builders, sub=3):
+    """The builders' surfaces as points in the hand's space: every face sampled (fanned from its middle, each
+    triangle at sub steps a side)."""
+    out = []
+    for bld in builders:
+        for bm in bld.bms.values():
+            for fc in bm.faces:
+                c = fc.calc_center_median()
+                vs = [v.co for v in fc.verts]
+                for k in range(len(vs)):
+                    a_, b_ = vs[k], vs[(k + 1) % len(vs)]
+                    for i in range(sub + 1):
+                        for j in range(sub + 1 - i):
+                            out.append(tuple(c + (a_ - c) * (i / sub) + (b_ - c) * (j / sub)))
+    if not out:
+        return np.zeros((0, 3))
+    P = np.array(out)
+    return np.stack([P[:, 0], P[:, 2], -P[:, 1]], 1)
 
 
 def live_gauntlet(style):
@@ -895,7 +1049,9 @@ def live_gauntlet(style):
                 j = ch[i]
                 a_, c_ = JP[j], JP[ch[i + 1]]
                 rr = rds[i] + lift
-                spans = (((0.06, 0.40), (0.34, 0.68), (0.62, 1.02)), ((0.02, 0.54), (0.47, 1.02)), ((0.02, 1.0),))[i]
+                # (the first scale begins clear of the knuckle band: from 6% of the bone it rose into the band's edge as
+                # the finger straightened; the owner, 2026-12-04: "overlapping the finger red piece when it's moving upwards")
+                spans = (((0.16, 0.44), (0.38, 0.70), (0.64, 1.02)), ((0.02, 0.54), (0.47, 1.02)), ((0.02, 1.0),))[i]
                 for t0, t1 in spans:
                     pt = ({0: 0.0065, 5: 0.0075}.get(style, 0.0)) if i == 2 else 0.0
                     _lame(jp[j], plate, a_ + (c_ - a_) * t0, a_ + (c_ - a_) * t1, rr + 0.0017, math.radians(150), t_pl,
@@ -918,65 +1074,9 @@ def live_gauntlet(style):
                 for c in ch[1:3]:
                     jp[c].sphere(glow, tuple(JP[c] + JY[c] * (S.dorsal(c, c + 1) + 0.0042)), 0.0024, segs=8, rings=5)
 
-        # ---- the knuckle plate across the four knuckles, on the middle metacarpal (HB): round the knuckles' line, from a
-        # little toward the wrist to a little past the top of each knuckle (the curled fingers turn down under its edge)
-        mcp = [JP[m + 1] for m in S.FINGERS]
-        rk = [S.back_x(S.at(m + 1)[1], S.at(m + 1)[2]) - S.at(m + 1)[0] + 0.0035 for m in S.FINGERS]
-        ups = [JY[m] for m in S.FINGERS]
-        dists = [-JZ[m] for m in S.FINGERS]   # (along the metacarpals: the same however far the fingers close)
-        knots = [mcp[0] + (mcp[0] - mcp[1]) * 0.45] + mcp + [mcp[3] + (mcp[3] - mcp[2]) * 0.45]
-        kr = [rk[0]] + rk + [rk[3]]
-        ku = [ups[0]] + ups + [ups[3]]
-        kd = [dists[0]] + dists + [dists[3]]
-        line, lr, lu, ld = [], [], [], []
-        for s in range(len(knots) - 1):
-            for k in range(4):
-                t = k / 4
-                p0, p1 = knots[max(s - 1, 0)], knots[s]
-                p2, p3 = knots[s + 1], knots[min(s + 2, len(knots) - 1)]
-                h = (-0.5 * t ** 3 + t ** 2 - 0.5 * t, 1.5 * t ** 3 - 2.5 * t ** 2 + 1, -1.5 * t ** 3 + 2 * t ** 2 + 0.5 * t,
-                     0.5 * t ** 3 - 0.5 * t ** 2)
-                line.append(p0 * h[0] + p1 * h[1] + p2 * h[2] + p3 * h[3])
-                lr.append(kr[s] + (kr[s + 1] - kr[s]) * t)
-                lu.append(ku[s].lerp(ku[s + 1], t))
-                ld.append(kd[s].lerp(kd[s + 1], t))
-        line.append(knots[-1]); lr.append(kr[-1]); lu.append(ku[-1]); ld.append(kd[-1])
-        a0, a1 = math.radians(-28), math.radians({1: 44, 4: 44}.get(style, 38))
-        n_arc = 6
-        outer, inner, mids = [], [], []
-        for i, q in enumerate(line):
-            t = (line[min(i + 1, len(line) - 1)] - line[max(i - 1, 0)]).normalized()
-            up = (lu[i] - t * lu[i].dot(t)).normalized()
-            fw = (ld[i] - t * ld[i].dot(t) - up * ld[i].dot(up)).normalized()
-            bulge = 0.0025 * math.sin(math.pi * i / (len(line) - 1))
-            ro, ri = [], []
-            for jj in range(n_arc + 1):
-                ang = a0 + (a1 - a0) * jj / n_arc
-                d = up * math.cos(ang) + fw * math.sin(ang)
-                ro.append(q + d * (lr[i] + bulge + t_pl * 1.4))
-                ri.append(q + d * (lr[i] + bulge))
-            outer.append(ro)
-            inner.append(ri)
-            mids.append((q, up, fw, lr[i] + bulge + t_pl * 1.4))
-        _slab(jp[HB], plate, outer, inner)
-        for col in (0, -1):   # rolled edges
-            _tube(jp[HB], trim, [row[col] for row in outer], edge, segs=6)
-        if style in (2, 5):
-            _tube(jp[HB], glow, [row[n_arc // 2] + (row[n_arc // 2] - mids[i][0]).normalized() * 0.0006
-                               for i, row in enumerate(outer)], 0.0008, segs=4)
-        for f in range(4):   # each knuckle's spike or stud, on the top of the plate over it
-            q, up, fw, r_ = mids[4 * (f + 1)]
-            d = (up * math.cos(math.radians(14)) + fw * math.sin(math.radians(14))).normalized()
-            if style == 0:
-                _spike(jp[HB], trim, q + d * (r_ - 0.0005), d, 0.0042, 0.0075)
-            elif style == 1:
-                _spike(jp[HB], trim, q + d * (r_ - 0.0005), d, 0.0060, 0.0130)
-            elif style == 4:
-                jp[HB].sphere(trim, tuple(q + d * (r_ + 0.0005)), 0.0032, segs=8, rings=5)
-
-        # ---- the plate over the back of the hand, from the wrist to under the knuckle plate, on HB too
+        # ---- the back of the hand's height (the knuckle plate and the back plate both sit on it)
         ys = np.arange(-0.050, 0.0701, 0.0025)
-        zs = np.arange(-0.035, 0.0651, 0.0025)
+        zs = np.arange(-0.045, 0.0651, 0.0025)   # (from 4.5 cm toward the thumb: the plates moved over that way)
         G = S.back_grid(ys, zs)
 
         def bx(y, z):   # the back of the hand's height, bilinear
@@ -986,20 +1086,117 @@ def live_gauntlet(style):
             u, v = fi - i0, fj - j0
             return (G[i0, j0] * (1 - u) * (1 - v) + G[i0 + 1, j0] * u * (1 - v) + G[i0, j0 + 1] * (1 - u) * v +
                     G[i0 + 1, j0 + 1] * u * v)
-        mz = [S.at(m + 1)[2] for m in S.FINGERS]
-        my = [S.at(m + 1)[1] for m in S.FINGERS]
+
+        # ---- the knuckles as the two plates have them: slid a little toward the wrist along the back of the hand, the
+        # middle metacarpal (HB) (the owner, 2026-12-04: "if i had to make one critique it would be to shift it down
+        # toward the wrist slightly but it's centered correctly")
+        TO_WRIST = 0.004
+        slide_h = S.axis(HB, 2) * TO_WRIST
+        KN = [S.at(m + 1) + slide_h for m in S.FINGERS]   # (the hand's space: the index's, middle's, ring's, little's)
+
+        # ---- the knuckle plate's line across the hand as seen from above, the band's: through the knuckles (slid), on
+        # past the index knuckle by 80% of a knuckle's spacing and a little past the ring knuckle: centred on the top
+        # of the hand, not on the knuckles (round the controller the knuckles lie a centimetre toward the little finger
+        # from the middle of the back of the hand, and from knuckle to knuckle the band had left the back of the hand
+        # bare by the thumb and hung over the side past the little finger; the owner, 2026-12-04: "see how much room
+        # the hand is bare compared to this piece hanging over the other side", "align them on top of the hand, the
+        # whole plate with the rectangle plate with the spikes"; past the ring knuckle the little finger curls down
+        # away under it)
+        PAST_INDEX, TO_LITTLE = 0.80, 0.20
+        kyz = [np.array(k[1:]) for k in KN]
+        # (on past the ring knuckle the way the line runs there, as far over toward the little's knuckle as the band
+        # went: run on toward the little's knuckle itself, the line had turned the plate's end toward the wrist, a hook
+        # in its edges)
+        knots = ([kyz[0] + (kyz[0] - kyz[1]) * PAST_INDEX] + kyz[:3] +
+                 [kyz[2] + (kyz[2] - kyz[1]) * (TO_LITTLE * (kyz[3][1] - kyz[2][1]) / (kyz[2][1] - kyz[1][1]))])
+        dense = []
+        for s in range(len(knots) - 1):
+            p0, p1 = knots[max(s - 1, 0)], knots[s]
+            p2, p3 = knots[s + 1], knots[min(s + 2, len(knots) - 1)]
+            for k in range(24):
+                t = k / 24
+                h = (-0.5 * t ** 3 + t ** 2 - 0.5 * t, 1.5 * t ** 3 - 2.5 * t ** 2 + 1, -1.5 * t ** 3 + 2 * t ** 2 + 0.5 * t,
+                     0.5 * t ** 3 - 0.5 * t ** 2)
+                dense.append(p0 * h[0] + p1 * h[1] + p2 * h[2] + p3 * h[3])
+        dense = np.array(dense + [knots[-1]])   # (y, z)
+        # (along the line s, from its index end; across it v, toward the wrist, square to it: the plate's ends square
+        # to the line as the band's were, its corner past the ring knuckle as far over. Square to the hand's length
+        # instead, its end there had stopped 7 mm short of the band's)
+        tg = np.gradient(dense, axis=0)
+        tg /= np.linalg.norm(tg, axis=1)[:, None]
+        ext = np.concatenate([dense[:1] - tg[:1] * 0.010, dense, dense[-1:] + tg[-1:] * 0.010])   # (run on straight
+        # past its ends: points past them still find their place along it)
+        tge = np.concatenate([tg[:1], tg, tg[-1:]])
+        sl = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(ext, axis=0), axis=1))] - 0.010
+        L = float(sl[-2])
+
+        def on_line(s):   # the line's point (y, z) at s, and its normal toward the wrist
+            s = np.asarray(s, dtype=np.float64)
+            p = np.stack([np.interp(s, sl, ext[:, 0]), np.interp(s, sl, ext[:, 1])], -1)
+            t = np.stack([np.interp(s, sl, tge[:, 0]), np.interp(s, sl, tge[:, 1])], -1)
+            t = t / np.linalg.norm(t, axis=-1, keepdims=True)
+            return p, np.stack([t[..., 1], -t[..., 0]], -1)
+        sA, sD = ext[:-1], np.diff(ext, axis=0)
+        sLL = (sD * sD).sum(1)
+        sN = np.stack([sD[:, 1], -sD[:, 0]], 1) / np.sqrt(sLL)[:, None]
+
+        def to_sv(y, z):   # points (y, z) to their (s, v)
+            Q = np.stack([np.ravel(y), np.ravel(z)], 1)
+            s_out, v_out = np.zeros(len(Q)), np.zeros(len(Q))
+            for c in range(0, len(Q), 1024):
+                q = Q[c:c + 1024, None, :] - sA[None]
+                t = np.clip((q * sD[None]).sum(2) / sLL[None], 0.0, 1.0)
+                r = q - t[..., None] * sD[None]
+                k = (r * r).sum(2).argmin(1)
+                ix = np.arange(len(k))
+                s_out[c:c + 1024] = sl[k] + t[ix, k] * np.sqrt(sLL[k])
+                v_out[c:c + 1024] = (r[ix, k] * sN[k]).sum(1)
+            return s_out, v_out
+        # ---- the back of the hand's height as the fingers open (GK), from round the controller to straight and a
+        # little past: the skin over the knuckles rises as they open, and the two plates on the middle metacarpal stay
+        # where they are
+        EXTRA = 5.0
+        bend = {f: _finger_bend(f) for f in S.FINGERS}
+        sk_idx = _skin_idx()
+        YY, ZZ = np.meshgrid(ys, zs, indexing='ij')
+        raw = _skin_top(S.POS, sk_idx, YY, ZZ)
+        near = ((YY > float(dense[:, 0].min()) - 0.016) & (YY < float(dense[:, 0].max()) + 0.016) &
+                (ZZ > float(dense[:, 1].min()) - 0.012) & (ZZ < float(dense[:, 1].max()) + 0.012))
+        for a_ in np.linspace(0.1, 1.0, 10):
+            P_ = _opened_skin({f: _finger_open(f, a_ * (bend[f] + EXTRA)) for f in S.FINGERS})
+            raw[near] = np.fmax(raw[near], _skin_top(P_, sk_idx, YY[near], ZZ[near]))
+        GK = _grid_smooth(raw)
+
+        def bil(G, y, z):   # a grid over (ys, zs) at (y, z), bilinear
+            fi = np.clip((np.asarray(y, dtype=np.float64) - ys[0]) / 0.0025, 0, len(ys) - 1.001)
+            fj = np.clip((np.asarray(z, dtype=np.float64) - zs[0]) / 0.0025, 0, len(zs) - 1.001)
+            i0, j0 = fi.astype(int), fj.astype(int)
+            u, v = fi - i0, fj - j0
+            return (G[i0, j0] * (1 - u) * (1 - v) + G[i0 + 1, j0] * u * (1 - v) + G[i0, j0 + 1] * (1 - u) * v +
+                    G[i0 + 1, j0 + 1] * u * v)
+
+        # ---- the plate over the back of the hand, from the wrist to under the knuckle plate, on HB too: a piece of
+        # its own, apart from the knuckle plate, it and all on it (the owner, 2026-12-04, in Blender: "the knuckle plate
+        # and back plate are one object not two, please separate")
+        BACK = (HB, 'back')
+        mz = [k[2] for k in KN]   # (the knuckles as the knuckle plate has them: slid)
+        my = [k[1] for k in KN]
 
         def knuckle_y(z):   # where the knuckle plate begins over z (its wrist edge), the back plate tucked under it
             return float(np.interp(z, mz, my)) + 0.006
         y_w = S.at(1)[1] - 0.010
-        KNUCKLE_EASE, KNUCKLE_SINK = 0.55, 0.6
+        KNUCKLE_EASE, KNUCKLE_SINK = 0.55, 0.75   # (at its knuckle end, under the knuckle plate, a quarter as thick as
+        # elsewhere: at 40% the knuckle plate over it stood higher)
         nf, nu_ = 8, 9
         dome = 0.0016 if heavy else 0.0010
 
         def back_pt(fn, un, lift_=0.0):   # fn -1 the wrist .. 1 the knuckles; un -1 the thumb's side .. 1 the little's
             s = (fn + 1) / 2
-            zl = -0.010 + (-0.019 + 0.010) * s
-            zh = 0.040 + (0.049 - 0.040) * s
+            # (its sides centred on the top of the hand with the knuckle plate: it had been 1.5 cm from the edge of the
+            # back of the hand on the thumb's side and over the edge on the little's; the owner, 2026-12-04, "align them
+            # on top of the hand, the whole plate with the rectangle plate with the spikes")
+            zl = -0.014 + (-0.030 + 0.014) * s
+            zh = 0.037 + (0.034 - 0.037) * s
             z = zl + (zh - zl) * (un + 1) / 2
             y = y_w + (knuckle_y(z) - y_w) * s
             # (toward the knuckles it eases down under the knuckle plate, its dome gone: seen from the wrist, as you see
@@ -1007,8 +1204,21 @@ def live_gauntlet(style):
             # together; "the gauntlets look like they are melted", the owner, 2026-12-03, her headset screenshot)
             e = min(max((s - KNUCKLE_EASE) / (1 - KNUCKLE_EASE), 0.0), 1.0)
             e = e * e * (3 - 2 * e)
-            x = bx(y, z) + 0.0025 + dome * (1 - un * un) * (1 - e) + lift_ * (1 - e * KNUCKLE_SINK)
-            return _hb((x, y, z))
+            x = bx(y, z) + 0.0025 + dome * (1 - un * un) * (1 - e)
+            # (toward its knuckle end it comes down near the hand, from 28 mm before its end to 6 mm before it, to 1 mm
+            # over the back of the hand as the fingers open (GK) and 1.2 mm over it as it is, and on so under the
+            # knuckle plate: the knuckle plate over it lies near the hand, not stacked on it. Its last 6 mm had dived
+            # 2 mm, and the knuckle plate over it stood 4 to 7 mm off the hand; the owner, 2026-12-04: "it looks like
+            # it's on a padded surface, it shouldn't be that far upraised". Its fluting, ridges and lines along it in 16
+            # pieces, not 8: in 8 the ridge bent where it comes down)
+            g = min(max((0.028 - (y - knuckle_y(z))) / 0.022, 0.0), 1.0)
+            if g > 0.0:
+                g = g * g * (3 - 2 * g)
+                lo = float(bil(GK, y, z)) + 0.0010
+                sk_ = S.back_x(y, z, r=0.002)
+                lo = max(lo, (bx(y, z) if sk_ is None else sk_) + 0.0012)
+                x += (min(lo, x) - x) * g
+            return _hb((x + lift_ * (1 - e * KNUCKLE_SINK), y, z))
         outer, inner = [], []
         for i in range(nf + 1):
             fn = 2 * i / nf - 1
@@ -1019,34 +1229,46 @@ def live_gauntlet(style):
                 ri.append(back_pt(fn, un))
             outer.append(ro)
             inner.append(ri)
-        _slab(jp[HB], plate, outer, inner)
-        _tube(jp[HB], trim, outer[0], edge * 1.2, segs=6)   # rolled wrist edge
+        _slab(jp[BACK], plate, outer, inner)
+        back_top = outer   # (the knuckle plate lies over its knuckle end)
+        _tube(jp[BACK], trim, outer[0], edge * 1.2, segs=6)   # rolled wrist edge
 
         def on_back(fn, un, lift_=0.0):
             return back_pt(fn, un, t_pl * 1.3 + lift_)
-        if style == 0:   # gothic fluting fanning out from the wrist
+        if style == 0:   # gothic fluting fanning out from the wrist: broad, low ridges (_ridge)
             for un in (-0.55, 0.0, 0.55):
-                _tube(jp[HB], plate, [on_back(fn, un * (0.55 + 0.45 * (fn + 1) / 2), 0.0004) for fn in np.linspace(-0.9, 0.7, 9)],
-                      0.0012, segs=6)
+                line, nrm = [], []
+                for fn in np.linspace(-0.9, 0.7, 17):
+                    u = un * (0.55 + 0.45 * (fn + 1) / 2)
+                    q = Vector(on_back(fn, u))
+                    nv = (Vector(on_back(fn + 0.01, u)) - Vector(on_back(fn - 0.01, u))).cross(
+                        Vector(on_back(fn, u + 0.01)) - Vector(on_back(fn, u - 0.01)))
+                    out = Vector(on_back(fn, u, 0.001)) - q
+                    line.append(q)
+                    nrm.append(nv if nv.dot(out) > 0 else -nv)
+                _ridge(jp[BACK], plate, line, nrm, FLUTE_W, FLUTE_H)
         elif style == 1:   # a raised central ridge and rivets
-            _tube(jp[HB], plate, [on_back(fn, 0, 0.0006) for fn in np.linspace(-0.92, 0.7, 9)], 0.0022, segs=6)
+            _tube(jp[BACK], plate, [on_back(fn, 0, 0.0006) for fn in np.linspace(-0.92, 0.7, 17)], 0.0022, segs=6)
             for fn in (-0.75, 0.35):
                 for un in (-0.78, 0.78):
-                    jp[HB].sphere(trim, tuple(on_back(fn, un)), 0.0024, segs=8, rings=4)
+                    jp[BACK].sphere(trim, tuple(on_back(fn, un)), 0.0024, segs=8, rings=4)
         elif style == 2:   # glowing inlays
             for un in (-0.5, 0.5):
-                _tube(jp[HB], glow, [on_back(fn, un, 0.0003) for fn in np.linspace(-0.85, 0.6, 8)], 0.0007, segs=4)
+                _tube(jp[BACK], glow, [on_back(fn, un, 0.0003) for fn in np.linspace(-0.85, 0.6, 15)], 0.0007, segs=4)
         elif style == 4:   # two hydraulic pistons along the back, and a ridge
             for un in (-0.62, 0.62):
-                a_, c_ = on_back(-0.95, un, 0.0045), on_back(0.55, un, 0.0045)
-                _tube(jp[HB], 'gaunt_dark', [a_, a_ + (c_ - a_) * 0.55], 0.0036, segs=10)
-                _tube(jp[HB], trim, [a_ + (c_ - a_) * 0.5, c_], 0.0022, segs=8)
+                # (their knuckle ends stop short of the knuckle band: at 0.55 the end knob sat against the band's wrist edge,
+                # half under it; the owner, 2026-12-04: "what is this". 0.38 until the band slid 4 mm toward the wrist:
+                # the back plate under it shortened, a knob there moved only 2.8 mm and stood against the band's corner)
+                a_, c_ = on_back(-0.95, un, 0.0045), on_back(0.345, un, 0.0045)
+                _tube(jp[BACK], 'gaunt_dark', [a_, a_ + (c_ - a_) * 0.55], 0.0036, segs=10)
+                _tube(jp[BACK], trim, [a_ + (c_ - a_) * 0.5, c_], 0.0022, segs=8)
                 for t_ in (0.0, 0.5, 1.0):
-                    jp[HB].sphere(trim, tuple(a_ + (c_ - a_) * t_), 0.0042 if t_ != 0.5 else 0.0038, segs=10, rings=6)
-            _tube(jp[HB], plate, [on_back(fn, 0, 0.0008) for fn in np.linspace(-0.92, 0.7, 9)], 0.0024, segs=6)
+                    jp[BACK].sphere(trim, tuple(a_ + (c_ - a_) * t_), 0.0042 if t_ != 0.5 else 0.0038, segs=10, rings=6)
+            _tube(jp[BACK], plate, [on_back(fn, 0, 0.0008) for fn in np.linspace(-0.92, 0.7, 17)], 0.0024, segs=6)
         elif style == 5:   # glowing lines
             for un in (-0.45, 0.0, 0.45):
-                _tube(jp[HB], glow, [on_back(fn, un, 0.0003) for fn in np.linspace(-0.85, 0.6, 8)], 0.0007, segs=4)
+                _tube(jp[BACK], glow, [on_back(fn, un, 0.0003) for fn in np.linspace(-0.85, 0.6, 15)], 0.0007, segs=4)
         else:              # REGALIA: filigree scrolls and a faceted jewel in a gilt setting
             for s_ in (-1, 1):
                 curl = []
@@ -1055,8 +1277,8 @@ def live_gauntlet(style):
                     ang = 4.2 * t_
                     rr = 0.42 * (1 - 0.75 * t_)
                     curl.append(on_back(-0.15 + 0.55 * math.sin(ang) * rr, s_ * (0.18 + 0.55 * math.cos(ang) * rr * 0.9), 0.0005))
-                _tube(jp[HB], trim, curl, 0.0007, segs=4)
-                _tube(jp[HB], trim, [on_back(fn, s_ * 0.88, 0.0005) for fn in np.linspace(-0.9, 0.65, 9)], 0.0008, segs=4)
+                _tube(jp[BACK], trim, curl, 0.0007, segs=4)
+                _tube(jp[BACK], trim, [on_back(fn, s_ * 0.88, 0.0005) for fn in np.linspace(-0.9, 0.65, 17)], 0.0008, segs=4)
             gc = on_back(0.05, 0.0)
             gn = JY[HB]
             gq = gn.to_track_quat('Z', 'Y').to_matrix()
@@ -1065,16 +1287,148 @@ def live_gauntlet(style):
             bmesh.ops.scale(tmp, vec=(0.0105, 0.0135, 0.0060), verts=tmp.verts)
             bmesh.ops.rotate(tmp, verts=tmp.verts, cent=(0, 0, 0), matrix=gq)
             bmesh.ops.translate(tmp, vec=gc + gn * 0.0030, verts=tmp.verts)
-            jp[HB].add_bmesh(tmp, glow, smooth=False)   # faceted
+            jp[BACK].add_bmesh(tmp, glow, smooth=False)   # faceted
             bezel = [gc + gn * 0.0028 + gq @ Vector((math.cos(a) * 0.0118, math.sin(a) * 0.0150, 0))
                      for a in np.linspace(0, 2 * math.pi, 25)]
-            _tube(jp[HB], trim, bezel, 0.0014, segs=6, closed=True, up=gn)
+            _tube(jp[BACK], trim, bezel, 0.0014, segs=6, closed=True, up=gn)
             for un in (-0.62, 0.62):   # two small jewels near the wrist
                 q = on_back(-0.72, un)
-                jp[HB].sphere(glow, tuple(q + gn * 0.0022), 0.0034, segs=6, rings=4, smooth=False)
+                jp[BACK].sphere(glow, tuple(q + gn * 0.0022), 0.0034, segs=6, rings=4, smooth=False)
                 ring = [q + gn * 0.0016 + (gq @ Vector((math.cos(a) * 0.0042, math.sin(a) * 0.0042, 0)))
                         for a in np.linspace(0, 2 * math.pi, 13)]
-                _tube(jp[HB], trim, ring, 0.0008, segs=4, closed=True, up=gn)
+                _tube(jp[BACK], trim, ring, 0.0008, segs=4, closed=True, up=gn)
+
+        # ---- the knuckle plate across the knuckles, on HB: made from the hand as the back plate is, from the back of
+        # the hand's own surface lifted clear of it, a plate over that, a rolled edge all round it, the spikes or studs
+        # along its top. (It had been a round band about the knuckles' line: the knuckles lie at different depths
+        # under the skin, 3 mm at the middle finger, 12 at the ring, and a band round them stood off the hand over one
+        # and sank toward it over the next, and no lifting or easing of the band made it lie on the hand. The owner,
+        # 2026-12-04, in Blender, the back plate beside it: "See how the backplate's waves form to the hand, that's
+        # what our is missing ... we want the arch of the knuckle plate to be naturally fit without melting look and
+        # with this more centered layout")
+        # Its underside 1 mm over the back of the hand as the fingers open (GK), and 0.6 mm over the back plate where
+        # it lies over the back plate's knuckle end (the back plate tucked under it, near the hand there)
+        GAP, CLR_BACK = 0.0010, 0.0006
+        from mathutils.bvhtree import BVHTree
+        nj_ = len(back_top[0])
+        bvh = BVHTree.FromPolygons([q for row in back_top for q in row],
+                                   [(i * nj_ + j, i * nj_ + j + 1, (i + 1) * nj_ + j + 1, (i + 1) * nj_ + j)
+                                    for i in range(len(back_top) - 1) for j in range(nj_ - 1)])
+        BT = np.full(GK.shape, -np.inf)
+        for i, j in zip(*np.nonzero(near)):
+            hit = bvh.ray_cast(_hb((0.12, ys[i], zs[j])), Vector((-1.0, 0.0, 0.0)))[0]
+            if hit is not None:
+                BT[i, j] = hit.x
+        Pd = np.pad(BT, 1, mode='constant', constant_values=-np.inf)   # (a cell's neighbours too, toward the fingers
+        # and to either side: the plate is straight between its points, and the back plate's end falls between them)
+        BT = np.max([Pd[1 + di:1 + di + BT.shape[0], 1 + dj:1 + dj + BT.shape[1]] for di in (0, 1) for dj in (-1, 0, 1)],
+                    axis=0)
+        REQ = np.maximum(GK + GAP, BT + CLR_BACK)
+
+        # Its width: from 10 mm toward the wrist from the knuckles' line (over the back plate's end by 4 mm) to 8 mm
+        # toward the fingers, less where the fingers come (below). Across it a plate's crown, 0.8 mm, resting on what
+        # is under it (the back plate's end toward the wrist, the knuckles toward the fingers), never under it: the
+        # lowest crowned line over it (lifted off the hand as the hand is, a skin of it, it had read as draped over the
+        # hand). Along it eased a little, never under that either (eased more, it bridged the knuckles' rise and
+        # stood 5 to 8 mm off the hand)
+        V_W, V_F, NV = 0.010, -0.008, 9
+        T = t_pl * 1.1   # (1.4 times the scales' had stood it up off the hand: "on a padded surface")
+        CROWN, CLR_F = 0.0008, 0.0010
+        # (its ends rounded, its corners quarter circles R_END across; its ends in by its rolled edge's round, the edge
+        # all round it: with it the plate reaches as far as the band did)
+        R_END = 0.004
+        th_ = np.linspace(0, math.pi / 2, 6)
+        s_a, s_b = edge, L - edge
+        n_mid = max(2, int(round((s_b - s_a - 2 * R_END) / 0.0025)))
+        sc = np.concatenate([s_a + R_END * (1 - np.cos(th_)), np.linspace(s_a + R_END, s_b - R_END, n_mid + 1)[1:-1],
+                             (s_b - R_END * (1 - np.cos(th_)))[::-1]])
+        cut = np.concatenate([R_END * (1 - np.sin(th_)), np.zeros(n_mid - 1), (R_END * (1 - np.sin(th_)))[::-1]])
+        NU = len(sc)
+        lp, ln = on_line(sc)   # (the line's points and normals at its stations)
+        vd = np.linspace(V_F, V_W, 37)
+        sag = CROWN / ((V_W - V_F) / 2) ** 2 * (vd - (V_W + V_F) / 2) ** 2
+        FD = np.zeros((NU, len(vd)))
+        for i in range(NU):
+            hull = []
+            for p_ in zip(vd, bil(REQ, lp[i, 0] + vd * ln[i, 0], lp[i, 1] + vd * ln[i, 1]) + sag):
+                while len(hull) >= 2 and ((hull[-1][0] - hull[-2][0]) * (p_[1] - hull[-2][1]) -
+                                          (hull[-1][1] - hull[-2][1]) * (p_[0] - hull[-2][0])) >= 0:
+                    hull.pop()
+                hull.append(p_)
+            FD[i] = np.interp(vd, [q[0] for q in hull], [q[1] for q in hull]) - sag
+        F0 = FD.copy()
+        for _ in range(2):
+            FD[1:-1] = np.maximum(F0[1:-1], (FD[:-2] + 2 * FD[1:-1] + FD[2:]) / 4)
+
+        def hx(s, v):   # the plate's underside at (s, v) (as at its widest)
+            fi = np.clip(np.interp(s, sc, np.arange(NU)), 0, NU - 1.001)
+            fv = np.clip((np.asarray(v, dtype=np.float64) - V_F) / (vd[1] - vd[0]), 0, len(vd) - 1.001)
+            i0, j0 = fi.astype(int), fv.astype(int)
+            u, v = fi - i0, fv - j0
+            return (FD[i0, j0] * (1 - u) * (1 - v) + FD[i0 + 1, j0] * u * (1 - v) + FD[i0, j0 + 1] * (1 - u) * v +
+                    FD[i0 + 1, j0 + 1] * u * v)
+        # Where a finger's armour comes as the finger opens, to straight and a little past, its finger edge stops short,
+        # 1 mm clear of it (its first scales had run into the band's finger edge as the fingers opened; the owner,
+        # 2026-12-04: "it is overlapping the finger red piece when it's moving upwards"), and the same all along it:
+        # an even plate (stepped in and out finger by finger, its edge had wobbled)
+        y_lo, y_hi = float(ext[:, 0].min()) - 0.012, float(ext[:, 0].max()) + 0.012
+        z_lo, z_hi = float(ext[:, 1].min()) - 0.012, float(ext[:, 1].max()) + 0.012
+        vlim = V_F
+        for f in S.FINGERS:
+            P0 = _hand_pts([bld for key, bld in jp.parts.items() if f + 1 <= _joint_key(key)[0] <= f + 3])
+            P0 = P0[np.linalg.norm(P0 - S.at(f + 1), axis=1) < 0.030]
+            for deg in np.arange(0.0, bend[f] + EXTRA + 0.01, 2.5):
+                M = _finger_open(f, deg)
+                P_ = P0 @ M[:3, :3].T + M[:3, 3]
+                P_ = P_[(P_[:, 1] > y_lo) & (P_[:, 1] < y_hi) & (P_[:, 2] > z_lo) & (P_[:, 2] < z_hi)]
+                if not len(P_):
+                    continue
+                s_, v_ = to_sv(P_[:, 1], P_[:, 2])
+                m = (s_ > sc[0] - 0.004) & (s_ < sc[-1] + 0.004) & (v_ > V_F - 0.004) & (v_ < V_W)
+                if not m.any():
+                    continue
+                xi = hx(s_[m], v_[m])
+                hit = (P_[m, 0] > xi - CLR_F) & (P_[m, 0] < xi + T + edge + CLR_F)
+                if hit.any():
+                    vlim = max(vlim, float(v_[m][hit].max()) + edge + CLR_F)
+        vf = vlim
+        IN = np.zeros((NU, NV, 3))
+        for i in range(NU):
+            v0, v1 = vf + cut[i], V_W - cut[i]
+            for j in range(NV):   # (j 0 its finger edge .. NV - 1 its wrist edge)
+                v = v0 + (v1 - v0) * j / (NV - 1)
+                IN[i, j] = (float(np.interp(v, vd, FD[i])), lp[i, 0] + v * ln[i, 0], lp[i, 1] + v * ln[i, 1])
+        N = np.cross(np.gradient(IN, axis=1), np.gradient(IN, axis=0))
+        N /= np.linalg.norm(N, axis=2)[..., None]
+        N[N[..., 0] < 0] *= -1
+        OUT = IN + N * T   # (its thickness along its face: even all over)
+        outer = [[_hb(p) for p in row] for row in OUT]
+        _slab(jp[HB], plate, outer, [[_hb(p) for p in row] for row in IN])
+        _tube(jp[HB], trim, [row[0] for row in outer] + outer[-1][1:-1] + [row[-1] for row in outer[::-1]] +
+              outer[0][-2:0:-1], edge, segs=6, closed=True)   # its rolled edge, all round
+        mid = NV // 2
+        if style in (2, 5):
+            _tube(jp[HB], glow, [_hb(OUT[i, mid] + N[i, mid] * 0.0006) for i in range(NU)], 0.0008, segs=4)
+        # the four spikes or studs evenly along the middle of its top (a spike on each knuckle had put the last one
+        # down the side of the hand), leaning a little toward the fingers
+        for k in range(4):
+            fi = float(np.interp(sc[0] + (sc[-1] - sc[0]) * (k + 0.5) / 4, sc, np.arange(NU)))
+            i0 = min(int(fi), NU - 2)
+            a_ = fi - i0
+            q = OUT[i0, mid] * (1 - a_) + OUT[i0 + 1, mid] * a_
+            n = N[i0, mid] * (1 - a_) + N[i0 + 1, mid] * a_
+            n /= np.linalg.norm(n)
+            tf = np.array((0.0, -ln[i0, 0], -ln[i0, 1]))
+            tf -= n * (n @ tf)
+            tf /= np.linalg.norm(tf)
+            d = _hb(n * math.cos(math.radians(14)) + tf * math.sin(math.radians(14)))
+            q = _hb(q)
+            if style == 0:
+                _spike(jp[HB], trim, q - d * 0.0005, d, 0.0042, 0.0075)
+            elif style == 1:
+                _spike(jp[HB], trim, q - d * 0.0005, d, 0.0060, 0.0130)
+            elif style == 4:
+                jp[HB].sphere(trim, tuple(q + d * 0.0005), 0.0032, segs=8, rings=5)
 
         # ---- the thumb: a wing plate over its root, scales on its two bones, its tip
         A, B_, C, T = (JP[j] for j in S.THUMB)
@@ -1258,20 +1612,137 @@ PROPS += [('guitar', guitar)]
 PROPS += [('gauntlet_%d_live' % k, live_gauntlet(k)) for k in LIVE_STYLES]   # (every gauntlet round the controller)
 
 
+# ---- worked on by hand in Blender (the owner, 2026-12-04: "open it in blender for me so i can sculpt it myself from
+# it's current form"). PA_PROPS_BLEND=<file.blend> saves the props as built to work on: a collection each, a piece
+# per joint it rides (the knuckle plate and the back plate: j11, the middle metacarpal), and the hand round the
+# controller they are built on to see them against (not exported). PA_PROPS_SCULPT=<such a file> builds the props
+# found in it from it, as they stand there (moved, sculpted, their modifiers applied), the rest as ever.
+_LIVE_NAMES = {0: 'STRIKER', 1: 'TITAN', 2: 'PHANTOM', 4: 'GRAPPLER', 5: 'ARC CLAW', 6: 'REGALIA'}
+_JOINT_NAMES = ['palm', 'wrist: the cuff', 'thumb root: the wing', 'thumb 1', 'thumb 2', 'thumb tip',
+                'index metacarpal', 'index 1', 'index 2', 'index 3', 'index tip',
+                'knuckle plate', 'middle 1', 'middle 2', 'middle 3', 'middle tip',
+                'ring metacarpal', 'ring 1', 'ring 2', 'ring 3', 'ring tip',
+                'little metacarpal', 'little 1', 'little 2', 'little 3', 'little tip']
+_PIECE_NAMES = {'back': 'back plate'}   # (pieces apart on a joint: the back plate, on the knuckle plate's)
+_SHOW ={'gaunt_shell': (0.78, 0.24, 0.24), 'gaunt_trim': (0.88, 0.86, 0.80), 'gaunt_dark': (0.20, 0.20, 0.24),
+         'gaunt_glow': (0.30, 0.70, 0.90), 'glove': (0.12, 0.12, 0.14)}   # (as the in-game pictures show them)
+
+
+def _sculpted(path):
+    """The pieces in a file saved with PA_PROPS_BLEND, by prop: [(object, joint)] in the order they were built."""
+    if not path:
+        return {}
+    with bpy.data.libraries.load(path, link=False) as (src, dst):
+        dst.objects = list(src.objects)
+    found = {}
+    for o in dst.objects:
+        if o is not None and 'pa_prop' in o.keys():
+            bpy.context.scene.collection.objects.link(o)
+            found.setdefault(str(o['pa_prop']), []).append(o)
+    print('worked on by hand, from %s: %s' % (path, ', '.join(sorted(found)) or 'nothing'))
+    return {n: [(o, float(o['pa_joint'])) for o in sorted(v, key=lambda o: int(o['pa_order']))] for n, v in found.items()}
+
+
+def _save_for_sculpting(path, kept):
+    scene = bpy.context.scene
+    scene.unit_settings.length_unit = 'MILLIMETERS'
+    show = os.environ.get('PA_PROPS_SHOW', '')
+    active = None
+    for name, pieces in kept:
+        live = name.startswith('gauntlet_') and name.endswith('_live')
+        k = int(name.split('_')[1]) if live else -1
+        coll = bpy.data.collections.new('%s (%s)' % (_LIVE_NAMES.get(k, name), name) if live else name)
+        scene.collection.children.link(coll)
+        for order, (obj, tag) in enumerate(pieces):
+            for c in list(obj.users_collection):
+                c.objects.unlink(obj)
+            coll.objects.link(obj)
+            obj['pa_prop'], obj['pa_joint'], obj['pa_order'] = name, int(tag), order
+            j = int(tag)
+            # (its builder's name: <prop>_jNN, or <prop>_jNN_<piece> for a piece apart on that joint; then _<kind>)
+            rest = obj.name[len('%s_j%02d_' % (name, j)):] if obj.name.startswith('%s_j%02d_' % (name, j)) else ''
+            piece = rest.rsplit('_', 1)[0] if '_' in rest else ''
+            label = _PIECE_NAMES.get(piece, piece) if piece else (_JOINT_NAMES[j] if live else 'piece')
+            obj.name = '%s %s (j%02d)' % (_LIVE_NAMES.get(k, name), label, j)
+            if name == show and j == 11 and not piece:
+                active = obj
+        scene.view_layers[0].layer_collection.children[coll.name].hide_viewport = bool(show) and name != show
+    for m in bpy.data.materials:   # (a plain look to sculpt against: the props' own materials are made for the bake)
+        col = _SHOW.get(m.name.split('.')[0])
+        if col:
+            m.diffuse_color = col + (1.0,)
+            nt = m.node_tree
+            nt.nodes.clear()
+            bsdf = nt.nodes.new('ShaderNodeBsdfPrincipled')
+            bsdf.inputs['Base Color'].default_value = col + (1.0,)
+            bsdf.inputs['Roughness'].default_value = 0.45
+            nt.links.new(bsdf.outputs[0], nt.nodes.new('ShaderNodeOutputMaterial').inputs['Surface'])
+    # the hand round the controller, as the armour is built on it: to see the pieces against, not exported
+    S = live_hand_spec
+    b = open(os.path.join(S.ASSETS, 'hand_live_right.mdl'), 'rb').read()
+    nv, ni = struct.unpack_from('<2I', b, 8)
+    idx = np.frombuffer(b, '<u4', ni, 24 + nv * 44).reshape(-1, 3)
+    me = bpy.data.meshes.new('hand round the controller')
+    me.from_pydata([tuple(_hb(p)) for p in S.POS], [], [tuple(int(i) for i in t) for t in idx])
+    for p in me.polygons:
+        p.use_smooth = True
+    skin = bpy.data.materials.new('hand (reference)')
+    skin.diffuse_color = (0.77, 0.63, 0.43, 1.0)
+    me.materials.append(skin)
+    hand = bpy.data.objects.new('hand round the controller (reference: not exported, not selectable)', me)
+    hc = bpy.data.collections.new('hand (reference)')
+    scene.collection.children.link(hc)
+    hc.objects.link(hand)
+    hand.hide_select = True
+    if active is not None:
+        scene.view_layers[0].objects.active = active
+        active.select_set(True)
+    # every 3D view on the back of the hand (Blender's right view: the back of the hand faces +X, the fingers -Z),
+    # close up, in solid shading with the pieces' colours
+    centre = sum((Vector(_hb(p)) for p in S.POS[::25]), Vector()) / len(S.POS[::25])
+    for scr in bpy.data.screens:
+        for area in scr.areas:
+            if area.type != 'VIEW_3D':
+                continue
+            sp = area.spaces.active
+            sp.clip_start, sp.clip_end = 0.001, 100.0
+            sp.shading.type = 'SOLID'
+            sp.shading.color_type = 'MATERIAL'
+            sp.overlay.grid_scale = 0.01
+            r3 = sp.region_3d
+            r3.view_perspective = 'PERSP'
+            r3.view_location = centre
+            r3.view_distance = 0.30
+            r3.view_rotation = Euler((math.pi / 2, 0.0, math.pi / 2)).to_quaternion()
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    print('saved for working on by hand:', path)
+
+
 def main():
     out = common.out_path() or os.path.join(os.getcwd(), 'props.npz')
     common.reset_scene()
     pos, nrm, uv0, uv1, mat, names, objects = [], [], [], [], [], [], []
     only = [x for x in os.environ.get('PA_PROPS', '').split(',') if x]   # (a quicker run: these names' prefixes)
+    sculpted = _sculpted(os.environ.get('PA_PROPS_SCULPT', ''))
+    kept = []
     for name, fn in PROPS:
         if only and not any(name.startswith(o) for o in only):
             continue
-        bld = common.Builder(name)
-        joints = fn(bld)
-        # (a gauntlet round the controller hands back its pieces by the joint each rides: that joint in uv1.x)
-        parts = [(bld, 0.0)] + ([(jb, float(j)) for j, jb in sorted(joints.items())] if isinstance(joints, dict) else [])
-        for obj, tag in [(o, t) for pb, t in parts for o in pb.to_objects().values()]:
-            me = obj.data
+        if name in sculpted:
+            pieces = sculpted[name]
+        else:
+            bld = common.Builder(name)
+            joints = fn(bld)
+            # (a gauntlet round the controller hands back its pieces by the joint each rides: that joint in uv1.x)
+            parts = [(bld, 0.0)] + ([(jb, float(_joint_key(j)[0])) for j, jb in sorted(joints.items(),
+                                     key=lambda kv: _joint_key(kv[0]))] if isinstance(joints, dict) else [])
+            pieces = [(o, t) for pb, t in parts for o in pb.to_objects().values()]
+        kept.append((name, pieces))
+        for obj, tag in pieces:
+            ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()) if name in sculpted else None
+            me = ev.to_mesh() if ev else obj.data   # (a piece from the file as it stands there: moved, its modifiers on)
+            M = obj.matrix_world.copy() if ev else None
+            R = M.to_3x3().inverted().transposed() if ev else None
             me.calc_loop_triangles()
             uvs = np.zeros(len(me.loops) * 2, np.float32)
             if 'UVMap' in me.uv_layers:
@@ -1279,7 +1750,7 @@ def main():
             uvs = uvs.reshape(-1, 2)
             base = len(names)
             for m in me.materials:
-                names.append(m.name)
+                names.append(re.sub(r'\.\d{3}$', '', m.name) if ev else m.name)   # (gaunt_shell.001 read in: gaunt_shell)
                 objects.append(name)
             for tri in me.loop_triangles:
                 poly = me.polygons[tri.polygon_index]
@@ -1288,15 +1759,21 @@ def main():
                     vi = me.loops[li].vertex_index
                     p = me.vertices[vi].co
                     n = me.vertices[vi].normal if poly.use_smooth else poly.normal
+                    if ev:
+                        p, n = M @ p, (R @ n).normalized()
                     pos.append((p.x, p.z, -p.y))       # app / frame space: x right, y up, -z forward
                     nrm.append((n.x, n.z, -n.y))
                     uv0.append((uvs[li][0], 1.0 - uvs[li][1]))
                     uv1.append((tag, 0.0))
                     mat.append(base + poly.material_index)
+            if ev:
+                ev.to_mesh_clear()
     np.savez_compressed(out, pos=np.array(pos, np.float32), nrm=np.array(nrm, np.float32), uv0=np.array(uv0, np.float32),
                         uv1=np.array(uv1, np.float32), mat=np.array(mat, np.int32), names=np.array(names),
                         objects=np.array(objects))
     print('exported', out, len(pos) // 3, 'tris')
+    if os.environ.get('PA_PROPS_BLEND'):
+        _save_for_sculpting(os.environ['PA_PROPS_BLEND'], kept)
 
 
 main()

@@ -6,7 +6,7 @@ Pipeline
      tools/blender/make_props.py     ball, spawner, gauntlet, knuckle guard, shield, strike ring, avatar
   3. tools/gen_open_audio.py         the synthesized sound set
   4. this script                     npz -> .mdl (welded, per-material shaders from tools/blender/palette.py),
-                                     lightmaps -> .tex, floor + mirrored-light reflection layer, collision
+                                     lightmaps -> .tex, floor + mirrored-light reflection layer, collision and the roughness-prefiltered arena_reflection.cube
 
 Usage: python -I tools/build_open_assets.py [--preview] [--skip-blender | --skip-arena] [--arena-only] [--audio]
   --skip-blender  no Blender runs: the models are rebuilt from the exports already in build/open_src
@@ -23,7 +23,7 @@ change. The textures (tools/gen_open_textures.py, every run) and the skinned bod
 run but --arena-only) come out byte for byte the same from the same sources.
 
 Who writes what in app/assets_open (today no file has two writers):
-  this script                arena, court_*, floor*, environment, stadium_fx, env_fx, arena.col, tex/open_*_lm;
+  this script                arena, court_*, floor*, environment, stadium_fx, env_fx, arena.col, arena_reflection.cube, tex/open_*_lm;
                              the props (props.npz: ball, spawner, gauntlets and their hand / cuff parts, knuckle
                              guard, shield, strike ring, head, torso); the head parts (avatar_head_*.npz: hair with
                              its .swing, gear and visors with their .tuck, masks); an assets_clean model that is
@@ -65,6 +65,7 @@ BLENDER = r'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe'
 
 SH_LIT, SH_COURT, SH_ADD, SH_UNLIT, SH_TRANS, SH_LM = 0, 1, 2, 3, 4, 5
 TWOSIDED = 1
+SOFTLINE = 128   # (render.h MAT_SOFTLINE: a soft line, turned about its line to face the eye: soft_lines below)
 
 
 # ---------------------------------------------------------------- npz -> primitive groups
@@ -122,7 +123,8 @@ def material_base(name, lm_tex=None, lm_scale=1.0):
     if k == 'glass':
         return SH_TRANS, tuple(d['rgb']) + (d['alpha'],), (0, 0, 0, 0), 0, TWOSIDED, ''
     if k == 'fx':
-        return SH_ADD, tuple(d['show']) + (1,), (0, 0, 0, 0), 0, TWOSIDED, ('open_' + d['tex']) if d.get('tex') else ''
+        return SH_ADD, tuple(d['show']) + (1,), (0, 0, 0, 0), 0, TWOSIDED | (SOFTLINE if d.get('softline') else 0), \
+            ('open_' + d['tex']) if d.get('tex') else ''
     sh = {'unlit': SH_UNLIT, 'add': SH_ADD, 'lit': SH_LIT, 'trans': SH_TRANS}[d.get('shader', 'lit')]
     tint = tuple(d.get('rgb', (1, 1, 1))) + (d.get('alpha', 1.0),)
     return sh, tint, tuple(d.get('em', (0, 0, 0))) + (d.get('gloss', d.get('metal', 0.0)),), 0, d.get('flags', 0), \
@@ -320,6 +322,191 @@ def _parts(g):
     return np.array([find(t[0]) for t in inv])
 
 
+def seat_light_line(groups):
+    """The stadium's floor-edge light line on top of the dais, just inside its edge (astrobleem's Quest 3, 2026-12-03:
+    "a couple blinking dots in the outside edges of his rooms"). Exports before then hang it on the dais's outer face,
+    2 cm under its top and behind its rounded edge, where only a sliver under a pixel shows from the court: dots that
+    come and go as you move, on any headset that looks closely enough. Here each bar is moved 6 cm in and up onto the
+    top (1 mm clear of it), the side bars stopping where the end bars start; make_arena.py builds it there from then
+    on, and a new export is left as it is."""
+    g = groups.get('light_line')
+    if g is None:
+        return
+    P = g['pos']   # (x along the court, y up, z across)
+    side = np.abs(P[:, 2]) > 5.505
+    end = np.abs(P[:, 0]) > 12.505
+    if not (side.any() or end.any()):
+        return   # (already on top)
+    P = P.copy()
+    P[side, 2] -= 0.06 * np.sign(P[side, 2])
+    P[side, 0] *= 12.45 / 12.5
+    P[end, 0] -= 0.06 * np.sign(P[end, 0])
+    P[end, 2] *= 5.47 / 5.5
+    P[:, 1] += 0.031
+    g['pos'] = P
+    print('  stadium: the light line moved onto the dais (%d corners)' % len(P))
+
+
+def soft_lines(groups):
+    """SOFT LINES (palette softline=w; render.cpp kVS uSoftLine): make_arena.py soft_line builds each as an upright strip
+    w tall along its line (uv u 0 at its foot, 1 at its top). Here every corner goes back onto the line (down by
+    (u - 1/2) w), its normal becomes the way the line runs and its uv1 (w, 0): the game turns the strip about the line to
+    face the eye, so it is as wide and as bright seen from anywhere."""
+    up = np.array([0.0, 1.0, 0.0], np.float32)
+    for name, g in groups.items():
+        w = palette.P.get(name, {}).get('softline')
+        if not w:
+            continue
+        u = g['uv0'][:, :1]
+        g['pos'] = (g['pos'] - (u - 0.5) * w * up).astype(np.float32)
+        t = np.cross(up, g['nrm'])
+        g['nrm'] = (t / np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-6)).astype(np.float32)
+        g['uv1'] = np.c_[np.full(len(u), w), np.zeros(len(u))].astype(np.float32)
+        print('  %s: a soft line %.3f m wide, %d triangles' % (name, w, len(u) // 3))
+
+
+# the court's neon as soft lines (the owner, 2026-12-05, on MOJO: "there is flickering on many of the lines in the
+# arena"): every neon tube (make_arena.py neon: a core 0.8 to 3.2 cm across, two crossed halo cards round it) is a line
+# a pixel or less wide from the court's ends, and its crossed cards, seen edge on, are slivers: both pop on and off as
+# the head moves. Here each tube's core becomes a soft line (NEON_CORE_W of its radius across, its colour) and its two
+# halo cards one soft halo line (NEON_HALO_W of its radius, the halo's colour), turned to face the eye and never under
+# 1.5 pixels (render.cpp uSoftMin). The cores still light the bake (they're in the scene Blender bakes); only what the
+# game draws changes.
+NEON_CORE_W = 4.0    # (x the tube's radius: twice its width, the light spread across it)
+NEON_HALO_W = 12.0   # (make_arena.py neon: glow 0.05 to 0.2 for radii 0.004 to 0.016, about 12 radii)
+NEON_TONES = ('white', 't0', 't1')
+
+
+def _components(pos):
+    """The connected pieces of an unindexed triangle list (corners sharing a place, to 0.1 mm): a list of triangle
+    index arrays."""
+    key = np.round(pos * 1e4).astype(np.int64)
+    _, vid = np.unique(key, axis=0, return_inverse=True)
+    vid = vid.reshape(-1, 3)
+    parent = np.arange(vid.max() + 1)
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    for a, b, c in vid:
+        ra, rb, rc = find(a), find(b), find(c)
+        parent[rb] = ra
+        parent[find(rc)] = ra
+    root = np.array([find(v) for v in vid[:, 0]])
+    return [np.nonzero(root == r)[0] for r in np.unique(root)]
+
+
+def _strip(a, c, w):
+    """A soft line from a to c, w across: two triangles whose corners lie on the line (build_open_assets soft_lines'
+    form: normal the way it runs, uv0.x 0 or 1 across it, uv0.y along it in metres, uv1.x its width)."""
+    d = c - a
+    ln = float(np.linalg.norm(d))
+    t = d / ln
+    corners = [(a, 0.0, 0.0), (c, 0.0, ln), (c, 1.0, ln), (a, 0.0, 0.0), (c, 1.0, ln), (a, 1.0, 0.0)]
+    pos = np.array([p for p, _, _ in corners], np.float32)
+    uv0 = np.array([(u, v) for _, u, v in corners], np.float32)
+    return {'pos': pos, 'nrm': np.tile(t, (6, 1)).astype(np.float32), 'uv0': uv0,
+            'uv1': np.tile((w, 0.0), (6, 1)).astype(np.float32)}
+
+
+def _cat(parts):
+    return {k: np.concatenate([p[k] for p in parts]).astype(np.float32) for k in parts[0]}
+
+
+def neon_soft_lines(court):
+    """Replace the neon cores (neon_white / _t0 / _t1) and their halo cards with soft lines nline_* and nhalo_*."""
+    axes = []   # (a, c, r) of every tube
+    for tone in NEON_TONES:
+        name = 'neon_' + tone
+        g = court.get(name)
+        if g is None:
+            continue
+        P = g['pos'].reshape(-1, 3, 3)
+        lines, halos = [], []
+        for tris in _components(g['pos']):
+            pts = np.unique(np.round(P[tris].reshape(-1, 3).astype(np.float64), 5), axis=0)
+            m = pts.mean(0)
+            _, _, vt = np.linalg.svd(pts - m, full_matrices=False)
+            ax = vt[0]
+            s = (pts - m) @ ax
+            perp = (pts - m) - np.outer(s, ax)
+            r = float(np.median(np.linalg.norm(perp, axis=1)))
+            lo, hi = s.min() + r / 2, s.max() - r / 2   # (make_arena.py: the core is r longer than its line)
+            if hi - lo < 1e-3 or r < 1e-4:
+                continue
+            a, c = m + ax * lo, m + ax * hi
+            axes.append((a, c, r))
+            lines.append(_strip(a, c, NEON_CORE_W * r))
+            halos.append(_strip(a, c, NEON_HALO_W * r))
+        del court[name]
+        if lines:
+            court['nline_' + tone] = _cat(lines)
+            court['nhalo_' + tone] = _cat(halos)
+            print('  %s: %d tubes as soft lines' % (name, len(lines)))
+    # the halo cards round the tubes (two crossed, each along its tube): any halo triangle that lies along a tube, in a
+    # plane through it, within its glow; the other halos (the foul lines', the players' rings') stay
+    for hname in ('halo', 'halo_t0', 'halo_t1'):
+        g = court.get(hname)
+        if g is None or not axes:
+            continue
+        P = g['pos'].reshape(-1, 3, 3).astype(np.float64)
+        cen = P.mean(1)
+        nrm = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+        drop = np.zeros(len(P), bool)
+        for a, c, r in axes:
+            d = c - a
+            ln = np.linalg.norm(d)
+            t = d / ln
+            s = (cen - a) @ t
+            off = (cen - a) - np.outer(s, t)
+            near = (s > -NEON_HALO_W * r) & (s < ln + NEON_HALO_W * r) & (np.linalg.norm(off, axis=1) < 0.6 * NEON_HALO_W * r)
+            drop |= near & (np.abs(nrm @ t) < 0.05)
+        keep = ~drop
+        n = int(drop.sum())
+        if n:
+            k3 = np.repeat(keep, 3)
+            for key in list(g):
+                g[key] = g[key][k3]
+            if not keep.any():
+                del court[hname]
+            print('  %s: %d of its triangles were the tubes\' halo cards (now soft lines)' % (hname, n))
+
+
+# the floor's thin light marks as soft lines too (the owner, 2026-12-05, on MOJO: "the line outside the arena"): the
+# centre marks (2.5 cm wide, 2 mm high) and the stadium's light line on the dais (2 cm square) are slivers under a
+# pixel from the far end of the court, edge on, that come and go as the head moves. Each box becomes a soft line along
+# its length, BOX_SOFT_W of its width across (the bake keeps the boxes: only what the game draws changes)
+BOX_SOFT = (('center_mark', 'cline'), ('light_line', 'lline'))   # (the group, the soft line's palette entry)
+BOX_SOFT_W = 2.0
+
+
+def box_soft_lines(groups):
+    for name, soft in BOX_SOFT:
+        g = groups.get(name)
+        if g is None:
+            continue
+        P = g['pos'].reshape(-1, 3, 3)
+        lines = []
+        # (box by box: make_arena.py box, 12 triangles each; the light line's four meet at the corners, one piece)
+        assert len(P) % 12 == 0, name
+        for k in range(0, len(P), 12):
+            pts = np.unique(np.round(P[k:k + 12].reshape(-1, 3).astype(np.float64), 5), axis=0)
+            m = pts.mean(0)
+            _, _, vt = np.linalg.svd(pts - m, full_matrices=False)
+            s = (pts - m) @ vt[0]
+            w = float(max(np.ptp((pts - m) @ vt[1]), np.ptp((pts - m) @ vt[2])))   # (its width: the wider of the two)
+            if np.ptp(s) < 1e-3 or w < 1e-4:
+                continue
+            lines.append(_strip(m + vt[0] * s.min(), m + vt[0] * s.max(), BOX_SOFT_W * w))
+        del groups[name]
+        if lines:
+            groups[soft] = _cat(lines)
+            print('  %s: %d boxes as soft lines' % (name, len(lines)))
+
+
 def fix_flush(groups, label, gap=0.005):
     """Two surfaces in one plane z-fight on the headset: each pixel goes to one or the other as the depth rounds, the
     farther the more, and it flickers as you move (the owner, 2026-12-03, on MOJO: "z fighting ... the far side of the
@@ -439,7 +626,7 @@ def mirrored(groups, dim):
         d = palette.P.get(name, {})
         if d.get('kind') not in ('emit', 'fx'):
             continue
-        if name.startswith(('twinkle', 'pulse', 'grid')) or name in ('beam', 'emblem_fx'):
+        if name.startswith(('twinkle', 'grid')) or name in ('beam', 'emblem_fx'):
             continue
         if g['pos'][:, 1].max() < 0.02:          # lies on the floor itself
             continue
@@ -450,7 +637,7 @@ def mirrored(groups, dim):
         out[key] = m
         sh, tint, em, uv, flags, tex = material(name)
         col = tuple(c * dim for c in tint[:3]) + (1,)
-        mats[key] = (SH_ADD, col, (0, 0, 0, 0), 0, TWOSIDED | (flags & 0xF00), tex)
+        mats[key] = (SH_ADD, col, (0, 0, 0, 0), 0, TWOSIDED | (flags & (0xF00 | SOFTLINE)), tex)
     return out, mats
 
 
@@ -1032,24 +1219,40 @@ def main():
     court, lm_c = load_npz(os.path.join(SRC, 'court.npz'))
     fix_flush(court, 'court')
     env, lm_e = load_npz(os.path.join(SRC, 'environment.npz'))
+    seat_light_line(env)
     fix_flush(env, 'stadium')
+    # the thin lights that only light the bake (palette drawn=False): the game draws a soft line in their place
+    # (make_arena.py soft_line: a tube a pixel or two wide dances as the head moves; the owner, 2026-12-05)
+    for groups in (court, env):
+        for name in [k for k in groups if palette.P.get(k, {}).get('drawn') is False]:
+            del groups[name]
+        soft_lines(groups)
+    neon_soft_lines(court)   # (the court's neon tubes and their halo cards: soft lines, below)
+    box_soft_lines(court)   # (the centre marks, and the stadium's light line: soft lines, above)
+    for name in [k for k in court if k.startswith('pulse_')]:   # (the energy pulses along the neon: removed, the
+        del court[name]                                         # owner, 2026-12-05; exports made before hold their cards)
+    box_soft_lines(env)
     # one exposure for both lightmaps so the court and stadium match
     lit = np.concatenate([lm_c[lm_c.sum(2) > 1e-4].reshape(-1, 3), lm_e[lm_e.sum(2) > 1e-4].reshape(-1, 3)])
     exposure = 0.42   # absolute: lit surfaces vs. light sources (emitters keep their own display colour)
     print('  lightmap radiance p50 %.3f p90 %.3f p99 %.3f' % tuple(np.percentile(lit.max(1), [50, 90, 99])))
     process_lightmap('open_court_lm', lm_c, exposure)
     process_lightmap('open_env_lm', lm_e, exposure, out_size=1024)
+    # Older --skip-blender caches predate the reflection bake. Keep a shipped
+    # cube in that case; the next full arena bake produces its matched cube.
+    cube = os.path.join(SRC, 'arena_reflection.cube')
+    if os.path.isfile(cube):
+        shutil.copyfile(cube, os.path.join(OUT, 'arena_reflection.cube'))
     floor = {k: v for k, v in court.items() if k.startswith('floor_')}
-    pulses = {k: v for k, v in court.items() if k.startswith('pulse_')}
-    fx_court = {k: v for k, v in court.items() if palette.P.get(k, {}).get('kind') == 'fx' and k not in pulses}
-    arena = {k: v for k, v in court.items() if k not in floor and k not in fx_court and k not in pulses}
+    fx_court = {k: v for k, v in court.items() if palette.P.get(k, {}).get('kind') == 'fx'}
+    arena = {k: v for k, v in court.items() if k not in floor and k not in fx_court}
     fx_env = {k: v for k, v in env.items() if palette.P.get(k, {}).get('kind') == 'fx'}
     twinkle = {k: v for k, v in fx_env.items() if k.startswith('twinkle')}
     static_env_fx = {k: v for k, v in fx_env.items() if k not in twinkle}
     environment = {k: v for k, v in env.items() if k not in fx_env}
     write_mdl(os.path.join(OUT, 'arena.mdl'), arena, 'open_court_lm', 2.0)
     # PASSTHROUGH > OUTLINE: only the court's neon edges and its floor lines, over your room
-    outline = {k: v for k, v in court.items() if k in ('neon_white', 'neon_t0', 'neon_t1', 'foul_t0', 'foul_t1', 'center_mark')}
+    outline = {k: v for k, v in court.items() if k in ('nline_white', 'nline_t0', 'nline_t1', 'foul_t0', 'foul_t1', 'cline')}
     write_mdl(os.path.join(OUT, 'court_outline.mdl'), outline, 'open_court_lm', 2.0)
     write_mdl(os.path.join(OUT, 'floor.mdl'), floor, 'open_court_lm', 2.0)
     write_mdl(os.path.join(OUT, 'environment.mdl'), environment, 'open_env_lm', 2.0)
@@ -1057,7 +1260,6 @@ def main():
     write_mdl(os.path.join(OUT, 'court_fx.mdl'), fx_court, mats_override={k: material(k) for k in fx_court})
     write_mdl(os.path.join(OUT, 'stadium_fx.mdl'), static_env_fx, mats_override={k: material(k) for k in static_env_fx})
     write_mdl(os.path.join(OUT, 'env_fx.mdl'), twinkle)
-    write_mdl(os.path.join(OUT, 'court_pulse.mdl'), pulses)
     refl, rmats = mirrored(court, 0.30)
     refl_e, rmats_e = mirrored(env, 0.22)
     write_mdl(os.path.join(OUT, 'floor_reflect.mdl'), refl, mats_override=rmats)          # the court in the floor

@@ -837,13 +837,13 @@ int main() {
                 const Ball& sb = seen.pl[2].ball;
                 CHECK(read && std::fabs(seen.ahead.snapNow - 12.5f) < 1e-3f && std::fabs(sb.spin.y - 3.f) < 0.01f && sb.bounces == 2 && sb.fouled,
                       "four players: the snapshot carries each ball's spin, bounces and foul, and the host's clock (0.3.24)");
-                CHECK(Net::snapshotInto(host, old, 4 * 7 + 4 + 1 + 1 + 1 + 1 + 1) && old.np == 4 && old.ahead.snapNow < 0 && old.pl[2].ball.spin.y == 0.f &&
+                CHECK(Net::snapshotInto(host, old, 4 * 7 + 4 + 1 + 1 + 1 + 1 + 1 + 1) && old.np == 4 && old.ahead.snapNow < 0 && old.pl[2].ball.spin.y == 0.f &&
                       old.tun.palmHold == seen.tun.palmHold, "... a host before 0.3.24 sends none: everything else read as before");
                 // (0.3.25: THROW POWER and KNUCKLE RETURNS, the last byte in FOUR CORNERS; a 0.3.24 host sends none: REGULATION)
                 host.tun.throwPower = 1; host.tun.knuckleReturns = 1;
                 Game feel, feelOld;
                 CHECK(Net::snapshotInto(host, feel) && feel.tun.naturalThrowNow() && feel.tun.punchReturnsNow() &&
-                          Net::snapshotInto(host, feelOld, 1 + 1 + 1 + 1 + 1) && feelOld.tun.feelStandard() && feelOld.ahead.snapNow >= 0.f,
+                          Net::snapshotInto(host, feelOld, 1 + 1 + 1 + 1 + 1 + 1) && feelOld.tun.feelStandard() && feelOld.ahead.snapNow >= 0.f,
                       "FOUR CORNERS: THROW POWER and KNUCKLE RETURNS reach the players (0.3.25); a 0.3.24 host's: REGULATION, the rest as before");
                 host.tun.throwPower = 2; host.tun.knuckleReturns = 2;   // (0.3.26: FULL EFFORT, bits 2 and 3 of that byte)
                 std::unique_ptr<Game> fullP(new Game);
@@ -863,7 +863,7 @@ int main() {
                 Game& bncOld = *bncOldP;
                 CHECK(Net::snapshotInto(host, bnc) && bnc.tun.wallsLivelyNow() && !bnc.tun.wallGripNow() && bnc.tun.bankAssistNow() == 2 &&
                           std::fabs(bnc.pl[2].ball.bankTurn.y - 0.02f) < 1e-3f && !bnc.pl[2].ball.bankAimPending &&
-                          Net::snapshotInto(host, bncOld, 1 + 4 * 7 + 1 + 1 + 1) && bncOld.tun.bouncesStandard() && bncOld.pl[2].ball.bankTurn.y == 0.f &&
+                          Net::snapshotInto(host, bncOld, 1 + 4 * 7 + 1 + 1 + 1 + 1) && bncOld.tun.bouncesStandard() && bncOld.pl[2].ball.bankTurn.y == 0.f &&
                           bncOld.tun.feelStandard(),
                       "BOUNCES IN FOUR CORNERS reach the players with each ball's bank turn (0.3.26); a 0.3.25 host's: STANDARD");
                 {   // (0.3.26: AIR GUITAR's guitar, the snapshot's last byte in every room: which bots hold it, how far it has come)
@@ -872,7 +872,7 @@ int main() {
                     host.pl[0].botProp = 1.f;   // (a player's: never sent)
                     std::unique_ptr<Game> gP(new Game), gOldP(new Game), goneP(new Game);
                     gOldP->pl[2].botProp = 1.f;
-                    const bool got = Net::snapshotInto(host, *gP) && Net::snapshotInto(host, *gOldP, 1 + 1 + 1);
+                    const bool got = Net::snapshotInto(host, *gP) && Net::snapshotInto(host, *gOldP, 1 + 1 + 1 + 1);
                     Mat4 gm;
                     float gs = 0;
                     const bool drawn = gP->botGuitar(2, gP->pl[2].in, gm, gs) && !gP->botGuitar(1, gP->pl[1].in, gm, gs) &&
@@ -896,10 +896,38 @@ int main() {
                     std::unique_ptr<Game> rP(new Game), rOldP(new Game);
                     rOldP->pl[2].botRope = 1.f;
                     CHECK(Net::snapshotInto(host, *rP) && std::fabs(rP->pl[2].botRope - 0.5f) < 0.07f && rP->pl[1].botRope == 0.f &&
-                              rP->pl[0].botRope == 0.f && rP->pl[2].botProp == 0.f && Net::snapshotInto(host, *rOldP, 1) &&
+                              rP->pl[0].botRope == 0.f && rP->pl[2].botProp == 0.f && Net::snapshotInto(host, *rOldP, 1 + 1) &&
                               rOldP->pl[2].botRope == 0.f && rOldP->tun.gutter == host.tun.gutterNow(),
                           "THE ROPE's rope reaches the guests: the bot turning it, as far as it has come, not a guitar; a host before "
                           "it sends none, THE GUTTER read as before (0.3.27)");
+                    // (0.3.29: BARE HANDS: each hand's bare flag with the players' input, and in a byte of its own after
+                    // THE ROPE's the players the hands rules play for; an older host sends none: nobody on them)
+                    host.pl[3].in.hand[0].tracked = host.pl[3].in.hand[0].bare = true;
+                    host.pl[3].in.hand[1].tracked = true; host.pl[3].in.hand[1].bare = false;
+                    host.pl[3].onHands = true;
+                    std::unique_ptr<Game> hP(new Game), hOldP(new Game);
+                    hOldP->pl[3].onHands = true;
+                    CHECK(Net::snapshotInto(host, *hP) && hP->pl[3].onHands && !hP->pl[0].onHands && !hP->pl[1].onHands &&
+                              !hP->pl[2].onHands && hP->pl[3].in.hand[0].tracked && hP->pl[3].in.hand[0].bare &&
+                              hP->pl[3].in.hand[1].tracked && !hP->pl[3].in.hand[1].bare && std::fabs(hP->pl[2].botRope - 0.5f) < 0.07f &&
+                              Net::snapshotInto(host, *hOldP, 1) && !hOldP->pl[3].onHands && hOldP->pl[3].in.hand[0].bare,
+                          "BARE HANDS: a bare hand and the players on the hands rules reach the guests; a host before it sends "
+                          "who plays on them as nobody (0.3.29)");
+                    {   // (RELEASE: SWING, 0.3.29's third MOJO build: the tracked byte's 4, in the input a player sends the
+                        // host, whose game measures the throw; the snapshot's players are drawn only and don't carry it)
+                        PlayerInput sw = host.pl[3].in, got, gotW, fing;
+                        sw.hand[0].swing = true;
+                        sw.hand[1].swing = true;   // (on a controller: never sent as SWING)
+                        PlayerInput fi = sw;
+                        fi.hand[0].swing = false;
+                        CHECK(Net::inputInto(sw, got) && got.hand[0].tracked && got.hand[0].bare && got.hand[0].swing &&
+                                  got.hand[1].tracked && !got.hand[1].bare && !got.hand[1].swing &&
+                                  Net::inputInto(fi, fing) && fing.hand[0].bare && !fing.hand[0].swing &&
+                                  Net::inputInto(sw, gotW, true) && gotW.hand[0].bare && gotW.hand[0].swing && !gotW.hand[1].swing,
+                              "... a bare hand on RELEASE: SWING reaches the host as SWING (a controller never; FINGERS not)");
+                    }
+                    host.pl[3].in.hand[0].bare = false;
+                    host.pl[3].onHands = false;
                     host.pl[2].botRope = host.pl[0].botRope = 0.f;
                     host.pl[1].isBot = host.pl[2].isBot = false;
                     host.pl[0].botProp = 0.f;
@@ -978,7 +1006,7 @@ int main() {
                 const Ball& sf = seen.fire[2][0];
                 CHECK(read && seen.ahead.fireKnown && std::fabs(seen.ahead.snapNow - 31.25f) < 1e-3f && std::fabs(sf.spin.y - 2.f) < 0.01f &&
                       sf.bounces == 1, "FIREBALL BLITZ: the snapshot carries each flying fireball's spin and bounces, and the host's clock (0.3.24)");
-                CHECK(guest(old, 2 + 4 + 1 + 1 + 1 + 1) && !old.ahead.fireKnown && old.fire[2][0].state == BallState::Flying && old.fire[2][0].spin.y == 0.f,
+                CHECK(guest(old, 2 + 4 + 1 + 1 + 1 + 1 + 1) && !old.ahead.fireKnown && old.fire[2][0].state == BallState::Flying && old.fire[2][0].spin.y == 0.f,
                       "... a host before 0.3.24 sends none: the fireballs read as before");
                 const float lead = 0.2f, dt = 1.f / 72;
                 const Vec3 at = sf.pos;
@@ -1012,7 +1040,7 @@ int main() {
                 const bool t3read = guest(t3, 0);
                 CHECK(t3read && t3.tun.blitzTeams && t3.teamsNow() == TEAMS_3V1 && t3.team(2) == 1 && t3.team(0) == 0 && t3.maxHealth(2) == 15,
                       "FIREBALL BLITZ in teams: the guest plays the host's 3 v 1 (0.3.24)");
-                CHECK(guest(older, 1 + 1 + 1 + 1) && !older.tun.blitzTeams && older.teamsNow() == TEAMS_FFA && older.team(2) == 2,
+                CHECK(guest(older, 1 + 1 + 1 + 1 + 1) && !older.tun.blitzTeams && older.teamsNow() == TEAMS_FFA && older.team(2) == 2,
                       "... a host before 0.3.24 (its TEAMS set to 3 v 1 for FOUR CORNERS): everyone for themselves, as it played");
                 host.tun.matchVersion = Tunables::kVerBlitzTeams - 1;   // (an older player in the room)
                 Game fair;
@@ -1179,6 +1207,17 @@ int main() {
         H.game.tun.throwPower = H.game.tun.knuckleReturns = 0;
         H.game.tun.matchVersion = Tunables::kVerAll;
         pump(hs, 0.5);
+        // THE PICKUP (0.3.29): bit 6 of the same byte, so a player looking ahead takes the ball off the spawner as the
+        // host will: near the palm with every player on 0.3.29; with a 0.3.28 player in the match, the old way
+        CHECK(H.game.tun.pickupCloseNow() && B.game.tun.pickupCloseNow() && !B.game.tun.pickupOldWay,
+              "THE PICKUP: near the palm, the host's and the players' (0.3.29)");
+        H.game.tun.matchVersion = Tunables::kVerPickup - 1;
+        pump(hs, 0.5);
+        CHECK(!H.game.tun.pickupCloseNow() && B.game.tun.pickupOldWay && !B.game.tun.pickupCloseNow(),
+              "... a player on 0.3.28 in the match: the old way, for the host and the players");
+        H.game.tun.matchVersion = Tunables::kVerAll;
+        pump(hs, 0.5);
+        CHECK(B.game.tun.pickupCloseNow(), "... and near the palm again once they have left");
         // THE GUTTER (0.3.27): the host's reaches the players, so their collision has it too; a player on 0.3.26: none
         H.game.tun.gutter = 2;
         pump(hs, 0.5);
@@ -1303,9 +1342,14 @@ int main() {
         lesson(12.0);   // (longer than the relay's TIMEOUT, 10 s)
         T.net.submitTraining(1, 30.f, 5, 5);
         lesson(0.5);
-        T.net.requestBoard(1, 0);
-        lesson(1.0);
-        const Net::Board* bd = T.net.board(1, 0);
+        // (its answer waited for, up to 5 s, asked again each second: a fixed second failed once on a busy machine, the
+        // PICO session's run of 2026-12-05 with the PICO emulator up; the rerun passed)
+        const Net::Board* bd = nullptr;
+        for (int k = 0; k < 10 && !(bd && bd->players >= 1 && bd->myPlace >= 1); ++k) {
+            if (k % 2 == 0) T.net.requestBoard(1, 0);
+            lesson(0.5);
+            bd = T.net.board(1, 0);
+        }
         CHECK(was && T.net.onlineReady() && T.net.mode() == Net::Mode::Offline,
               "TRAINING: after a 12 s lesson still online, and still offline (the upkeep runs no practice or room)");
         CHECK(bd && bd->players >= 1 && bd->myPlace >= 1,

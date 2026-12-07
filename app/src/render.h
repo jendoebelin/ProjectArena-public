@@ -9,11 +9,12 @@
 
 // SH_LIGHTMAP: baked (Cycles) diffuse lighting in the diffuse texture (uv1) x tint, plus glossy reflections of the
 // arena: emissive.rgb = specular colour F0, emissive.a = gloss strength.
-enum ShaderKind : uint32_t { SH_LIT = 0, SH_COURTMASK = 1, SH_ADDITIVE = 2, SH_UNLIT = 3, SH_TRANSLUCENT = 4, SH_LIGHTMAP = 5 };
+enum ShaderKind : uint32_t { SH_LIT = 0, SH_COURTMASK = 1, SH_ADDITIVE = 2, SH_UNLIT = 3, SH_TRANSLUCENT = 4, SH_LIGHTMAP = 5, SH_ARENA_REFLECTION = 6 };
 // material flags: bit 0 two-sided; bit 4 avatar pattern (SH_LIT: the DrawParams pattern mask on uv0);
 // bits 8..11 avatar colour channel (1 primary, 2 secondary, 3 glow, 4 skin, 5 visor, 6 hair, 7 trim; 0 = none),
-// or a team end's light / glow / glass (8 the blue end, 9 the orange end: NATIONS recolours them, setSideColors)
-enum : uint32_t { MAT_TWOSIDED = 1, MAT_PATTERN = 16, MAT_DESIGN = 32, MAT_CLOTH = 64 };   // CLOTH: garment fabric   // DESIGN: mask texture R trim, G glow, B white
+// or a team end's light / glow / glass (8 the blue end, 9 the orange end: NATIONS recolours them, setSideColors);
+// bit 7 a soft line (SH_ADDITIVE: a ribbon turned about its line to face the eye, render.cpp kVS uSoftLine)
+enum : uint32_t { MAT_TWOSIDED = 1, MAT_PATTERN = 16, MAT_DESIGN = 32, MAT_CLOTH = 64, MAT_SOFTLINE = 128 };   // CLOTH: garment fabric   // DESIGN: mask texture R trim, G glow, B white
 inline uint32_t matChannel(uint32_t flags) { return (flags >> 8) & 15u; }
 // SH_LIT: emissive.a = gloss (reflections of the arena; visors, polished armour)
 
@@ -116,6 +117,11 @@ public:
     // a BUILD's grid (<name>.grd, tools/bake_build_shapes.py) as a 3D texture; its box's corner and 1 / size; 0 if missing
     GLuint loadShapeGrid(const char* name, float mn[3], float inv[3]);
     bool init();
+    bool hasArenaReflection() const { return arenaCube_ != 0; }
+    // (the bake has the default ends: a country or a SIDE COLOR needs the live mirrors; a crowd flare alone keeps it,
+    // or every cheer swapped the floor between the two looks for a second: the code review, 2026-12-06)
+    bool canReflectArenaFloor() const { return arenaCube_ && floorHex_ && !customSides_ && eye_.y > 0.01f; }
+    void drawArenaFloorReflection(float brightness, float fadeDepth, float downShare);
     bool loadModel(const char* name, Model& out);
     // a model from memory (gltf_model.cpp: a controller's model, 0.3.28), its freeing, and textures from memory
     bool createModel(Model& m, const void* verts, uint32_t nv, bool skinned, const uint32_t* idx, uint32_t ni,
@@ -129,7 +135,7 @@ public:
     void beginEye(const Mat4& view, const Mat4& proj, const Vec3& eyePos);
     void setTeamColors(const float c0[4], const float c1[4], float glow0, float glow1);
     // NATIONS: the two ends' colours for the arena's team-marked materials (channels 8 / 9); off = as built
-    void setSideColors(bool on, const float c0[3], const float c1[3]);
+    void setSideColors(bool on, const float c0[3], const float c1[3], bool custom);   // custom: a country or SIDE COLOR
     // simple geometry
     void drawSphere(const Vec3& c, float r, const float rgba[4], bool additive);
     void drawBox(const Mat4& model, const float rgba[4], bool additive);
@@ -208,14 +214,16 @@ public:
 
 private:
     GLuint loadTexture(const std::string& rel, bool srgb);
+    GLuint floorHex_ = 0, arenaCube_ = 0;   // arena_reflection.cube and the end zones' hex: the floor's baked reflection
     GLuint prog_ = 0;
     GLuint depthProg_ = 0, alphaProg_ = 0;
-    bool sidesOn_ = false;
+    bool sidesOn_ = false, customSides_ = false;
     float side_[2][3] = {{0.1f, 0.7f, 1.0f}, {1.0f, 0.4f, 0.1f}};
     GLint dMVP_ = -1, dModel_ = -1, dDepthVP_ = -1, dDepthView_ = -1, dNearFar_ = -1, dLayer_ = -1, dTex_ = -1, dCol_ = -1;
     GLint uShape_ = -1, uShapeMin_ = -1, uShapeInv_ = -1;
     GLint uChestMotion_ = -1, uBeardMotion_ = -1;
     GLint uUVOff_ = -1, uErode_ = -1, uRefl_ = -1, uRim_ = -1, uPattern_ = -1, uPatCol_ = -1, uPatGlow_ = -1;
+    GLint uSoftLine_ = -1, uEyeM_ = -1, uSoftMin_ = -1;
     GLint uSkinned_ = -1, uBones_ = -1, uBend_ = -1, uPelvis_ = -1, uTwist_ = -1, uTw_ = -1, uSwish_ = -1, uSw_ = -1, uSwC_ = -1, uSwP_ = -1, uSwF_ = -1, uDesign_ = -1, uDesCol_ = -1, uDesGlow_ = -1;
     GLint uChar_ = -1, uCloth_ = -1, uSkin_ = -1, uHair_ = -1, uEyeball_ = -1, uLid_ = -1, uLidA_ = -1, uLidB_ = -1, uLidT_ = -1, uLidG_ = -1, uLidY_ = -1, uLidS_ = -1, uLidUV_ = -1, uEyeCol_ = -1, uCharPBR_ = -1, uTuck_ = -1, uTuckC_ = -1, uDecals_ = -1, uDecalM_ = -1;
     bool charPBR_ = true;

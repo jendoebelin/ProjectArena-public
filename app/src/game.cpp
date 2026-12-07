@@ -271,6 +271,8 @@ Vec3 Game::handVelocity(int p, int h, float t) const {
     int newest = (hs.histHead + 63) & 63;
     int oldest = newest, seen = 1;
     const bool hands = pl[p].onHands;
+    // (HANDS: a bare hand on RELEASE: SWING over its own window: Tunables::swingThrowWindow)
+    const float window = hands && pl[p].in.hand[h].bare && pl[p].in.hand[h].swing ? tun.swingThrowWindow : tun.throwVelocityWindow;
     for (int i = 1; i < hs.histN; ++i) {
         int k = (newest - i + 64) & 63;
         // (HANDS: only from samples where the hand was seen, once there are enough of them: on hands, one lost behind the
@@ -285,7 +287,7 @@ Vec3 Game::handVelocity(int p, int h, float t) const {
         // (counted back from the newest sample, not from `t`: a player's samples online are timed by their headset
         // and run a fixed delay behind the host's clock, which cut the window short and made throws faster, owner's
         // tests 2026-11-11; the same as before wherever the newest sample is now)
-        if (hs.histT[newest] - hs.histT[k] >= tun.throwVelocityWindow) break;
+        if (hs.histT[newest] - hs.histT[k] >= window) break;
     }
     float dt = hs.histT[newest] - hs.histT[oldest];
     if (dt <= 1e-4f) return {};
@@ -747,6 +749,24 @@ static void advanceFlight(Ball& b, const Tunables& tun, float h) {
 // turned about the throw by -1, -1/2, +1/2 and +1 of curveAssistDeg, each at its rate and that times 1 -/+ curveAssistPct;
 // it stops at the first surface or past the target's plane. The spin whose flight passes nearest the target is kept
 // (its own on a tie): so a curve meant for them bends a little more their way, as the reference game's did
+Vec3 Game::bendOver(const Vec3& vel, Vec3 spin, float dist) const {
+    const float sp = length(vel), sl = length(spin);
+    if (sp < 0.1f) return {};
+    if (sl > tun.maxSpin) spin *= tun.maxSpin / sl;
+    const Vec3 d0 = vel / sp;
+    Ball f;
+    f.state = BallState::Flying;
+    f.vel = vel;
+    f.speedLimit = sp;
+    f.spin = spin;
+    const float step = 1.f / 240.f;
+    for (int i = 0; i < 2400 && dot(f.pos, d0) < dist; ++i) {
+        advanceFlight(f, tun, step);
+        f.pos += f.vel * step;
+    }
+    return f.pos - d0 * dot(f.pos, d0);
+}
+
 Vec3 Game::curveAssistSpin(int p, const Vec3& from, const Vec3& dir, float speed, const Vec3& spin) const {
     if (length(spin) < 1.f) return spin;
     const int q = aimTarget(p, from, dir);
@@ -1671,10 +1691,9 @@ void Game::stepPlayer(int p, float dt) {
                 } else {
                     launch(p, h, normalize(v), throwSpeedFromHandSpeed(sp, p), peakAngVel(p, h, now));
                 }
-            } else if (grabbable(b) &&
-                       ((pressed && length(launcherPoint(p, h) - b.pos) < 0.25f * (s.onHands ? tun.handsReach : 1.f)) ||
-                        (hi.trigger > 0.5f && inReach(p, h, b.pos, catchReach(p))))) {
+            } else if (grabbable(b) && pickupInReach(p, h, b.pos, pressed, hi.trigger)) {
                 // off the spawner: a trigger press at the ball, or a swing through it with the trigger already held
+                // (THE PICKUP, 0.3.29: either only near the palm)
                 b.state = BallState::Held; b.heldHand = h; b.vel = {};
                 emit(EventType::Grab, p, h, b.pos);
             } else if (hi.trigger > 0.5f && (b.state == BallState::Flying || b.state == BallState::Returning) &&
@@ -1823,9 +1842,7 @@ void Game::lookAhead(int L, float lead, float dt) {
             if (!hi.tracked) continue;
             const bool pressed = hi.trigger > 0.55f && ahead.prevTrig[h] <= 0.55f;
             const float reach = catchReach(L);
-            const bool grab = grabbable(mb) &&
-                              ((pressed && length(launcherPoint(L, h) - mb.pos) < 0.25f * (me.onHands ? tun.handsReach : 1.f)) ||
-                               (hi.trigger > 0.5f && inReach(L, h, mb.pos, reach)));
+            const bool grab = grabbable(mb) && pickupInReach(L, h, mb.pos, pressed, hi.trigger);   // (THE PICKUP, 0.3.29)
             const bool caught = hi.trigger > 0.5f && flying(mb) && (!me.onHands || now >= mb.catchFrom) &&
                                 inReach(L, h, drawn, reach);   // (your own ball, always; HANDS: not straight back)
             if (grab || caught) { ahead.held = true; ahead.heldHand = h; ahead.heldAt = now; }

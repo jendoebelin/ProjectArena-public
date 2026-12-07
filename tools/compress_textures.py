@@ -114,15 +114,25 @@ def block_for(name):
     return (8, 8) if re.match(r'open_(court_lm|env_lm|sky)$', name) else (4, 4)
 
 
+def _run_enc(args, what):
+    """astcenc once more if it fails: on Windows a file it writes can be held for a moment by another program (a virus
+    scan); both failures' own messages if the second fails too (the decode's exit code went unchecked, so a failed
+    decode showed as PIL's UnidentifiedImageError on d.png: the Commentators session, 2026-12-03)"""
+    errs = []
+    for _ in range(2):
+        r = subprocess.run([ENC] + args + ['-silent'], capture_output=True)
+        if not r.returncode:
+            return
+        errs.append('exit %d: %s' % (r.returncode, (r.stderr or r.stdout).decode(errors='replace').strip()[:200]))
+    raise RuntimeError('astcenc %s failed twice (%s)' % (what, ' / '.join(errs)))
+
+
 def _astc(level, colour, block, tmp):
     src, dst, dec = os.path.join(tmp, 'l.png'), os.path.join(tmp, 'l.astc'), os.path.join(tmp, 'd.png')
     Image.fromarray(level, 'RGBA').save(src)
-    mode = '-cs' if colour else '-cl'
-    r = subprocess.run([ENC, mode, src, dst, '%dx%d' % block] + list(ENC_FLAGS) + ['-silent'], capture_output=True)
-    if r.returncode:
-        raise RuntimeError(r.stderr.decode(errors='replace')[:200])
+    _run_enc(['-cs' if colour else '-cl', src, dst, '%dx%d' % block] + list(ENC_FLAGS), 'encode')
     data = open(dst, 'rb').read()[16:]
-    r = subprocess.run([ENC, '-ds' if colour else '-dl', dst, dec, '-silent'], capture_output=True)
+    _run_enc(['-ds' if colour else '-dl', dst, dec], 'decode')
     back = np.asarray(Image.open(dec).convert('RGBA'))
     return data, back
 

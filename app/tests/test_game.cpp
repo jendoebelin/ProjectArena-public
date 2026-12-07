@@ -12,6 +12,9 @@
 #include "../src/flight_sound.h"
 #include "../src/sound_levels.h"
 #include "../src/motion_log.h"
+#include "../src/effort.h"
+#include "../src/body_map.h"
+#include "../src/units.h"
 #include <chrono>
 #include <functional>
 #include <string>
@@ -74,7 +77,7 @@ static void run(Game& g, PlayerInput* in, float seconds, std::vector<GameEvent>*
 }
 
 static void grabBall(Game& g, PlayerInput* in, int h = 1) {
-    Vec3 off = in[0].hand[h].grip.q.rotate(g.tun.launcherOffset);
+    Vec3 off = in[0].hand[h].grip.q.rotate(g.holdLocal(h));   // (the palm on it: THE PICKUP, 0.3.29; the launcher before)
     in[0].hand[h].grip.p = g.pl[0].ball.pos - off;
     in[0].hand[h].trigger = 1;
     stepCopy(g, in);
@@ -1407,7 +1410,7 @@ static void botTests(const std::vector<CollisionTri>& tris) {
             int comes = 0, punched = 0, hitBot = 0, hitMe = 0, ownHits = 0, thrown = 0;
             bool coming = false;
             int f = -1;
-            Vec3 dir{1, 0, 0};
+            Vec3 dir{1, 0, 0}, took{}, from{};
             HandInput h0 = standing(g, 0).hand[0];
             for (float t = 0; t < 300.f; t += 1.f / 72) {
                 const Ball& b = g.pl[1].ball;
@@ -1424,17 +1427,23 @@ static void botTests(const std::vector<CollisionTri>& tris) {
                     if (tt < 0.6f && std::fabs(meet.z) < 2.f && meet.y > 0.3f && meet.y < 2.4f) in[0].hand[1].grip = {q, at - kOff};
                 }
                 if (throws) {   // the left hand: takes its ball, swings at 6.5 m/s toward the bot's chest, lets go
+                    // (THE PICKUP, 0.3.29: taken with the palm on it, then the hand draws back over 10 frames to where it
+                    // took the ball before, 25 cm out, so the throws leave from where they did)
                     const Ball& mine = g.pl[0].ball;
+                    constexpr int kBack = 10;
                     if (f < 0 && g.match == MatchState::InProgress && mine.state == BallState::Idle) {
                         f = 0;
                         h0 = standing(g, 0).hand[0];
-                        h0.grip.p = mine.pos - h0.grip.q.rotate(g.tun.launcherOffset);
+                        took = mine.pos - h0.grip.q.rotate(g.holdLocal(0));
+                        from = mine.pos - h0.grip.q.rotate(g.tun.launcherOffset);
+                        h0.grip.p = took;
                         h0.trigger = 1;
                     } else if (f >= 0) {
-                        if (f == 1) { dir = normalize(g.chestPoint(1) - g.launcherPoint(0, 0)); ++thrown; }
-                        if (f >= 1 && f < 16) h0.grip.p += dir * (6.5f / 72);
-                        if (f == 16) h0.trigger = 0;
-                        if (++f > 60) { f = -1; h0 = standing(g, 0).hand[0]; }
+                        if (f >= 1 && f <= kBack) h0.grip.p = lerp(took, from, (float)f / kBack);
+                        if (f == kBack + 1) { dir = normalize(g.chestPoint(1) - g.launcherPoint(0, 0)); ++thrown; }
+                        if (f >= kBack + 1 && f < kBack + 16) h0.grip.p += dir * (6.5f / 72);
+                        if (f == kBack + 16) h0.trigger = 0;
+                        if (++f > kBack + 60) { f = -1; h0 = standing(g, 0).hand[0]; }
                     }
                     in[0].hand[0] = h0;
                 }
@@ -1979,6 +1988,11 @@ static void recordTests(const std::vector<CollisionTri>& tris) {
             const std::string dir = std::string(tmp), file = dir + "/replay_20261201_120000.parp";
             rec::KeptMatch keep = *m;
             keep.look[1].suit = 7;
+            {   // (BARE HANDS, 0.3.29: a bare left hand, the right on its controller)
+                rec::KeptPlayer& kp = keep.frames[keep.frames.size() / 2].pl[1];
+                kp.tracked[0] = kp.tracked[1] = kp.bare[0] = true;
+                kp.bare[1] = false;
+            }
             rec::SavedRoom room;
             room.experimental = false; room.players = 2; room.rules = {1, 0, -1, 60, 0, 3};
             const bool saved = rec::saveMatch(file, keep, 1764590400, room);
@@ -2001,6 +2015,11 @@ static void recordTests(const std::vector<CollisionTri>& tris) {
             if (tf) { std::fseek(tf, 0, SEEK_END); size = std::ftell(tf); std::fclose(tf); }
             std::printf("       saved: %.2f MB for %.1f s (%d players)\n", size / 1e6, keep.seconds(), keep.np);
             CHECK(saved && same, "MY REPLAYS: a match saved and read back as it was (its names, looks, rules, frames and events)");
+            {
+                const PlayerInput bi = loaded && mid < back.frames.size() ? back.input(mid, 1) : PlayerInput{};
+                CHECK(bi.hand[0].tracked && bi.hand[0].bare && bi.hand[1].tracked && !bi.hand[1].bare,
+                      "BARE HANDS: a bare hand saved and read back bare, the other on its controller (none drawn in the bare one)");
+            }
             {   // (a file from a test build of 0.3.28 with MY NAME IN CLIPS, taken out before it shipped: a CLPN section after
                 // "END!", a byte a player. Read as any other, the names in it)
                 const std::string cf = dir + "/replay_20261201_120003.parp";
@@ -2698,6 +2717,304 @@ static void octagonTests(const std::vector<CollisionTri>& tris) {
         char msg[96];
         std::snprintf(msg, sizeof msg, "the bots dodge by their level: 20 fireballs, ROOKIE hit %d times, UNBEATABLE %d", hit[0], hit[1]);
         CHECK(hit[1] <= 4 && hit[0] >= hit[1] + 6, msg);
+    }
+}
+
+// UNITS (0.3.29): what the game shows, in metric or US standard units
+static void testUnits() {
+    std::printf("[units]\n");
+    using namespace units;
+    CHECK(speed(24.72, false) == "89 KM/H" && speed(24.72, true) == "55 MPH", "a speed: 89 KM/H is 55 MPH");
+    CHECK(speed(11.0, true) == "25 MPH" && speedValue(26.82, true) == 60, "11 m/s is 25 MPH, 26.82 m/s 60");
+    CHECK(distance(64, false) == "64 M" && distance(64, true) == "210 FT", "a distance: 64 M is 210 FT");
+    CHECK(distance(2.5, false) == "2.5 M" && distance(2.5, true) == "8.2 FT", "a short one with a decimal: 2.5 M, 8.2 FT");
+    CHECK(distance(1500, false) == "1.5 KM" && distance(1500, true) == "4921 FT", "a long one: 1.5 KM, 4921 FT");
+    CHECK(distance(1600, true) == "5249 FT" && distance(1610, true) == "1.0 MI", "feet up to a mile, then miles");
+    CHECK(distance(25000, false) == "25 KM" && distance(25000, true) == "16 MI", "past ten: whole kilometres and miles");
+    {
+        const Scale s = distanceScale(3000, true);
+        CHECK(std::string(s.name) == "MI" && number(1200 * s.perMetre) == "0.7", "a total's parts in its unit (1200 M of 3 KM: 0.7 MI)");
+    }
+    CHECK(height(1.73, false) == "1.73 M" && height(1.73, true) == "5 FT 8 IN", "a height: 1.73 M is 5 FT 8 IN");
+    CHECK(height(1.83, true) == "6 FT" && height(1.80, true) == "5 FT 11 IN", "6 FT on the foot; 1.80 M is 5 FT 11 IN");
+    CHECK(shortLength(0.46, false) == "46 CM" && shortLength(0.46, true) == "18 IN", "a short length: 46 CM is 18 IN");
+    CHECK(shortLength(0.12, true) == "5 IN" && shortLength(0.25, true) == "10 IN" && shortLength(0.40, true) == "16 IN",
+          "THE GUTTER: 12, 25, 40 CM are 5, 10, 16 IN");
+    CHECK(signedCm(0, false) == "0 CM" && signedCm(2, false) == "+2 CM" && signedCm(-3, false) == "-3 CM", "HAND POSITION in CM");
+    CHECK(signedCm(0, true) == "0 IN" && signedCm(2, true) == "+0.8 IN" && signedCm(-3, true) == "-1.2 IN", "... and in inches");
+    const std::string power = "THESE BREAK ONLY FOR A FAST BALL: 11 METRES A SECOND.";
+    CHECK(text(power, false) == power, "a coach's line in metres a second, metric: as it is");
+    CHECK(text(power, true) == "THESE BREAK ONLY FOR A FAST BALL: 25 MILES AN HOUR.", "... standard: 25 MILES AN HOUR");
+    CHECK(text("SWING FROM THE SHOULDER AND FOLLOW THROUGH.", true) == "SWING FROM THE SHOULDER AND FOLLOW THROUGH.",
+          "a line with no speed: as it is");
+}
+
+// EFFORT's body map (0.3.29): one smooth figure, front and back, the right parts on the right sides
+static void testBodyMap() {
+    std::printf("[body map]\n");
+    using namespace bodymap;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<Texel> t = build();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(t.size() == (size_t)kW * kH, "front and back, one texture's pixels");
+    CHECK(!t[0].alpha && !t[kW - 1].alpha && !t[t.size() - 1].alpha, "the corners clear");
+    int asym = 0, count[2][kColours] = {}, visor[2] = {}, top = kH, bottom = -1;
+    double sumX[2][2] = {}, nArm[2][2] = {};
+    for (int j = 0; j < kH; ++j)
+        for (int i = 0; i < kW; ++i) {
+            const Texel& x = t[(size_t)j * kW + i];
+            const int view = i / kCellW, ci = i % kCellW;
+            const Texel& m = t[(size_t)j * kW + view * kCellW + (kCellW - 1 - ci)];
+            if (std::abs((int)x.alpha - (int)m.alpha) > 2) ++asym;
+            if (x.body < 128) continue;
+            ++count[view][x.region];
+            if (x.visor > 128) ++visor[view];
+            for (int arm = 0; arm < 2; ++arm)
+                if (x.region == (arm ? effort::ARM_R : effort::ARM_L)) { sumX[view][arm] += ci; nArm[view][arm] += 1; }
+            if (view == 0) { top = std::min(top, j); bottom = std::max(bottom, j); }
+        }
+    CHECK(asym == 0, "each view's outline the same either side");
+    bool all = true;
+    for (int r = 0; r < effort::kRegions; ++r) all = all && (count[0][r] + count[1][r]) > 0;
+    CHECK(all, "every part the effort counts is on the figure");
+    CHECK(count[0][effort::CHEST] && count[0][effort::CORE] && !count[0][effort::BACK], "from the front: the chest and the core, no back");
+    CHECK(count[1][effort::BACK] && !count[1][effort::CHEST] && !count[1][effort::CORE], "from behind: the back, no chest or core");
+    CHECK(visor[0] > 0 && visor[1] == 0, "the visor from the front only");
+    const double mid = (kCellW - 1) * 0.5;
+    CHECK(sumX[0][1] / nArm[0][1] < mid && sumX[0][0] / nArm[0][0] > mid, "from the front, the right arm on the viewer's left");
+    CHECK(sumX[1][1] / nArm[1][1] > mid && sumX[1][0] / nArm[1][0] < mid, "from behind, on the right");
+    const float pix = (kY1 - kY0) / kH, yTop = kY1 - top * pix, yBottom = kY1 - (bottom + 1) * pix;
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "the figure stands 1 tall from its feet (%.3f to %.3f)", yBottom, yTop);
+    CHECK(yTop > 0.98f && yTop < 1.01f && yBottom > -0.01f && yBottom < 0.02f, msg);
+    {   // coloured: a part's own colour where it's all body, unshaded; clear outside
+        float col[effort::kRegions][3];
+        for (int r = 0; r < effort::kRegions; ++r) { col[r][0] = 0.1f * r; col[r][1] = 0.5f; col[r][2] = 1.f - 0.1f * r; }
+        const std::vector<Texel> one = {Texel{effort::LEGS, 255, 0, 255, 255}, Texel{effort::CORE, 255, 0, 0, 0}};
+        std::vector<uint8_t> px;
+        paint(one, col, px);
+        CHECK(px.size() == 8 && px[0] == 153 && px[1] == 128 && px[2] == 102 && px[3] == 255 && px[7] == 0,
+              "painted: each part its colour, the outside clear");
+    }
+    std::printf("  (the body map: %.0f ms)\n", ms);
+}
+
+// EFFORT (0.3.29): the effort estimate from a made-up player's tracking, at 90 Hz
+static void testEffort() {
+    std::printf("[effort]\n");
+    using effort::Tracker;
+    const float dt = 1.f / 90.f;
+    uint32_t seed = 12345;
+    auto rnd = [&]() {   // -1..1
+        seed = seed * 1664525u + 1013904223u;
+        return (float)((seed >> 8) & 0xFFFF) / 65535.f * 2.f - 1.f;
+    };
+    struct Body { Vec3 neck; Quat q; Vec3 hand[2]; };   // (the eyes: 8 cm above the neck and 8 cm ahead)
+    auto standing = [](float eye) {
+        Body b;
+        b.neck = {0, eye - 0.08f, 0};
+        b.hand[0] = {-0.25f, eye - 0.77f, 0};
+        b.hand[1] = {0.25f, eye - 0.77f, 0};
+        return b;
+    };
+    auto frame = [&](const Body& b, float jitHead, float jitHand, bool ctrl, bool threat) {
+        effort::Frame f;
+        f.head.q = b.q;
+        f.head.p = b.neck + b.q.rotate(Vec3{0, 0.08f, -0.08f}) + Vec3{rnd(), rnd(), rnd()} * jitHead;
+        f.headOk = true;
+        for (int h = 0; h < 2; ++h) {
+            f.hand[h].p = b.hand[h] + Vec3{rnd(), rnd(), rnd()} * jitHand;
+            f.handOk[h] = true;
+        }
+        f.controller[0] = f.controller[1] = ctrl;
+        f.threat = threat;
+        return f;
+    };
+    auto run = [&](Tracker& t, float secs, const std::function<Body(float)>& at, float jitHead = 0, float jitHand = 0,
+                   bool ctrl = true, const std::function<bool(float)>& threat = nullptr) {
+        const int n = (int)std::lround(secs / dt);
+        for (int i = 0; i < n; ++i) {
+            const float s = (float)i * dt;
+            t.step(frame(at(s), jitHead, jitHand, ctrl, threat && threat(s)), dt);
+        }
+    };
+    auto still = [&](float) { return standing(1.62f); };
+    char msg[200];
+
+    // standing still: the height, the body, 1.3 METs and nothing else
+    Tracker st;
+    st.setDay(20261205);
+    st.beginMatch();
+    run(st, 60.f, still);
+    const float M = st.massKg();
+    const double rest60 = 1.3 * M / 60.0;
+    std::snprintf(msg, sizeof msg, "effort: standing, the eyes read at %.3f m: a body of %.1f kg; a minute %.3f kcal (1.3 METs: %.3f)",
+                  st.eyeHeight, M, st.last.kcal, rest60);
+    CHECK(std::fabs(st.eyeHeight - 1.62f) < 0.011f && M > 66 && M < 72 && std::fabs(st.last.kcal - rest60) < 0.03 * rest60, msg);
+    CHECK(st.last.ducks == 0 && st.last.dodges == 0 && st.last.throws == 0 && st.last.moved < 0.01 &&
+              st.last.armPath[0] + st.last.armPath[1] < 0.01, "effort: standing still: no ducks, dodges, steps or swings");
+    float heat[effort::kRegions];
+    st.last.heat(heat);
+    bool cold = true;
+    for (float x : heat) cold = cold && x == 0.f;
+    CHECK(cold, "effort: standing still: nothing on the body map");
+
+    // jitter never counts: the headset's and controllers' (1.5 mm), hands' (4 mm)
+    Tracker jc, jh;
+    jc.beginMatch();
+    jh.beginMatch();
+    run(jc, 60.f, still, 0.0015f, 0.0015f, true);
+    run(jh, 60.f, still, 0.0015f, 0.004f, false);
+    std::snprintf(msg, sizeof msg, "effort: jitter: controllers %+.1f%%, hands %+.1f%% over standing; swings %.2f m, steps %.2f m",
+                  100.0 * (jc.last.kcal / st.last.kcal - 1), 100.0 * (jh.last.kcal / st.last.kcal - 1),
+                  jh.last.armPath[0] + jh.last.armPath[1], jh.last.moved);
+    CHECK(jc.last.kcal < st.last.kcal * 1.03 && jh.last.kcal < st.last.kcal * 1.06 &&
+              jh.last.armPath[0] + jh.last.armPath[1] < 1.0 && jh.last.moved < 0.05 && jh.last.ducks == 0, msg);
+
+    // nodding and looking around move the eyes, not the body
+    Tracker nd;
+    nd.beginMatch();
+    run(nd, 30.f, [&](float s) {
+        Body b = standing(1.62f);
+        b.q = Quat::axisAngle({0, 1, 0}, 0.8f * std::sin(1.3f * s)) * Quat::axisAngle({1, 0, 0}, 0.5f * std::sin(6.2832f * s));
+        return b;
+    });
+    std::snprintf(msg, sizeof msg, "effort: nodding and turning the head for 30 s: %.3f kcal (standing: %.3f), steps %.2f m",
+                  nd.last.kcal, rest60 / 2, nd.last.moved);
+    CHECK(nd.last.kcal < rest60 / 2 * 1.02 && nd.last.moved < 0.01 && nd.last.ducks == 0, msg);
+
+    // ducks: ten of 40 cm, down and up in a second; the legs worked hardest
+    Tracker dk;
+    dk.beginMatch();
+    run(dk, 10.f, still);
+    run(dk, 25.f, [&](float s) {
+        Body b = standing(1.62f);
+        const float c = std::fmod(s, 2.5f), d = c < 1.f ? 0.40f * 0.5f * (1.f - std::cos(6.2832f * c)) : 0.f;
+        b.neck.y -= d;
+        b.hand[0].y -= d;
+        b.hand[1].y -= d;
+        return b;
+    });
+    const double duckKcal = dk.last.kcal - 1.3 * M * 35.0 / 3600.0;
+    dk.last.heat(heat);
+    std::snprintf(msg, sizeof msg, "effort: ten 40 cm ducks: %d counted, deepest %.2f m, %.2f kcal for them (about 1.9), legs %.2f core %.2f back %.2f",
+                  dk.last.ducks, dk.last.deepestDuck, duckKcal, heat[effort::LEGS], heat[effort::CORE], heat[effort::BACK]);
+    CHECK(dk.last.ducks == 10 && std::fabs(dk.last.deepestDuck - 0.40f) < 0.03f && duckKcal > 1.4 && duckKcal < 2.4 &&
+              heat[effort::LEGS] == 1.f && heat[effort::ARM_R] < 0.05f, msg);
+
+    // a throw: the right hand back behind the shoulder, then forward at 10 m/s at its fastest
+    Tracker th;
+    th.beginMatch();
+    run(th, 5.f, still);
+    {
+        const Vec3 rest{0.25f, 0.85f, 0}, back{0.30f, 1.45f, 0.50f};
+        bool thrown = false;
+        for (int i = 0; i < (int)(2.5f / dt); ++i) {
+            const float s = (float)i * dt;
+            Body b = standing(1.62f);
+            if (s < 0.3f) {
+                b.hand[1] = lerp(rest, back, 0.5f * (1.f - std::cos(kPi * s / 0.3f)));
+            } else if (s < 0.55f) {
+                const float u = (s - 0.3f) / 0.25f;
+                b.hand[1] = back;
+                b.hand[1].z -= 1.25f * (u - std::sin(6.2832f * u) / 6.2832f);   // (forward: 5 m/s on average, 10 at u = 0.5)
+            } else {
+                Vec3 end = back;
+                end.z -= 1.25f;
+                b.hand[1] = s < 1.5f ? end : lerp(end, rest, 0.5f * (1.f - std::cos(kPi * std::min(1.f, s - 1.5f))));
+            }
+            th.step(frame(b, 0, 0, true, false), dt);
+            if (!thrown && s >= 0.45f) {
+                th.onThrow(1);
+                thrown = true;
+            }
+        }
+    }
+    th.last.heat(heat);
+    std::snprintf(msg, sizeof msg, "effort: a 10 m/s throw: %d, hand %.1f m/s, %.0f J in %.0f W; right arm %.2f, chest %.2f, core %.2f, left arm %.2f",
+                  th.last.throws, th.last.fastestHand, th.last.bestThrowJ, th.last.bestThrowW, heat[effort::ARM_R],
+                  heat[effort::CHEST], heat[effort::CORE], heat[effort::ARM_L]);
+    CHECK(th.last.throws == 1 && th.last.fastestHand > 8.f && th.last.fastestHand < 11.f && th.last.bestThrowJ > 35.f &&
+              th.last.bestThrowJ < 70.f && th.last.bestThrowW > 150.f && th.last.bestThrowW < 900.f &&
+              heat[effort::ARM_R] == 1.f && heat[effort::ARM_L] < 0.2f && heat[effort::CHEST] > 0.3f, msg);
+
+    // a dodge: a quick 40 cm step aside while a ball comes; the same step with no ball isn't one
+    for (int withBall = 1; withBall >= 0; --withBall) {
+        Tracker dg;
+        dg.beginMatch();
+        run(dg, 5.f, still);
+        run(dg, 3.f, [&](float s) {
+            Body b = standing(1.62f);
+            const float x = s < 0.35f ? 0.40f * 0.5f * (1.f - std::cos(kPi * s / 0.35f)) : 0.40f;
+            b.neck.x += x;
+            b.hand[0].x += x;
+            b.hand[1].x += x;
+            return b;
+        }, 0, 0, true, [&](float s) { return withBall && s < 0.8f; });
+        std::snprintf(msg, sizeof msg, "effort: a quick step aside %s: %d dodges, %.2f m moved (0.28 past a lean)",
+                      withBall ? "with a ball coming" : "with no ball", dg.last.dodges, dg.last.moved);
+        CHECK(dg.last.dodges == withBall && std::fabs(dg.last.moved - 0.28) < 0.05, msg);
+    }
+
+    // a vigorous minute (punches at 1.5 a second, 6 m/s out, the body bobbing 3 cm): the estimate's sense
+    Tracker bx;
+    bx.beginMatch();
+    run(bx, 60.f, [&](float s) {
+        Body b = standing(1.62f);
+        const float bob = 0.015f * std::sin(12.566f * s);
+        b.neck.y += bob;
+        for (int h = 0; h < 2; ++h) {
+            b.hand[h] = {h ? 0.15f : -0.15f, 1.47f + bob, -0.25f};
+            const float c = std::fmod(s + (h ? 0.f : 0.6667f), 1.3333f);   // (each hand every 1.33 s, in turn)
+            float out = 0;   // (40 cm out in 0.105 s, 6 m/s at the fastest; back in 0.3)
+            if (c < 0.105f) out = 0.4f * 0.5f * (1.f - std::cos(kPi * c / 0.105f));
+            else if (c < 0.4f) out = 0.4f * 0.5f * (1.f + std::cos(kPi * (c - 0.105f) / 0.295f));
+            b.hand[h].z -= out;
+        }
+        return b;
+    });
+    std::snprintf(msg, sizeof msg, "effort: a vigorous minute: %.1f kcal (%.1f METs; live %.1f), fastest hand %.1f m/s",
+                  bx.last.kcal, bx.last.mets(), bx.liveMets(), bx.last.fastestHand);
+    CHECK(bx.last.mets() > 3.5f && bx.last.mets() < 8.f && bx.liveMets() > 0.7f * bx.last.mets(), msg);
+
+    // a taller player: the height read again each match
+    Tracker tl;
+    tl.beginMatch();
+    run(tl, 30.f, [&](float) { return standing(1.80f); });
+    std::snprintf(msg, sizeof msg, "effort: eyes at 1.80 m: read %.3f m, a body of %.1f kg (stature %.2f m)", tl.eyeHeight,
+                  tl.massKg(), tl.stature());
+    CHECK(std::fabs(tl.eyeHeight - 1.80f) < 0.011f && tl.massKg() > 83.f && tl.massKg() < 87.f, msg);
+
+    // spans: a new day starts TODAY afresh; a long gap counts nothing; LAST MATCH starts with each match
+    {
+        Tracker t = dk;
+        t.day = 20261205;
+        const double all = t.all.seconds;
+        t.setDay(20261206);
+        CHECK(t.today.seconds == 0 && t.all.seconds == all && t.day == 20261206, "effort: a new day starts TODAY afresh, ALL TIME kept");
+        t.step(frame(standing(1.62f), 0, 0, true, false), 1.0f);
+        CHECK(t.all.seconds == all, "effort: a frame after a second's gap counts nothing");
+        t.endMatch(true);
+        CHECK(t.all.matches == 1 && t.last.matches == 1, "effort: the match counted");
+        t.beginMatch();
+        CHECK(t.last.seconds == 0 && t.last.ducks == 0 && t.all.ducks == 10, "effort: LAST MATCH starts afresh with each match");
+    }
+
+    // effort.cfg: written and read back
+    {
+        Tracker a = th, b;
+        a.setDay(20261205);
+        const std::string path = "test_effort.cfg";
+        const bool saved = a.save(path), loaded = b.load(path);
+        std::remove(path.c_str());
+        CHECK(saved && loaded && b.day == 20261205 && std::fabs(b.eyeHeight - a.eyeHeight) < 0.001f &&
+                  std::fabs(b.all.kcal - a.all.kcal) < 1e-6 && b.all.throws == 1 &&
+                  std::fabs(b.last.bestThrowW - a.last.bestThrowW) < 0.01f &&
+                  std::fabs(b.today.region[effort::ARM_R] - a.today.region[effort::ARM_R]) < 1e-3,
+              "effort: effort.cfg written and read back");
+        Tracker c;
+        CHECK(!c.parse("all.kcal=nan\nall.ducks=-4\nall.dodges=1e30\nbogus\n") && c.all.kcal == 0 && c.all.ducks == 0 &&
+                  c.all.dodges == 0, "effort: damaged values are left out");
     }
 }
 
@@ -3455,7 +3772,7 @@ int main(int argc, char** argv) {
         std::printf("[swing through the idle ball with the trigger held]\n");
         PlayerInput in[2]; Game g = makeGame(tris, in);
         const int h = 1;
-        Vec3 off = in[0].hand[h].grip.q.rotate(g.tun.catcherOffset);
+        Vec3 off = in[0].hand[h].grip.q.rotate(g.holdLocal(h));   // (the palm through it: THE PICKUP, 0.3.29)
         in[0].hand[h].trigger = 1;                                   // trigger pulled early, hand still away
         in[0].hand[h].grip.p = g.pl[0].ball.pos - off + Vec3{0, 0, 0.6f};
         run(g, in, 0.1f);
@@ -3474,7 +3791,7 @@ int main(int argc, char** argv) {
         PlayerInput in[2]; Game g = makeGame(tris, in);
         const int h = 1;
         g.respawnBall(0);
-        const Vec3 off = in[0].hand[h].grip.q.rotate(g.tun.catcherOffset);
+        const Vec3 off = in[0].hand[h].grip.q.rotate(g.holdLocal(h));   // (the palm on it: THE PICKUP, 0.3.29)
         // still under the floor (the rings): a hand where it will come up takes nothing
         in[0].hand[h].trigger = 1;
         run(g, in, 0.3f);
@@ -4270,7 +4587,7 @@ int main(int argc, char** argv) {
         // now throw (still holding) past the foul line to recharge
         in[0] = standing(g, 0);
         in[0].hand[1].trigger = 1;
-        in[0].hand[1].grip.p = g.pl[0].ball.pos - in[0].hand[1].grip.q.rotate(g.tun.launcherOffset);
+        in[0].hand[1].grip.p = g.pl[0].ball.pos - in[0].hand[1].grip.q.rotate(g.holdLocal(1));   // (the palm on it)
         run(g, in, 0.05f);
         log.clear();
         swingAndRelease(g, in, normalize(Vec3{1, 0.05f, 0.5f}), 5.0f, log);
@@ -4358,7 +4675,7 @@ int main(int argc, char** argv) {
         for (const Place& pl : places)
             for (int now = 0; now < 2; ++now) {
                 PlayerInput in[2]; Game g = makeGame(tris, in);
-                g.tun.matchVersion = now ? Tunables::kVerAll : Tunables::kVerReach - 1;
+                g.tun.matchVersion = now ? Tunables::kVerPickup - 1 : Tunables::kVerReach - 1;   // (the old pickup: [the pickup])
                 const Quat q = kFaceP0;
                 const Vec3 fwd = q.rotate({0, 0, -1}), side = q.rotate({1, 0, 0}), up = {0, 1, 0};
                 const Vec3 ball = g.pl[0].ball.pos;
@@ -4380,6 +4697,104 @@ int main(int argc, char** argv) {
             }
         CHECK(right, "beside and behind the fist a ball is taken now (not before); in front as far as before, and no further");
         CHECK(cueRight, "the ball shows it is in reach exactly when the trigger would take it");
+    }
+    {   // THE PICKUP (0.3.29; the owner, 2026-12-07, on MOJO: "the ball is getting picked up by the tractor beam too far
+        // from the ball", 49 to 53 cm; then, 25 cm tried as a host option: "close is better, don't make that a choice
+        // just make it default", "it could be a little closer but not much more"): the ball on its spawner, the right
+        // palm put in front of it, beside it, nearer or further, the trigger pressed and held. Within 20 cm of where it
+        // will sit in the palm (25 on hands); the old way with a 0.3.28 player in the match, and for a guest whose host
+        // plays it so
+        std::printf("[the pickup: near the palm]\n");
+        struct Place { const char* name; Vec3 d; bool hands, now, old; };   // the ball from the palm (m: fwd, right, up)
+        const Place places[] = {{"15 cm in front of the palm", {0.15f, 0, 0}, false, true, true},
+                                {"18 cm beside the palm", {0, 0.18f, 0}, false, true, true},
+                                {"12 cm under the palm", {0, 0, -0.12f}, false, true, true},
+                                {"23 cm in front (taken at 25 cm, the option tried)", {0.23f, 0, 0}, false, false, true},
+                                {"50 cm in front (MOJO's)", {0.50f, 0, 0}, false, false, true},
+                                {"60 cm in front", {0.60f, 0, 0}, false, false, false},
+                                {"24 cm in front, on hands", {0.24f, 0, 0}, true, true, true},
+                                {"27 cm in front, on hands", {0.27f, 0, 0}, true, false, true}};
+        bool right = true, cueRight = true;
+        for (const Place& pl : places)
+            for (int mode = 0; mode < 3; ++mode) {   // (0.3.29; a 0.3.28 player in the match; a guest, its host the old way)
+                PlayerInput in[2]; Game g = makeGame(tris, in);
+                g.tun.matchVersion = mode == 1 ? Tunables::kVerPickup - 1 : Tunables::kVerAll;
+                g.tun.pickupOldWay = mode == 2;
+                g.pl[0].onHands = pl.hands;
+                const Quat q = kFaceP0;
+                const Vec3 fwd = q.rotate({0, 0, -1}), side = q.rotate({1, 0, 0}), up = {0, 1, 0};
+                const Vec3 ball = g.pl[0].ball.pos;
+                const Vec3 palm = ball - (fwd * pl.d.x + side * pl.d.y + up * pl.d.z);
+                in[0].hand[1].grip = {q, palm - q.rotate(g.holdLocal(1))};
+                in[0].hand[1].trigger = 0;
+                stepCopy(g, in);
+                const bool cue = g.ballInReach(0, 1);
+                in[0].hand[1].trigger = 1;
+                std::vector<GameEvent> log;
+                run(g, in, 0.05f, &log);
+                const bool took = hasEvent(log, EventType::Grab, 0);
+                const bool want = mode == 0 ? pl.now : pl.old;
+                if (took != want) {
+                    right = false;
+                    std::printf("  %s, %s: %s\n", pl.name, mode == 0 ? "0.3.29" : mode == 1 ? "a 0.3.28 player in the match" : "a guest, the host's old way",
+                                took ? "taken" : "not taken");
+                }
+                if (mode == 0 && !pl.hands && cue != took) cueRight = false;
+                if (mode == 0 && took && length(g.pl[0].ball.pos - palm) > 1e-3f) right = false;   // (in the palm, as ever)
+            }
+        CHECK(right, "the pickup: off the spawner only within 20 cm of the palm (25 on hands); the old way with 0.3.28 in the match, and as a guest of a host playing it");
+        CHECK(cueRight, "the pickup: the ball shows it is in reach exactly when the trigger would take it");
+        {   // a guest's own look-ahead (lookAhead, not the host's step: the review, 12-07): its host's way, near the palm,
+            // or the old way when the host plays it (bit 6 of the feel byte; none from an older host)
+            bool guestRight = true;
+            for (int old = 0; old < 2; ++old)
+                for (float dist : {0.15f, 0.50f}) {
+                    PlayerInput in[2]; Game g = makeGame(tris, in);
+                    g.tun.pickupOldWay = old == 1;
+                    const Quat q = kFaceP0;
+                    const Vec3 palm = g.pl[0].ball.pos - q.rotate({0, 0, -1}) * dist;
+                    HandInput& hi = g.pl[0].in.hand[1];
+                    hi.tracked = true;
+                    hi.grip = {q, palm - q.rotate(g.holdLocal(1))};
+                    hi.trigger = 0;
+                    g.lookAhead(0, 0.1f, 1.f / 72);
+                    hi.trigger = 1;
+                    g.lookAhead(0, 0.1f, 1.f / 72);
+                    const bool want = dist < 0.2f || old == 1;
+                    if (g.ahead.held != want) {
+                        guestRight = false;
+                        std::printf("  a guest, %.0f cm in front, %s: %s\n", dist * 100, old ? "its host's old way" : "near the palm",
+                                    g.ahead.held ? "taken" : "not taken");
+                    }
+                }
+            CHECK(guestRight, "the pickup: a guest looks ahead its host's way (15 cm out taken either way, 50 cm only the old way)");
+        }
+        {   // a ball caught in flight: as ever (the owner: "so we can slap shot")
+            PlayerInput in[2]; Game g = makeGame(tris, in);
+            Ball& b = g.pl[0].ball;
+            b.state = BallState::Flying; b.instigator = 0;
+            const Vec3 c = g.catcherPoint(0, 1);
+            b.pos = c + Vec3{1.0f, 0, 0.30f}; b.vel = Vec3{-6, 0, 0}; b.speedLimit = 6;   // (30 cm beside the catcher: half a metre from the palm)
+            in[0].hand[1].trigger = 1;
+            std::vector<GameEvent> log;
+            run(g, in, 0.4f, &log);
+            CHECK(g.tun.pickupCloseNow() && hasEvent(log, EventType::Caught, 0) && g.pl[0].ball.state == BallState::Held,
+                  "the pickup: a ball coming back is caught as far out as ever");
+        }
+        {   // the bots: they reach for their ball as they always have
+            Game g; g.setArena(tris); g.tun.basicMatchTime = 0; g.tun.meetTime = 0; g.tun.botLevel = 0; g.reset(true);
+            PlayerInput in[2] = {standing(g, 0), {}};
+            std::vector<GameEvent> log;
+            for (int i = 0; i < 72 * 20 && !hasEvent(log, EventType::Grab, 1); ++i) {
+                stepCopy(g, in);
+                log.insert(log.end(), g.events.begin(), g.events.end());
+            }
+            CHECK(g.tun.pickupCloseNow() && hasEvent(log, EventType::Grab, 1), "the pickup: the bot still takes its ball");
+        }
+        {   // the standard, not an option: the stats and BOUNCES & POWER as before
+            Tunables t;
+            CHECK(t.pickupCloseNow() && t.statsMode() == 0 && t.feelStandard(), "the pickup: the standard (STANDARD in the stats)");
+        }
     }
     {   // a player's report (11-11: "slap shots work from the side but hardly on a ball coming straight on"): a ball
         // straight at the chest; the right fist sweeps across its path 0.5 m in front, through the ball's middle at the
@@ -4578,6 +4993,42 @@ int main(int argc, char** argv) {
         std::snprintf(msg, sizeof msg, "on hands, the hand's own speed (%.1f m/s), not the jump from where it was lost; a controller, as ever (%.1f)",
                       speed[1], speed[0]);
         CHECK(std::fabs(speed[1] - 5.f) < 0.6f && std::fabs(speed[0] - speed[1]) > 0.3f, msg);
+    }
+    {   // HANDS, RELEASE: SWING (0.3.29): a bare hand on SWING has its throw measured over swingThrowWindow (0.08 s), the
+        // hand's speed as it lets go; on FINGERS, a controller, or off the hands rules, over 0.15 s as ever
+        std::printf("[on hands, RELEASE: SWING: a throw measured over its own window]\n");
+        float speed[4];
+        for (int k = 0; k < 4; ++k) {   // (0 FINGERS; 1 SWING; 2 SWING's flag on a controller; 3 SWING off the hands rules)
+            PlayerInput in[2]; Game g = makeGame(tris, in);
+            g.pl[0].onHands = k != 3;
+            in[0].hand[1].bare = k != 2;
+            in[0].hand[1].swing = k != 0;
+            Vec3 at = in[0].hand[1].grip.p;
+            for (int i = 0; i < 25; ++i) {   // (1 m/s for 20 frames, then 6 m/s for 5: a swing's last stretch, at 72 Hz)
+                in[0].hand[1].grip.p = at;
+                run(g, in, 1.f / 72);
+                at = at + Vec3{(i < 20 ? 1.f : 6.f) / 72, 0, 0};
+            }
+            speed[k] = length(g.handVelocity(0, 1, g.now));
+        }
+        char msg[200];
+        std::snprintf(msg, sizeof msg, "on hands, SWING's throw measured over 0.08 s (%.1f m/s), FINGERS' over 0.15 s (%.1f); "
+                      "SWING's flag on a controller (%.1f) or off the hands rules (%.1f): 0.15 s", speed[1], speed[0], speed[2], speed[3]);
+        CHECK(speed[1] > speed[0] + 1.5f && std::fabs(speed[2] - speed[0]) < 0.01f && std::fabs(speed[3] - speed[0]) < 0.01f, msg);
+    }
+    {   // THE THROW LOG (0.3.29): a throw's spin as its bend over 10 m (Game::bendOver), the game's own flight
+        std::printf("[the throw log: a throw's spin as its bend]\n");
+        PlayerInput in[2]; Game g = makeGame(tris, in);
+        const Vec3 v{0, 0, -16};   // (16 m/s straight on: right is +x)
+        const Vec3 b = g.bendOver(v, {0, 25, 0}, 10.f), none = g.bendOver(v, {}, 10.f);
+        const Vec3 over = g.bendOver(v, {0, 300, 0}, 10.f), capped = g.bendOver(v, {0, g.tun.maxSpin, 0}, 10.f);
+        const Vec3 topspin = g.bendOver(v, {-25, 0, 0}, 10.f);
+        char msg[200];
+        std::snprintf(msg, sizeof msg, "16 m/s, 25 rad/s round the up axis: %.2f m left over 10 m (about 1.2: 6.4 m/s2 for "
+                      "0.63 s, the spin fading); none without spin; 300 rad/s as the cap's 30", -b.x);
+        CHECK(b.x < -0.9f && b.x > -1.4f && std::fabs(b.y) < 1e-3f && length(none) < 1e-4f &&
+                  length(over - capped) < 1e-4f, msg);
+        CHECK(topspin.y < -0.9f && std::fabs(topspin.x) < 1e-3f, "... and round the throw's right-hand axis backwards: down (topspin)");
     }
     {
         std::printf("[own ball: the slow return can hit its owner]\n");
@@ -6041,6 +6492,9 @@ int main(int argc, char** argv) {
             }
         }
     }
+    testEffort();
+    testBodyMap();
+    testUnits();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

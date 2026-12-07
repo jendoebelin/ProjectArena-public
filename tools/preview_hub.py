@@ -27,7 +27,7 @@ def main():
     out = sys.argv[2]
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 3
     models = [(pr.load_mdl('environment'), np.eye(4))]
-    names = ['floor', 'arena', 'court_fx', 'court_pulse']
+    names = ['floor', 'arena', 'court_fx']
     mdl = {k: pr.load_mdl(k) for k in names}
     for i in range(n):
         ang = 0.0 if n == 1 else math.radians(-40 + 80 * i / (n - 1))

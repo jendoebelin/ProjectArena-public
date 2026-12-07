@@ -9,7 +9,11 @@
 // the normal nearest its own (far away it doesn't show). A fold that would turn a triangle over is not made; it
 // stops at the target or once the next fold would move the surface more than the error limit.
 // .lod: "SLOD", version (1: u32 indices; 2: u16), the section count, then each section's first index and count (into
-// the list), the index count, the indices. Usage: make_lods [--ratio 0.25] [--error 0.004] MODEL.mdl...
+// the list), the index count, the indices. Usage: make_lods [--ratio 0.25] [--error 0.004] [--preserve-uv] MODEL.mdl...
+// (an option holds for the models after it)
+// --preserve-uv (astrobleem's PR #33, 0.3.29): for a model whose look follows its UV0 near and far (the tennis skirt:
+// the cloth's knit is laid by it), no fold that turns a triangle's texture coordinates over or flattens them, and
+// open edges stay put.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -57,11 +61,12 @@ struct Mesh {
     std::vector<uint32_t> texOf;     // each vertex's place and texture position (a texture seam: two of these at a place)
     std::vector<V3> cpos;            // each place's position
     std::vector<V3> normal;          // each vertex's normal
+    std::vector<V3> uv;              // each vertex's UV0 (checked with --preserve-uv)
 };
 
 // one section's triangles (vertex indices), simplified
 static std::vector<uint32_t> simplify(const std::vector<uint32_t>& tris, const Mesh& M, const std::unordered_set<uint32_t>& lockedOutside,
-                                      double ratio, double maxErr) {
+                                      double ratio, double maxErr, bool preserveUV) {
     const std::vector<uint32_t>& canonOf = M.canonOf;
     const std::vector<uint32_t>& texOf = M.texOf;
     const std::vector<V3>& cpos = M.cpos;
@@ -110,7 +115,9 @@ static std::vector<uint32_t> simplify(const std::vector<uint32_t>& tris, const M
             }
         const size_t nw = texs[c].size();
         int kd;
-        if (bad || lockedOutside.count(c)) kd = K_LOCKED;
+        // (--preserve-uv) an open edge stays put: a wrapped seam's two copies can be a few float bits apart, so they
+        // come in as two open edges, and folding along each could pull them apart
+        if (bad || lockedOutside.count(c) || (preserveUV && nb)) kd = K_LOCKED;
         else if (nb == 0 && ns == 0) kd = nw == 1 ? K_INNER : K_LOCKED;
         else if (nb == 2 && ns == 0 && nw == 1) kd = K_BORDER;
         else if (ns == 2 && nb == 0 && nw == 2) kd = K_SEAM;
@@ -215,6 +222,17 @@ static std::vector<uint32_t> simplify(const std::vector<uint32_t>& tris, const M
             const V3 n0 = cross(p[1] - p[0], p[2] - p[0]), n1 = cross(q[1] - q[0], q[2] - q[0]);
             const double l0 = len(n0), l1 = len(n1);
             if (l1 < 1e-14 || dot(n0, n1) < 0.25 * l0 * l1) ok = false;
+            if (preserveUV) {
+                V3 before[3], after[3];
+                for (int k = 0; k < 3; ++k) {
+                    const uint32_t vi = t[ti * 3 + k];
+                    before[k] = M.uv[vi];
+                    after[k] = M.uv[canonOf[vi] == u ? remap[vi] : vi];
+                }
+                const double a0 = cross(before[1] - before[0], before[2] - before[0]).z;
+                const double a1 = cross(after[1] - after[0], after[2] - after[0]).z;
+                if (std::fabs(a0) > 1e-10 && (std::fabs(a1) <= 1e-10 || a0 * a1 <= 0.0)) ok = false;
+            }
         }
         if (!ok) continue;
         // fold
@@ -266,11 +284,13 @@ static bool readFile(const char* p, std::vector<uint8_t>& d) {
 
 int main(int argc, char** argv) {
     double ratio = 0.25, maxErr = 0.004;
+    bool preserveUV = false;
     int done = 0;
     size_t trisIn = 0, trisOut = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--ratio") && i + 1 < argc) { ratio = std::atof(argv[++i]); continue; }
         if (!std::strcmp(argv[i], "--error") && i + 1 < argc) { maxErr = std::atof(argv[++i]); continue; }
+        if (!std::strcmp(argv[i], "--preserve-uv")) { preserveUV = true; continue; }
         std::vector<uint8_t> d;
         if (!readFile(argv[i], d) || d.size() < 24 || std::memcmp(d.data(), "SMDL", 4)) { std::fprintf(stderr, "%s: not a model\n", argv[i]); return 1; }
         uint32_t hdr[5];
@@ -286,6 +306,7 @@ int main(int argc, char** argv) {
         M.canonOf.resize(nv);
         M.texOf.resize(nv);
         M.normal.resize(nv);
+        M.uv.resize(nv);
         std::unordered_map<std::string, uint32_t> at, atTex;
         for (uint32_t v = 0; v < nv; ++v) {
             float p[3], n[3], uv[2];
@@ -293,6 +314,7 @@ int main(int argc, char** argv) {
             std::memcpy(n, verts + size_t(v) * vsz + 12, 12);
             std::memcpy(uv, verts + size_t(v) * vsz + 24, 8);
             M.normal[v] = {n[0], n[1], n[2]};
+            M.uv[v] = {uv[0], uv[1], 0};
             const std::string key((const char*)p, 12);
             auto it = at.find(key);
             if (it == at.end()) { at[key] = (uint32_t)M.cpos.size(); M.canonOf[v] = (uint32_t)M.cpos.size(); M.cpos.push_back({p[0], p[1], p[2]}); }
@@ -327,7 +349,7 @@ int main(int argc, char** argv) {
                 if (tri[0] >= nv || tri[1] >= nv || tri[2] >= nv) continue;
                 tris.insert(tris.end(), tri, tri + 3);
             }
-            const std::vector<uint32_t> o = simplify(tris, M, shared, ratio, maxErr);
+            const std::vector<uint32_t> o = simplify(tris, M, shared, ratio, maxErr, preserveUV);
             outFirst[s] = (uint32_t)outIdx.size();
             outCount[s] = (uint32_t)o.size();
             outIdx.insert(outIdx.end(), o.begin(), o.end());

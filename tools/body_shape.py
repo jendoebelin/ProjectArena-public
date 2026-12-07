@@ -23,8 +23,9 @@ body's own back surface, to tell the two apart), and inside a skirt every layer 
                              record (tools/body_shape_applied.json) and never shapes a file it has shaped before (a
                              generator that writes one again shapes it itself); a masculine model added later and
                              fitted to the old body is shaped by running it again. Then tools/line_tuxedo.py,
-                             tools/tuck_under_tuxedo.py and tools/make_lods.bat (the TUXEDO's lining and own lower
-                             bodies made again over the shaped ones)
+                             tools/tuck_under_tuxedo.py, tools/build_tennis_skirt.py and tools/make_lods.bat (the
+                             TUXEDO's lining and own lower bodies made again over the shaped ones; the TENNIS SKIRT
+                             made lighter, from 0.3.29)
 
 Usage: python -I tools/body_shape.py --apply [--dry]   |   --profile (the body's seat before and after, as numbers)
 """
@@ -328,9 +329,21 @@ def shape_mesh(P, N, tris, skirt=False):
     """a mesh's points moved, and each normal turned as the surface round it turned (its geometric normal before
     and after: the triangles' own slope, not the field's at the vertex, which has detail finer than they are; the
     authored normal's own shading kept); skirt: everything under its outer surface moved as that is (keep_layers), and nothing under its cloth
-    coming out through it (keep_covered)"""
+    coming out through it (keep_covered).
+
+    A skirt's points are shaped one per place (0.3.29): PR #25's TENNIS SKIRT and KILT give each quad its own copy of
+    every corner, and keep_covered, skipping only the triangles of a point's own copy, found its twins' quads round it
+    as cloth over it, so the copies of one point took different moves and the masculine skirts opened cracks up to
+    1.4 cm wide over the seat, their inside showing through the pleats (the owner, 2026-12-04, in the avatar builder:
+    "some spots from possible clipping under it in the masculine body build"). Every copy now takes its place's move"""
     P = np.asarray(P, float)
-    Q = keep_covered(P, keep_layers(P, shape(P)), np.asarray(tris)) if skirt else shape(P)
+    if skirt:
+        _, first, place = np.unique(P, axis=0, return_index=True, return_inverse=True)
+        place = place.ravel()
+        W = P[first]
+        Q = keep_covered(W, keep_layers(W, shape(W)), place[np.asarray(tris)])[place]
+    else:
+        Q = shape(P)
     moved = np.linalg.norm(Q - P, axis=1) > 1e-7
     N = np.asarray(N, float).copy()
     if moved.any():

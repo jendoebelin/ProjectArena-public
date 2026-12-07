@@ -33,7 +33,9 @@ STEP = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41,
         27086, 29794, 32767]
 INDEX = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
 BLOCK = 1024          # bytes a block for each channel (the music's: 2048 for its stereo)
-MIN_SNR, MAX_LOUD = 18.0, 0.5
+# (24 dB, 0.3.29's release check, 2026-12-05: at 18 TargetHit went as ADPCM at 21.1, its attack's first 10 ms off by
+# 17 dB under the sound itself; every other clip is at 25 or more, its worst 10 ms 24 dB or more under. 62 KB as PCM)
+MIN_SNR, MAX_LOUD = 24.0, 0.5
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 

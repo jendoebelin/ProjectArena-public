@@ -9,7 +9,11 @@ if not exist "%ROOT%\build\tools" mkdir "%ROOT%\build\tools"
 cl /nologo /std:c++17 /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fe"%ROOT%\build\tools\make_lods.exe" /Fo"%ROOT%\build\tools\\" "%ROOT%\tools\make_lods.cpp" setargv.obj >nul || exit /b 1
 rem (setargv.obj: the * in the names below expanded, as cmd leaves it to the program)
 pushd "%ROOT%\app\assets_open"
-"%ROOT%\build\tools\make_lods.exe" %* av_*.mdl gauntlet_*.mdl
+"%ROOT%\build\tools\make_lods.exe" %* av_*.mdl gauntlet_*.mdl || goto done
+rem the TENNIS SKIRT's again, as tools\build_tennis_skirt.py makes them: its cloth mapped, so no fold that turns the
+rem knit over, and its seam and edges kept (0.3.29)
+"%ROOT%\build\tools\make_lods.exe" %* --preserve-uv av_bottom_5_m.mdl av_bottom_5_f.mdl av_sbottom_17_5_m.mdl av_sbottom_17_5_f.mdl
+:done
 set RC=%ERRORLEVEL%
 popd
 exit /b %RC%

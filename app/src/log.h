@@ -14,6 +14,7 @@ enum { ANDROID_LOG_INFO = 4, ANDROID_LOG_WARN = 5, ANDROID_LOG_ERROR = 6 };
 // buffer is only 256 KiB and system spam overwrites a match within minutes.
 void logOpenFile(const char* dir);
 void logWrite(int prio, const char* fmt, ...) LOG_PRINTF_ATTR;
+void logCrashLine(const char* text);   // as the game crashes: never waits for the log (no time stamp)
 #define LOGI(...) logWrite(ANDROID_LOG_INFO, __VA_ARGS__)
 #define LOGW(...) logWrite(ANDROID_LOG_WARN, __VA_ARGS__)
 #define LOGE(...) logWrite(ANDROID_LOG_ERROR, __VA_ARGS__)

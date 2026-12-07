@@ -9,6 +9,13 @@
 #ifdef _WIN32
 #include <direct.h>
 #define mkdir(d, m) _mkdir(d)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 static FILE* g_file = nullptr;
@@ -20,7 +27,16 @@ void logOpenFile(const char* dir) {
     mkdir(dir, 0770);
     std::string p = std::string(dir) + "/projectarena_log.txt", old = p + ".1";
     struct stat st{};
-    if (stat(p.c_str(), &st) == 0 && st.st_size > 4 * 1024 * 1024) rename(p.c_str(), old.c_str());
+    // (on Windows rename() fails onto a file that exists, so the PC log never rotated and grew past 400 MB; it now
+    // replaces the old .1 in one step, which keeps the .1 if the log can't be moved, held open by a second copy of
+    // the game or a viewer: the code review, 2026-12-06. On Android rename() replaces it)
+    if (stat(p.c_str(), &st) == 0 && st.st_size > 4 * 1024 * 1024) {
+#ifdef _WIN32
+        MoveFileExA(p.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+        rename(p.c_str(), old.c_str());
+#endif
+    }
     std::lock_guard<std::mutex> lk(g_mu);
     g_file = fopen(p.c_str(), "a");
     if (g_file) {
@@ -28,6 +44,17 @@ void logOpenFile(const char* dir) {
         fflush(g_file);
     }
     g_early.clear();
+}
+
+// a line written as the game crashes: never waits for the log's lock (the crash may be inside logWrite, holding it),
+// so the line is lost then rather than the game hanging instead of closing
+void logCrashLine(const char* text) {
+    if (!g_mu.try_lock()) return;
+    if (g_file) {
+        fprintf(g_file, "--:--:-- E %s\n", text);
+        fflush(g_file);
+    }
+    g_mu.unlock();
 }
 
 void logWrite(int prio, const char* fmt, ...) {

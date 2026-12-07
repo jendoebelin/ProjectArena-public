@@ -10,7 +10,8 @@ This adds a lining to each coat: a surface LGAP inside the coat skirt (found by 
 each way round and height), from just under its top to just above its hem, 160 degrees round each side (the front stays
 open), in the coat skirt's own material, each point coloured, mapped and moved (its bones) as the nearest point of the
 coat skirt. Through a vent or a gap the lining shows, as with no LOWER BODY. Then tools/tuck_under_tuxedo.py (the
-LOWER BODIES inside the lining), then their .lod (build/tools/make_lods.exe, the coat's too).
+LOWER BODIES inside the lining) and tools/build_tennis_skirt.py (the TENNIS SKIRT's), then their .lod
+(tools/make_lods.bat, the coat's too).
 
 Run it again: the lining made again (the one there taken off first). After tools/build_peluru.py, which makes the coat.
 

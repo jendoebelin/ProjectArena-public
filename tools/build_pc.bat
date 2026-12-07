@@ -25,7 +25,7 @@ set XP_SRC=
 cl /nologo /std:c++17 /O2 /EHsc /W3 /MT /D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /DPROJECTARENA_QUIET ^
    /I"%PA_SRC%" /I"%INC%" /I"%OXR%" /Fo"%ROOT%\build\pc\obj\\" /Fe"%OUT%\ProjectArena.exe" ^
    "%PA_SRC%\main.cpp" "%PA_SRC%\render.cpp" "%PA_SRC%\audio.cpp" "%PA_SRC%\game.cpp" ^
-   "%PA_SRC%\net.cpp" "%PA_SRC%\record.cpp" "%PA_SRC%\clip.cpp" "%PA_SRC%\clip_win.cpp" "%PA_SRC%\training.cpp" "%PA_SRC%\sound_studio.cpp" "%PA_SRC%\entitlement.cpp" %XP_SRC% "%PA_SRC%\avatar.cpp" "%PA_SRC%\gltf_model.cpp" "%PA_SRC%\live_hand.cpp" "%PA_SRC%\log.cpp" "%PA_SRC%\platform.cpp" ^
+   "%PA_SRC%\net.cpp" "%PA_SRC%\record.cpp" "%PA_SRC%\clip.cpp" "%PA_SRC%\clip_win.cpp" "%PA_SRC%\training.cpp" "%PA_SRC%\effort.cpp" "%PA_SRC%\sound_studio.cpp" "%PA_SRC%\entitlement.cpp" %XP_SRC% "%PA_SRC%\avatar.cpp" "%PA_SRC%\gltf_model.cpp" "%PA_SRC%\live_hand.cpp" "%PA_SRC%\log.cpp" "%PA_SRC%\platform.cpp" ^
    "%PA_SRC%\pc\gl_pc.cpp" "%PA_SRC%\pc\xr_loader.cpp" "%PA_SRC%\pc\discord_rpc.cpp" "%PA_SRC%\pc\webcam.cpp" "%PA_SRC%\pc\updater.cpp" "%ROOT%\build\pc\obj\ProjectArena.res" ^
    /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup opengl32.lib user32.lib gdi32.lib ws2_32.lib ole32.lib shell32.lib advapi32.lib hid.lib setupapi.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib comctl32.lib winhttp.lib bcrypt.lib || exit /b 1
 robocopy "%ROOT%\app\assets_open" "%OUT%\assets" /MIR /NFL /NDL /NJH /NJS /NP >nul

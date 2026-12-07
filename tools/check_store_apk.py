@@ -55,7 +55,21 @@ def main():
             mdl = [n for n in z.namelist() if n.startswith('assets/') and n.endswith('.mdl')]
             tex = [n for n in z.namelist() if n.startswith('assets/tex/') and n.endswith('.tex')]
             wav = [n for n in z.namelist() if n.startswith('assets/') and n.lower().endswith('.wav')]
-            slim = sum(z.open(n).read(4) == b'SMDQ' for n in mdl)
+            # a model the packer keeps whole on purpose (packing it would move it past its limits: stadium_fx's soft
+            # lines since 96beef7, 2026-12-05, 0.68 texels against 0.5) counts as packed; one it would pack doesn't,
+            # nor one it can't read (empty, cut short, not a model: the 0.3.29 review, 12-07); an empty model stays whole
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import compress_models
+
+            def packed(raw):
+                if raw[:4] == b'SMDQ':
+                    return True
+                out, dm = compress_models.convert(raw)
+                if dm is not None:
+                    return out is None
+                m = compress_models.parse(raw)
+                return m is not None and m['nv'] == 0
+            slim = sum(packed(z.read(n)) for n in mdl)
             astc = sum(z.open(n).read(4) == b'STXA' for n in tex)
             adpcm = sum(z.open(n).read(22)[20:22] == b'\x11\x00' for n in wav)   # (its fmt chunk's format: 0x11, IMA ADPCM)
             need(mdl and slim == len(mdl), 'the models slim (SMDQ): %d of %d' % (slim, len(mdl)))

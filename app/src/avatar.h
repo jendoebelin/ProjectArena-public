@@ -134,10 +134,11 @@ inline bool closedHelmet(int headgear) {
 // showed in front either. Open headgear keeps them, hanging as ever
 inline bool hiddenUnder(const AvatarDesc& d) { return d.hair == kHairDreadlocks && closedHelmet(d.headgear); }
 // SUIT 17 PELURU TUXEDO: its coat skirt goes right round the hips (the tails at the back), so every LOWER BODY under it
-// is its own, kept inside the coat and out from under its hem (av_sbottom_17_<1-6>_*, tools/tuck_under_tuxedo.py; the
-// owner, 2026-11-28: "this tuxedo overlaps some lower body outfits and clips into the jacket"). With the HOPLITE SKIRT
-// the coat has no skirt (av_top_17s_*, the jacket to the waist) and the skirt is as ever (the owner, 2026-11-30: "The
-// tuxedo outer part just looks odd when we add other lower bottoms, can we maybe remove it with the hoplite skirt?")
+// is its own, kept inside the coat and out from under its hem (av_sbottom_17_<1-6>_*, tools/tuck_under_tuxedo.py, the
+// TENNIS SKIRT's tools/build_tennis_skirt.py; the owner, 2026-11-28: "this tuxedo overlaps some lower body outfits and
+// clips into the jacket"). With the HOPLITE SKIRT the coat has no skirt (av_top_17s_*, the jacket to the waist) and
+// the skirt is as ever (the owner, 2026-11-30: "The tuxedo outer part just looks odd when we add other lower bottoms,
+// can we maybe remove it with the hoplite skirt?")
 constexpr int kSuitTuxedo = 17;
 inline bool coatWithoutSkirt(int suit, int lower) { return suit == kSuitTuxedo && lower == kLowerHoplite; }
 // VECTOR and NIGHTFORGE's own shorts (LOWER BODY 1-4), the TUXEDO's own lower bodies (1-6): av_sbottom_<suit>_<lower>_*

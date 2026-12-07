@@ -161,7 +161,7 @@ struct Thrower {
             if (playing && b.state == BallState::Idle && t >= nextTry) { st = REACH; t0 = t; }
             break;
         case REACH:   // the hand on the ball, trigger pulled, until my game says I hold it
-            in.hand[1].grip.p = b.pos - in.hand[1].grip.q.rotate(v.tun.launcherOffset);
+            in.hand[1].grip.p = b.pos - in.hand[1].grip.q.rotate(v.holdLocal(1));   // (the palm on it: THE PICKUP, 0.3.29)
             in.hand[1].trigger = 1;
             if (b.state == BallState::Held && b.heldHand == 1) {
                 grab.push_back(t - t0);

@@ -8,7 +8,8 @@
 //           u8 Advanced, u8 shields, i8 knuckle mode, u8 TRAINING's lesson (its id; 0: none, and before 0.3.12),
 //           f32 match time, f32 round time, char[16] game version
 //   'F' a step: f32 game time, f32 step length, u8 match state, u8 score[2]; per player: u8 motion kept, and if so
-//       head (pos xyz, quat xyzw), per hand (pos, quat, trigger, squeeze, u8 tracked); per player's ball: u8 state,
+//       head (pos xyz, quat xyzw), per hand (pos, quat, trigger, squeeze, u8 tracked: 1, or 3 a bare hand from 0.3.29);
+//       per player's ball: u8 state,
 //       i8 instigator, pos, vel, spin, f32 scale, u8 charged, i8 held hand
 //   'E' an event of that step: u8 type, i8 player, i8 hand, i8 ball, pos, f32 value
 //   'X' the end: f32 game time
@@ -77,8 +78,10 @@ void prune(const std::string& dir, int keep);
 // (the queue's turn: waiting) it stays, to watch.
 // (prop, rope: a bot's AIR GUITAR guitar and THE ROPE's rope, 0-255 of the way in; the owner, 2026-12-01: "the replay
 // shows the bot with a guitar but it didn't play with the guitar": the live bot's was drawn on the replay's)
+// (bare: BARE HANDS, 0.3.29, a hand playing without its controller: the replay draws none in it. Saved in the hands
+// byte's bits 2-3, which older builds skip)
 struct KeptPlayer { Pose head; Pose grip[2]; float trigger[2] = {0, 0}, squeeze[2] = {0, 0}; bool tracked[2] = {false, false};
-                    uint8_t prop = 0, rope = 0; };
+                    bool bare[2] = {false, false}; uint8_t prop = 0, rope = 0; };
 struct KeptFrame {
     float t = 0;                                  // seconds from the match's start
     MatchState match = MatchState::InProgress;

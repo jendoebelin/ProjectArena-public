@@ -280,6 +280,8 @@ public:
     static size_t snapshotBytes(const Game& g);   // a STATE packet's size with a full event log (tests: the relay's 1200)
     // g's STATE read into another game, as a spectator's (tests); cut: bytes left off its end (an older host's snapshot)
     static bool snapshotInto(const Game& g, Game& into, size_t cut = 0);
+    // a player's input sent to the host (INPUT) read back, or a waiting player's as ROOM sends it (tests)
+    static bool inputInto(const PlayerInput& in, PlayerInput& into, bool waiting = false);
     struct SentEvent { uint32_t id; double t; GameEvent e; };
 
 private:

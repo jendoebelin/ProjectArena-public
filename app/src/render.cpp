@@ -43,6 +43,19 @@ uniform int uShape;         // BUILD's own bodies (0.3.27): the rest pose moved 
 uniform highp sampler3D uShapeTex;
 uniform vec3 uShapeMin;
 uniform vec3 uShapeInv;
+// SOFT LINES (0.3.29; Material MAT_SOFTLINE): a light line drawn as a ribbon turned about its own line to face the eye,
+// its light fading to nothing at both edges (palette tex soft_strip across it). From anywhere it is as wide and as
+// bright as the light tube it stands for, and it has no edge to dance as the head moves: a tube a pixel or two wide had
+// two, SMOOTH EDGES or not (the owner, 2026-12-05: "I feel like i saw the lines dancing flickering again"). Its vertices
+// (tools/build_open_assets.py soft_lines): aPos a point on the line, aNrm the way the line runs, aUV0.x 0 or 1 its two
+// edges, aUV1.x its width
+uniform int uSoftLine;
+uniform highp vec3 uEyeM;   // (the eye in the model's own space)
+// (and never under 1.5 pixels across: uSoftMin, the width a metre away that is; a thinner line is drawn that wide with
+// its light cut to match, so far off it fades instead of popping: the owner, 2026-12-05, on MOJO, "there is flickering
+// on many of the lines in the arena")
+uniform float uSoftMin;
+out float vSoftK;
 out vec3 vDec0;
 out vec3 vDec1;
 out vec2 vDecN;
@@ -162,6 +175,7 @@ R"(vec2 chestEdge(float v, float lo, float hi) {
 void main() {
     vec4 p = vec4(aPos, 1.0);
     vec3 nrm = aNrm;
+    vSoftK = 1.0;
     vTint = charTint(aPos, aNrm);
     vLidP = vec3(0.0);
     if (uLid.w > 0.0 && uLidT > 0.0) {   // BLINKING: the lids close; the eyeball under them stays, its place for kFS
@@ -272,10 +286,25 @@ void main() {
             }
         }
     }
+    if (uSoftLine == 1) {   // SOFT LINES: square to the line and to the eye; and brought toward the eye by more than
+        vec3 e = uEyeM - aPos;   // half its width, so the surface it runs along never cuts into it (its place on the
+        float d = max(length(e), 1e-3);   // screen stays: only its depth changes)
+        vec3 x = cross(aNrm, e);
+        float xl = length(x);
+        x = xl > 1e-4 * d ? x / xl : vec3(0.0);   // (looking straight along it: nothing to draw)
+        float w = max(aUV1.x, uSoftMin * d);
+        vSoftK = aUV1.x / w;
+        p = vec4(aPos + x * ((aUV0.x - 0.5) * w) + e * ((0.5 * w + 0.01) / d), 1.0);
+        nrm = e / d;
+    }
     gl_Position = uMVP * p;
     vW = (uModel * p).xyz;
     vN = mat3(uModel) * nrm;
-    vUV = (uUV == 1 ? aUV1 : aUV0) * uUVRect.xy + uUVRect.zw;
+    if (uUV == -1) {
+        // The reflection proxy needs wall coordinates at the hex texture's full UV precision.
+        vUV = abs(aNrm.x) > 0.5 ? vec2(vW.z, -vW.y)
+            : abs(aNrm.z) > 0.5 ? vec2(vW.x, -vW.y) : vW.xz;
+    } else vUV = (uUV == 1 ? aUV1 : aUV0) * uUVRect.xy + uUVRect.zw;
     vCol = aCol;
     vCol.r *= lidShade;   // (BLINKING: lidClose)
 }
@@ -290,7 +319,10 @@ static const char* kFS = R"(#version 300 es
 precision mediump float;
 in vec3 vN;
 in vec3 vW;
-in vec2 vUV;
+// highp (2026-12-04, from astrobleem's PR #33): at half precision a coordinate past 2 lands only on 512ths, past 4 on
+// 256ths. The end zones' hex grid (court_fx, open_hex: 512 x 886, u up to 4.1) came out saw-toothed, its lines stepping
+// a texel or two, on the PC with an NVIDIA card and on chips that run mediump at half precision, as the Quest's does
+in highp vec2 vUV;
 in vec4 vCol;
 in vec3 vTint;
 uniform int uShader;
@@ -300,6 +332,8 @@ uniform int uHasDiffuse;
 uniform int uHasMask;
 uniform sampler2D uDiffuse;
 uniform sampler2D uMask;
+uniform highp samplerCube uArenaCube;
+uniform float uArenaMaxLod;
 uniform vec4 uTeam0;
 uniform vec4 uTeam1;
 uniform vec3 uEye;
@@ -351,6 +385,7 @@ uniform sampler2D uDecalTex;
 in vec3 vDec0;
 in vec3 vDec1;
 in vec2 vDecN;
+in float vSoftK;   // (SOFT LINES: their light, cut where they are drawn wider than they are)
 out vec4 oColor;
 vec3 printed(vec3 alb, vec3 d, float facing, inout float cover) {   // a print (uDecalTex) where this point lies in its
     if (facing <= 0.0 || abs(d.x) > 0.5 || abs(d.y) > 0.5 || abs(d.z) > 0.5) return alb;   // box, facing out
@@ -366,6 +401,10 @@ float printCover() {
     if (uDecals > 0) x = printed(x, vDec0, vDecN.x, a);
     if (uDecals > 1) x = printed(x, vDec1, vDecN.y, a);
     return a;
+}
+// The mip chain is prefiltered in linear radiance for perceptual roughness 0..1.
+vec3 bakedArenaSpec(vec3 direction, float roughness) {
+    return textureLod(uArenaCube, direction, roughness * uArenaMaxLod).rgb;
 }
 // Stand-in for reflections of the arena: dark below, the bright band of stadium light slats around the horizon,
 // cool ceiling glow above.
@@ -452,7 +491,62 @@ vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int s
     return diff + spec + env;
 }
 )"   // (kFS goes on: in pieces, as MSVC takes at most 16380 characters in one literal, C2026)
-R"(void shade() {
+R"(// Pixel coverage of a neon tube thinner than a texel in the capture. The distance
+// and pixel footprint are measured on the proxy wall, in metres.
+float tubeCoverage(highp float distance, float radius, highp float pixel) {
+    highp float halfPixel = max(0.0001, pixel) * 0.5;
+    return clamp((min(halfPixel, radius - distance) - max(-halfPixel, -radius - distance))
+                 / (2.0 * halfPixel), 0.0, 1.0);
+}
+void shade() {
+    if (uShader == 6) {
+        // The exit face of the upside-down box is the reflected ray's wall hit. Its interpolated
+        // position supplies local parallax and its depth lets a nearer mirrored player occlude it.
+        // (the derivatives below taken before the discard: after it a 2x2 block's discarded pixels need not run on,
+        // and along the reflection's edge the hexes' mip level and the rails' widths would be anyone's guess, the
+        // code review, 2026-12-05)
+        bool back = abs(vN.x) > 0.5;
+        bool side = abs(vN.z) > 0.5;
+        highp float along = back ? 2.48 - sign(vW.x) * vUV.x
+            : 2.355 - sign(vW.z) * (vUV.x - sign(vUV.x) * 7.125);
+        highp vec2 hexUV = vec2(along / 1.2, 1.0 - (vUV.y - 0.02) / 2.078461);
+        highp vec2 dx = dFdx(hexUV), dy = dFdy(hexUV);
+        highp vec2 pixel = max(fwidth(vUV), vec2(0.0002));
+        vec3 eyeRay = vW - uEye;
+        vec2 onFloor = uEye.xz + eyeRay.xz * (uEye.y / -eyeRay.y);
+        if (any(greaterThan(abs(onFloor), vec2(9.5, 2.5)))) discard;
+        vec3 direction = vec3(vW.x, -vW.y - 1.6, vW.z);
+        float nv = abs(normalize(eyeRay).y);
+        float F = 0.04 + 0.96 * pow(max(1.0 - nv, 0.0), 5.0);
+        vec3 light = bakedArenaSpec(direction, 0.08) * (0.42 * F);
+        // The camera sees the emissive panels, while the physics bake treats their hex decals as
+        // transparent. Sample the same open_hex texture as those decals at their true wall hit.
+        if ((back || side) && along > 0.0 && along < (back ? 4.96 : 4.71)
+            && vUV.y > 0.02 && vUV.y < 3.98) {
+            vec3 team = vW.x < 0.0 ? vec3(0.1, 0.7, 1.0) : vec3(1.0, 0.4, 0.1);
+            light += team * (back ? 0.042 : 0.12) * textureGrad(uDiffuse, hexUV, dx, dy).rgb;
+        }
+        // Resolve the thin court uprights and inset end portal at screen resolution. The
+        // 16 mm uprights on the far wall occupy a fraction of a capture texel (pixel: above).
+        float rail = 0.0;
+        if (side) {
+            highp float ribX = floor(vUV.x / 2.375 + 0.5) * 2.375;
+            float radius = abs(abs(ribX) - 4.75) < 0.01 || abs(ribX) > 9.4 ? 0.016 : 0.008;
+            rail = tubeCoverage(abs(vUV.x - ribX), radius, pixel.x);
+            if (abs(vUV.x) < 4.75)
+                rail = max(rail, tubeCoverage(abs(vUV.y - 1.1), 0.006, pixel.y));
+        } else if (back) {
+            if (vUV.y > 0.45 && vUV.y < 3.7)
+                rail = tubeCoverage(abs(abs(vUV.x) - 2.2), 0.006, pixel.x);
+            if (abs(vUV.x) < 2.2)
+                rail = max(rail, tubeCoverage(min(abs(vUV.y - 0.45), abs(vUV.y - 3.7)), 0.006, pixel.y));
+        }
+        vec3 core = abs(vW.x) < 4.74 ? vec3(0.80, 0.95, 1.0)
+            : (vW.x < 0.0 ? vec3(0.45, 0.88, 1.0) : vec3(1.0, 0.62, 0.35));
+        light = max(light, core * (0.30 * rail));
+        oColor = vec4(light * uTint.rgb, 0.0);
+        return;
+    }
     vec3 n = normalize(vN);
     if (!gl_FrontFacing) n = -n;
     vec4 base = uTint;
@@ -463,7 +557,12 @@ R"(void shade() {
         vec3 r = reflect(-v, n);
         float fres = pow(max(1.0 - max(dot(n, v), 0.0), 0.0), 5.0);
         vec3 F = uEmissive.rgb + (vec3(1.0) - uEmissive.rgb) * fres * 0.6;
-        oColor = vec4(base.rgb + arenaEnv(r) * F * uEmissive.a, base.a);
+        // (the arena's lights in a polished frame, widened where the surface turns faster than a pixel, as charLight's
+        // specular anti-aliasing: on the roof's curved frame their band was a line a pixel wide that popped, the owner,
+        // 2026-12-05, on MOJO: "the light bar". Flat, as before: arenaEnvRough at 0 is arenaEnv)
+        vec3 ndx = dFdx(n), ndy = dFdy(n);
+        float nvar = min(0.5 * (dot(ndx, ndx) + dot(ndy, ndy)), 0.18);
+        oColor = vec4(base.rgb + arenaEnvRough(r, sqrt(sqrt(nvar))) * F * uEmissive.a, base.a);
         return;
     }
     if (uShader == 1) {
@@ -495,7 +594,7 @@ R"(void shade() {
             float lum = max(tx.r, max(tx.g, tx.b));
             k = clamp((lum - uErode) / max(1e-3, 1.0 - uErode), 0.0, 1.0) / max(lum, 1e-3);
         }
-        oColor = vec4(uTint.rgb * tx.rgb * (k * uTint.a) + uEmissive.rgb, 1.0);
+        oColor = vec4(uTint.rgb * tx.rgb * (k * uTint.a * vSoftK) + uEmissive.rgb, 1.0);
     } else if (uShader == 3) {
         float f = uVColFade == 1 ? vCol.a : 1.0;
         if (uVColFade == 1) f *= sin(3.14159 * clamp(vUV.x, 0.0, 1.0));   // ribbons: feathered edges across the width
@@ -565,7 +664,13 @@ R"(void shade() {
             float fres = 0.04 + 0.96 * pow(max(1.0 - nv, 0.0), 5.0);
             c += arenaEnv(reflect(-v, n)) * (0.25 + fres) * (gloss * 1.5) + pow(max(dot(n, h), 0.0), 96.0) * gloss * 0.8;
         }
-        c += uRim.rgb * (uRim.a * pow(max(1.0 - nv, 0.0), 2.5) * max(1.0 - 0.75 * matte, 0.0));   // team-colour rim light (avatars)
+        // team-colour rim light (avatars). On skin, only on the outline it is for (THE RIM LIGHT ON A FACE, 0.3.29: a
+        // bright line between the lips in the team's colour, on every face, the owner, 2026-12-04): vCol.g, the share
+        // loadModel works out for a head's skin (none in the face's folds; 1 on other skin), and never into a crease (the
+        // baked occlusion, vCol.r: the inside of the lips 0.42 to 0.53, the outline 0.8 and over; only the heads have it).
+        // The suits keep their rim as it was
+        float rimOcc = uSkin == 1 ? smoothstep(0.55, 0.9, vCol.r) * vCol.g : 1.0;
+        c += uRim.rgb * (uRim.a * pow(max(1.0 - nv, 0.0), 2.5) * max(1.0 - 0.75 * matte, 0.0) * rimOcc);
         oColor = vec4(c, base.a);
     }
 }
@@ -606,7 +711,7 @@ void main() {
     }
     if (uGrade > 0.5 && uShader != 3) {
         vec3 c = max(oColor.rgb, vec3(0.0));
-        if (uShader != 2) {
+        if (uShader != 2 && uShader != 6) {
             vec3 x = c * uGradeK.x;
             c = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
         }
@@ -722,6 +827,62 @@ GLuint Renderer::loadTexture(const std::string& rel, bool srgb) {
     }
     texCache_[key] = t;
     return t;
+}
+
+// ARC1: face size, mip count and reserved zero (little-endian uint32); then mip-major
+// +X,-X,+Y,-Y,+Z,-Z. Each texel is linear RGB9_E5. All mips are prefiltered offline.
+static GLuint loadArenaCube(int& maxLod) {
+    std::vector<uint8_t> bytes;
+    if (!assetRead("arena_reflection.cube", bytes)) return 0;
+    uint32_t header[3];
+    if (bytes.size() < 16 || std::memcmp(bytes.data(), "ARC1", 4) != 0) return 0;
+    std::memcpy(header, bytes.data() + 4, sizeof header);
+    const uint32_t size = header[0];
+    if (size < 2 || size > 512 || (size & (size - 1)) || header[2] != 0) return 0;
+    uint32_t levels = 0;
+    size_t total = 16;
+    for (uint32_t width = size; width; width >>= 1) {
+        ++levels;
+        total += 6 * width * width * sizeof(uint32_t);
+    }
+    if (header[1] != levels || bytes.size() != total) return 0;
+
+    // An earlier GL error belongs to its original operation, not this optional resource.
+    for (GLenum old = glGetError(); old != GL_NO_ERROR; old = glGetError()) {
+        LOGW("GL error before arena cube upload: %x", (unsigned)old);
+        if (old == 0x0507) return 0;   // GL_CONTEXT_LOST
+    }
+    GLuint cube = 0;
+    glGenTextures(1, &cube);
+    glActiveTexture(GL_TEXTURE9);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+    size_t offset = 16;
+    uint32_t width = size;
+    for (uint32_t level = 0; level < levels; ++level, width >>= 1) {
+        for (int face = 0; face < 6; ++face) {
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, level, GL_RGB9_E5, width, width,
+                         0, GL_RGB, GL_UNSIGNED_INT_5_9_9_9_REV, bytes.data() + offset);
+            offset += width * width * sizeof(uint32_t);
+        }
+    }
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAX_LEVEL, levels - 1);
+    glActiveTexture(GL_TEXTURE0);
+    const GLenum error = glGetError();
+    if (error != GL_NO_ERROR) {
+        LOGW("arena reflection cube upload failed: GL %x", (unsigned)error);
+        glDeleteTextures(1, &cube);
+        return 0;
+    }
+#ifdef _WIN32
+    glEnable(0x884F);   // GL_TEXTURE_CUBE_MAP_SEAMLESS on desktop GL (always seamless on GLES 3)
+#endif
+    maxLod = int(levels) - 1;
+    return cube;
 }
 
 // BUILD's own bodies (0.3.27): <name>.grd, a 3D grid of movements over the rest pose (tools/bake_build_shapes.py:
@@ -934,6 +1095,82 @@ GLuint Renderer::createTexture(int w, int h, const uint8_t* rgba, bool srgb) {
     return t;
 }
 
+// THE RIM LIGHT ON A FACE (0.3.29): how much of the team-colour rim light (the main shader) each skin point takes, in its
+// vertex colour's g, which the avatars' lighting doesn't otherwise read (r is the baked occlusion). A head's skin takes
+// it where its surface follows the head's broad shape, the outline the rim is for, and none in the face's folds: where
+// the lips meet, under the nose, round the lids. Seen from in front those are edge-on too, and the rim lit them as an
+// outline: a bright line between the lips in the team's colour, on every face (the owner, 2026-12-04, FACE 6 in the
+// builder's mirror). The broad shape: the skin's normals smoothed, each point with its neighbours, 8 times (about 3 cm
+// on these heads, whose edges are about 1 cm); the share is smoothstep(0.6, 0.9) of the two normals' dot. Any other
+// skin takes all of it (255). Worked out as each model loads: the files stay as they are
+static void rimShares(uint8_t* verts, uint32_t nv, size_t vsz, const uint8_t* idx, uint32_t ni, const Model& m, bool head) {
+    std::vector<uint32_t> tri;   // the skin's triangles
+    for (const Section& s : m.sections) {
+        if (s.material >= m.mats.size() || matChannel(m.mats[s.material].flags) != 4) continue;   // (avatar.h CH_SKIN)
+        for (uint32_t k = s.first; k + 3 <= s.first + s.count && k + 3 <= ni; k += 3) {
+            uint32_t t[3];
+            std::memcpy(t, idx + size_t(k) * 4, 12);
+            if (t[0] < nv && t[1] < nv && t[2] < nv) tri.insert(tri.end(), t, t + 3);
+        }
+    }
+    if (tri.empty()) return;
+    std::vector<uint32_t> pts(tri);   // the skin's points
+    std::sort(pts.begin(), pts.end());
+    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+    if (!head) {
+        for (uint32_t v : pts) verts[size_t(v) * vsz + 41] = 255;
+        return;
+    }
+    auto at = [&](uint32_t v, int off) { float f; std::memcpy(&f, verts + size_t(v) * vsz + off, 4); return f; };   // (p 0, n 12)
+    // the copies of a point (the texture's seams) welded by position
+    std::vector<uint32_t> order(pts);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        for (int k = 0; k < 3; ++k) { const float x = at(a, 4 * k), y = at(b, 4 * k); if (x != y) return x < y; }
+        return a < b;
+    });
+    std::vector<int> weld(nv, -1);
+    int nw = 0;
+    for (size_t i = 0; i < order.size(); ++i) {
+        const uint32_t v = order[i], u = i ? order[i - 1] : v;
+        weld[v] = i && at(u, 0) == at(v, 0) && at(u, 4) == at(v, 4) && at(u, 8) == at(v, 8) ? weld[u] : nw++;
+    }
+    auto unit = [](std::vector<float>& V) {
+        for (size_t i = 0; i + 2 < V.size(); i += 3) {
+            const float l = std::sqrt(V[i] * V[i] + V[i + 1] * V[i + 1] + V[i + 2] * V[i + 2]);
+            if (l > 1e-9f) { V[i] /= l; V[i + 1] /= l; V[i + 2] /= l; }
+        }
+    };
+    std::vector<float> S(size_t(nw) * 3, 0.f), acc;
+    for (uint32_t v : pts) for (int a = 0; a < 3; ++a) S[size_t(weld[v]) * 3 + a] += at(v, 12 + 4 * a);
+    unit(S);
+    std::vector<std::pair<int, int>> E;   // the welded skin's edges, each once
+    E.reserve(tri.size());
+    for (size_t t = 0; t + 2 < tri.size(); t += 3)
+        for (int c = 0; c < 3; ++c) {
+            const int a = weld[tri[t + c]], b = weld[tri[t + (c + 1) % 3]];
+            if (a != b) E.push_back({std::min(a, b), std::max(a, b)});
+        }
+    std::sort(E.begin(), E.end());
+    E.erase(std::unique(E.begin(), E.end()), E.end());
+    for (int it = 0; it < 8; ++it) {
+        acc = S;
+        for (const auto& e : E)
+            for (int a = 0; a < 3; ++a) {
+                acc[size_t(e.first) * 3 + a] += S[size_t(e.second) * 3 + a];
+                acc[size_t(e.second) * 3 + a] += S[size_t(e.first) * 3 + a];
+            }
+        unit(acc);
+        S.swap(acc);
+    }
+    for (uint32_t v : pts) {
+        const float n[3] = {at(v, 12), at(v, 16), at(v, 20)}, *s = &S[size_t(weld[v]) * 3];
+        const float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        const float dt = l > 1e-9f ? (n[0] * s[0] + n[1] * s[1] + n[2] * s[2]) / l : 1.f;
+        const float t = std::min(1.f, std::max(0.f, (dt - 0.6f) / 0.3f));
+        verts[size_t(v) * vsz + 41] = uint8_t(std::lround(255.f * t * t * (3.f - 2.f * t)));
+    }
+}
+
 bool Renderer::loadModel(const char* name, Model& m) {
     std::vector<uint8_t> d;
     std::string path = std::string(name) + ".mdl";
@@ -991,6 +1228,7 @@ bool Renderer::loadModel(const char* name, Model& m) {
             hi = {std::max(hi.x, pos[0]), std::max(hi.y, pos[1]), std::max(hi.z, pos[2])};
         }
     }
+    rimShares(d.data() + 24, nv, vsz, idx, ni, m, std::strncmp(name, "av_bhead_", 9) == 0);   // (THE RIM LIGHT ON A FACE)
     glGenVertexArrays(1, &m.vao);
     glBindVertexArray(m.vao);
     glGenBuffers(1, &m.vbo);
@@ -1155,6 +1393,9 @@ bool Renderer::init() {
     uVColTint_ = glGetUniformLocation(prog_, "uVColTint");
     uUVOff_ = glGetUniformLocation(prog_, "uUVOff");
     uErode_ = glGetUniformLocation(prog_, "uErode");
+    uSoftLine_ = glGetUniformLocation(prog_, "uSoftLine");
+    uEyeM_ = glGetUniformLocation(prog_, "uEyeM");
+    uSoftMin_ = glGetUniformLocation(prog_, "uSoftMin");
     uRefl_ = glGetUniformLocation(prog_, "uRefl");
     uShape_ = glGetUniformLocation(prog_, "uShape");
     uShapeMin_ = glGetUniformLocation(prog_, "uShapeMin");
@@ -1187,6 +1428,7 @@ bool Renderer::init() {
     su1i(uVColFade_, 0);
     su1i(uVColTint_, 0);
     glUseProgram(prog_);
+    glUniform1i(glGetUniformLocation(prog_, "uArenaCube"), 9);
     glUniform1i(glGetUniformLocation(prog_, "uDiffuse"), 0);
     glUniform1i(glGetUniformLocation(prog_, "uMask"), 1);
     glUniform1i(glGetUniformLocation(prog_, "uPatternTex"), 2);
@@ -1323,6 +1565,10 @@ bool Renderer::init() {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
+    int cubeMaxLod = 0;
+    arenaCube_ = loadArenaCube(cubeMaxLod);
+    floorHex_ = arenaCube_ ? loadTexture("open_hex", true) : 0;
+    glUniform1f(glGetUniformLocation(prog_, "uArenaMaxLod"), float(cubeMaxLod));
     return true;
 }
 
@@ -1354,6 +1600,12 @@ void Renderer::beginEye(const Mat4& view, const Mat4& proj, const Vec3& eye) {
     view_ = view; proj_ = proj; viewProj_ = proj * view; eye_ = eye;
     glUseProgram(prog_);
     glUniform3f(uEye_, eye.x, eye.y, eye.z);
+    {   // SOFT LINES: 1.5 pixels across, a metre away (the projection's x scale over the half-width in pixels)
+        GLint vp[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_VIEWPORT, vp);
+        const float pxPerUnit = 0.5f * float(vp[2]) * std::fabs(proj.m[0]);
+        glUniform1f(uSoftMin_, pxPerUnit > 1.f ? 1.5f / pxPerUnit : 0.f);
+    }
     Vec3 l = normalize(Vec3{0.3f, -1.0f, 0.2f});
     glUniform3f(uLightDir_, l.x, l.y, l.z);
     glUniform4fv(uTeam0_, 1, team0_);
@@ -1377,9 +1629,19 @@ void Renderer::setTeamColors(const float c0[4], const float c1[4], float glow0, 
     std::memcpy(team1_, c1, 16); team1_[3] = glow1;
 }
 
-void Renderer::setSideColors(bool on, const float c0[3], const float c1[3]) {
+void Renderer::setSideColors(bool on, const float c0[3], const float c1[3], bool custom) {
     sidesOn_ = on;
+    customSides_ = custom;
     for (int k = 0; k < 3; ++k) { side_[0][k] = c0[k]; side_[1][k] = c1[k]; }
+}
+
+// a point in a model's own space (model: any affine; its columns a, b, c and its place t)
+static Vec3 intoModel(const Mat4& model, const Vec3& w) {
+    const Vec3 a{model.m[0], model.m[1], model.m[2]}, b{model.m[4], model.m[5], model.m[6]}, c{model.m[8], model.m[9], model.m[10]};
+    const Vec3 r{w.x - model.m[12], w.y - model.m[13], w.z - model.m[14]};
+    const float det = dot(a, cross(b, c));
+    if (std::fabs(det) < 1e-12f) return r;
+    return {dot(cross(b, c), r) / det, dot(cross(c, a), r) / det, dot(cross(a, b), r) / det};
 }
 
 void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int pass) {
@@ -1387,6 +1649,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     Mat4 mvp = viewProj_ * model;
     glUniformMatrix4fv(uMVP_, 1, GL_FALSE, mvp.m);
     glUniformMatrix4fv(uModel_, 1, GL_FALSE, model.m);
+    bool eyeMSet = false;   // (SOFT LINES: the eye in this model's space, once a soft line needs it)
     const bool skin = m.skinned && dp.bones;
     su1i(uSkinned_, skin ? 1 : 0);
     if (skin) glUniformMatrix4fv(uBones_, 9, GL_FALSE, dp.bones[0].m);
@@ -1426,12 +1689,14 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         if ((si < 64 && ((dp.skip >> si) & 1u)) || (dp.only >= 0 && (int)si != dp.only)) continue;
         const Material& mt = m.mats[s.material];
         uint32_t sh = dp.forceShader >= 0 ? uint32_t(dp.forceShader) : mt.shader;
-        bool blended = (sh == SH_ADDITIVE || sh == SH_TRANSLUCENT || dp.alphaMul < 0.999f);
+        const bool cubeFloor = sh == SH_ARENA_REFLECTION;
+        const bool additive = sh == SH_ADDITIVE || cubeFloor;
+        const bool blended = additive || sh == SH_TRANSLUCENT || dp.alphaMul < 0.999f;
         if ((pass == 1) != blended) continue;
-        if (sh == SH_ADDITIVE) { glEnable(GL_BLEND); blendAdditive(); glDepthMask(GL_FALSE); }
+        if (additive) { glEnable(GL_BLEND); blendAdditive(); glDepthMask(GL_FALSE); }
         else if (blended) { glEnable(GL_BLEND); blendAlpha(); glDepthMask(GL_FALSE); }
         else { glDisable(GL_BLEND); glDepthMask(GL_TRUE); }
-        if (mt.flags & MAT_TWOSIDED || blended) glDisable(GL_CULL_FACE); else glEnable(GL_CULL_FACE);
+        if (!cubeFloor && ((mt.flags & MAT_TWOSIDED) || blended)) glDisable(GL_CULL_FACE); else glEnable(GL_CULL_FACE);
         float tint[4] = {mt.tint[0] * dp.tintMul[0], mt.tint[1] * dp.tintMul[1], mt.tint[2] * dp.tintMul[2], mt.tint[3] * dp.tintMul[3] * dp.alphaMul};
         if (sh == SH_TRANSLUCENT && dp.glassMul != 1.f) tint[3] = std::min(1.f, tint[3] * dp.glassMul);
         float em[4] = {mt.emissive[0] + dp.emissiveAdd[0], mt.emissive[1] + dp.emissiveAdd[1], mt.emissive[2] + dp.emissiveAdd[2], mt.emissive[3]};
@@ -1513,6 +1778,13 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         su1i(uShader_, int(sh));
         su2f(uUVOff_, dp.uvOff[0], dp.uvOff[1]);
         su1f(uErode_, dp.erode);
+        const bool softLine = sh == SH_ADDITIVE && (mt.flags & MAT_SOFTLINE) && !skin;
+        su1i(uSoftLine_, softLine ? 1 : 0);
+        if (softLine && !eyeMSet) {
+            const Vec3 e = intoModel(model, eye_);
+            su3f(uEyeM_, e.x, e.y, e.z);
+            eyeMSet = true;
+        }
         su1i(uShape_, dp.shapeTex ? 1 : 0);
         if (dp.shapeTex) {
             su3fv(uShapeMin_, dp.shapeMin);
@@ -1523,7 +1795,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         su2f(uRefl_, rf[0], rf[1]);
         su4fv(uTint_, tint);
         su4fv(uEmissive_, em);
-        su1i(uUV_, int(mt.uv));
+        su1i(uUV_, cubeFloor ? -1 : int(mt.uv));
         su1i(uHasDiffuse_, mt.diffuse ? 1 : 0);
         su1i(uHasMask_, mt.mask ? 1 : 0);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mt.diffuse ? mt.diffuse : 0);
@@ -1550,6 +1822,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     su1i(uHair_, 0);
     su1i(uEyeball_, 0);
     su1f(uErode_, 0);
+    su1i(uSoftLine_, 0);
     su2f(uRefl_, 0, 0);
     su1i(uShape_, 0);
     su1i(uPattern_, 0);
@@ -1559,6 +1832,23 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
 static void setColor(Model& m, const float rgba[4], bool additive) {
     m.mats[0].shader = additive ? SH_ADDITIVE : (rgba[3] < 0.999f ? SH_TRANSLUCENT : SH_LIT);
     std::memcpy(m.mats[0].tint, rgba, 16);
+}
+
+void Renderer::drawArenaFloorReflection(float brightness, float fadeDepth, float downShare) {
+    if (!canReflectArenaFloor()) return;
+    // Reuse the box's buffers. Reverse the winding to draw only its far faces, with
+    // ordinary depth testing and additive blending exactly where the luminous mirrors were.
+    const Material saved = box.mats[0];
+    const float tint[4] = {brightness, brightness, brightness, 1.f};
+    setColor(box, tint, true);
+    box.mats[0].diffuse = floorHex_;
+    DrawParams dp;
+    dp.forceShader = SH_ARENA_REFLECTION;
+    dp.mirrored = true;
+    dp.reflFade[0] = fadeDepth;
+    dp.reflFade[1] = downShare;
+    draw(box, Mat4::fromPose({Quat{}, {0.f, -2.f, 0.f}}, {9.5f, 2.f, 2.5f}), dp, 1);
+    box.mats[0] = saved;
 }
 
 void Renderer::drawSphere(const Vec3& c, float r, const float rgba[4], bool additive) {
@@ -1919,8 +2209,16 @@ void Renderer::drawRibbon(const Vec3* pts, int n, float width, const float rgba[
     n = std::min(n, 256);
     struct V { float p[3], nrm[3], uv0[2], uv1[2]; uint8_t c[4]; };
     static V buf[512];
+    // a smooth loop (its last point on its first, as the full SHOT CLOCK ring is): both ends turned the same way, so
+    // the two ends meet edge to edge, without a sliver of light or a gap where it closes. (A loop with a corner there,
+    // as the squares, diamonds and octagons drawn in main.cpp have, is left as it was: its other corners aren't
+    // mitred either.)
+    bool loop = false;
+    if (n > 2 && length2(pts[n - 1] - pts[0]) < 1e-12f)
+        loop = dot(normalize(pts[1] - pts[0]), normalize(pts[n - 1] - pts[n - 2])) > 0.95f;
     for (int i = 0; i < n; ++i) {
         Vec3 d = (i + 1 < n) ? pts[i + 1] - pts[i] : pts[i] - pts[i - 1];
+        if (loop && (i == 0 || i == n - 1)) d = pts[1] - pts[n - 2];
         Vec3 side = normalize(cross(d, eye_ - pts[i]));
         float t = float(i) / float(n - 1);          // 0 = tail, 1 = head
         float w = taper ? width * (0.15f + 0.85f * t) : width;

@@ -44,12 +44,10 @@ MODELS = [
      'Dark polished tiles with the pale runway and team-tinted end zones. Lit by the Cycles bake (lightmap T13).', 'floor'),
     ('A03', 'court_fx', 'Glow, holograms and hex energy', 'make_arena.py: halo_line / hex_card / neon',
      'Soft halos around every neon tube, the holographic back-wall targets, hex energy on the end-zone glass, the faint floor grid, the overhead light shafts.', 'fx'),
-    ('A04', 'court_pulse', 'Energy pulses', 'make_arena.py: neon (pulse cards)',
-     'Cards along each neon tube that the game scrolls so energy pulses race around the outline (texture T12). Shown without the tubes, brightened.', 'pulse'),
     ('A05', 'floor_reflect', 'Floor reflection layer', 'tools/build_open_assets.py: mirrored()',
      'Mirror image of every light source below the floor; seen through the glossy floor it gives the reflections.', 'reflect'),
     ('A06', 'environment', 'Stadium', 'make_arena.py: build_environment',
-     'Dais rim, the slat light galleries, tiered stands with the crowd, overhead rig with spotlights, the screen block and the sky dome.', 'env'),
+     'Dais rim, the slat light galleries, tiered stands with the crowd, the halo ring of soft light over the court, the screen pod and the sky dome.', 'env'),
     ('A07', 'env_fx', 'Crowd lights', 'make_arena.py: seat_row (twinkle cards)',
      'Twinkling phone and light-stick glows in the crowd (texture T07, scrolled by the game).', 'envfx'),
     ('P01', 'projectile', 'Plasma ball', 'tools/blender/make_props.py: ball',
@@ -91,9 +89,8 @@ TEXTURES = [
     ('T07', 'twinkle', 'Twinkle strip', 'Crowd light brightness over time.'),
     ('T08', 'veins', 'Plasma veins', 'Energy veins on the ball.'),
     ('T09', 'emblem', 'Project Arena emblem', 'Centre-court logo, screens.'),
-    ('T10', 'screen', 'Screen face', 'The hanging screen block.'),
+    ('T10', 'screen', 'Screen face', 'The hanging screen pod.'),
     ('T11', 'font', 'Stroke font', 'Every letter in the scoreboard, menu and hub.'),
-    ('T12', 'pulse', 'Energy pulse', 'Pulses racing along the neon tubes.'),
 ]
 LIGHTMAPS = [
     ('T13', 'open_court_lm', 'Court lightmap', 'Cycles-baked light on the floor (from the neon, galleries and rig).'),
@@ -250,9 +247,6 @@ def recipe(name, kind):
         return [(m, I)], None, (-0.55, 0.30, 0.78), 38, None
     if kind == 'env':
         return [(m, I)], None, None, 75, ([-17.0, 9.5, 12.5], [4.0, 4.0, -6.0])
-    if kind == 'pulse':   # close-up of one end: the pulses are short comets racing along the tubes
-        return [(m, I, 1.0, np.full(3, 6.0))], None, None, 62, \
-            ([-6.2, 2.6, 4.6], [-9.5, 1.6, -0.6])
     if kind == 'envfx':   # looking into one long stand from above the court
         return [(pr.load_mdl('environment'), I, 1.0, np.full(3, 0.6)), (m, I, 1.0, np.full(3, 3.0))], None, None, 22, \
             ([-3.0, 6.0, 3.0], [1.0, 7.2, -15.5])
@@ -297,7 +291,7 @@ def full_arena_shot(out):
     I = np.eye(4)
     models = [(pr.load_mdl('floor_reflect'), I), (pr.load_mdl('floor'), I, 0.8),
               (pr.load_mdl('environment'), I), (pr.load_mdl('arena'), I),
-              (pr.load_mdl('env_fx'), I), (pr.load_mdl('court_fx'), I), (pr.load_mdl('court_pulse'), I)]
+              (pr.load_mdl('env_fx'), I), (pr.load_mdl('court_fx'), I)]
     for x, tm in ((-6.48, TEAM0), (6.48, TEAM1)):
         models.append((pr.load_mdl('spawner'), T((x, 0.0, 0.0)), 1.0, np.ones(3), tm * 0.16))
     tmp = os.path.join(OUT, '_shot.png')
@@ -323,8 +317,6 @@ def texture_thumb(src, out, name):
         im = sheet
     elif name == 'twinkle':   # brightness over time: one row per light, stretched to read as bands
         im = im.resize((THUMB[0], THUMB[1] // 2), Image.NEAREST)
-    elif name == 'pulse':     # the comet runs along v; lay it on its side
-        im = im.transpose(Image.ROTATE_90)
     elif name == 'sky':
         im = im.point(lambda v: min(255, int(v * 2.5)))
     w, h = im.size

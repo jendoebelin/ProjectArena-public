@@ -1,6 +1,6 @@
 # Project Arena privacy policy
 
-_Last updated: 3 December 2026. Contact: vrsportsfan@gmail.com._
+_Last updated: 5 December 2026. Contact: vrsportsfan@gmail.com._
 
 Project Arena is a free, open-source VR game. This policy explains what the game and the community servers do with
 information about you.
@@ -26,7 +26,8 @@ The game keeps these in its own folder on your headset or PC (`%APPDATA%\Project
 - your TRAINING bests (from version 0.3.12: each lesson's best time and accuracy, which lessons you passed);
 - your match recordings, only if you turn them on (below);
 - from version 0.3.28, only if you use them: the match you just played (REPLAYS), the matches you save
-  (MY REPLAYS), and with each clip you save, the part of the match it shows (see Replays, clips and score cards).
+  (MY REPLAYS), and with each clip you save, the part of the match it shows (see Replays, clips and score cards);
+- from version 0.3.29, your EFFORT totals (see EFFORT, below).
 
 They are not sent to us, except in a bug report you choose to send (below). Uninstalling the game removes them on
 Quest; on PC you can delete the folder.
@@ -46,6 +47,33 @@ your own hands in the game sit on the controller as yours really do. It is used 
 your own hands, and nothing else: it is not stored, not kept in replays or clips, and not sent anywhere. Other
 players see your hands posed from your trigger and grip buttons only. If the headset doesn't sense your fingers
 (hand tracking turned off, or controllers that don't report it), your hands are posed from the buttons instead.
+
+## Playing with your bare hands (Quest, from version 0.3.29)
+
+When you put the controllers down, the game uses the headset's **hand tracking** so your hands can play. On the
+headset, each frame, it turns where your hand's joints are into what a controller would give: where your palm is,
+which way it faces, and whether your hand is closed (or pinched). Only that is used in play. It is sent to the other
+players and kept in replays and clips the same way a controller's position and trigger are, with a mark that the hand
+is bare so nobody draws a controller in it. With it goes which RELEASE setting the hand uses, so the host's game
+measures its throws as yours would; that isn't kept. The joints themselves (your fingers) are used on the headset to
+draw your own hands and, on PUSH TO TALK, to see when one finger is held out so your mic opens (POINT TO TALK), and
+nothing else: they are not stored, not kept in replays or clips, and not sent anywhere. Other players see your hands
+posed from open or closed only. SETTINGS > CONTROLLERS > HANDS: OFF keeps your hands out of matches; the menus still
+work by pointing and pinching.
+
+The game also has a throw log for testing, which only a developer can turn on, for their own headset. In the game's
+diagnostic log on that headset it notes each throw's hand speed, turning and path around the release, which way it
+went against the player it was thrown at and how open the hand was; and, when POINT TO TALK opens or closes the mic
+(or nearly does), how straight the fingers read. It is off in the game as it ships.
+
+## EFFORT (from version 0.3.29)
+
+- MY STATS → EFFORT estimates what your body did while you played.
+- It's worked out on your device from how the headset and controllers move and the height it reads. It never asks
+  your weight.
+- Only the totals are kept: last match, today and all time.
+- They're never sent: not to our server, not in replays, clips or score cards, not in a bug report.
+- They're estimates, not medical measurements. ERASE MY EFFORT clears them.
 
 ## Replays, clips and score cards (from version 0.3.28, only when you use them)
 
@@ -279,7 +307,7 @@ would; on Quest it opens the store page or the GitHub page in the headset's brow
   within 14 days. So that restoring a copy can't bring back statistics you deleted, the server keeps a note that a
   deletion happened (only its time and the scrambled form of your key: no name, nothing else) for 30 days, and applies
   it again whenever it starts. What you earn after deleting is kept.
-- Voice, passthrough images and hand tracking are never stored.
+- Voice, passthrough images and the finger joints from hand tracking are never stored.
 - Data travels unencrypted between the game and the server (like most small game servers). It holds nothing secret:
   your player name and game statistics are public in the game anyway, and there are no passwords, emails or payments.
 - The full technical list (what, where, who, how long) is `docs/DATA_AND_SECURITY.md` in the game's open-source
@@ -289,6 +317,7 @@ would; on Quest it opens the store page or the GitHub page in the headset's brow
 
 - Delete your statistics any time: **MENU → MY STATS → DELETE MY STATS**.
 - REPLAYS is off unless you turn it on (**MULTIPLAYER > REPLAYS**).
+- Clear your EFFORT totals any time: **MENU → MY STATS → EFFORT → ERASE MY EFFORT**.
 - Match recordings are a developer option, off for players (before 0.3.28: **MENU → MY STATS → RECORD MY MATCHES**),
   and stay on your device.
 - Ask us to delete anything else we hold about you (reports naming you, old statistics from a game you reinstalled):

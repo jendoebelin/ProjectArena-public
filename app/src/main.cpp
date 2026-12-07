@@ -17,6 +17,7 @@
 
 #ifdef __ANDROID__
 #include <android/asset_manager.h>
+#include <android/configuration.h>
 #include <android/native_activity.h>
 #include <android_native_app_glue.h>
 #include <EGL/egl.h>
@@ -32,6 +33,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <io.h>   // (_commit: settings.cfg on the disk before it replaces the last)
 #include <shlobj.h>
 #include <xinput.h>   // (the structs only: XInputGetState is loaded at run time)
 #include <commctrl.h>   // (the Spectator Controls window's tabs)
@@ -40,6 +42,9 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include <cstdlib>
+#include <exception>   // (std::set_terminate: an uncaught exception logged)
+#include <csignal>     // (SIGABRT logged)
 #include "gl.h"
 #define XR_USE_PLATFORM_WIN32
 #define XR_USE_GRAPHICS_API_OPENGL
@@ -68,6 +73,9 @@ bool xrLoaderInit();   // pc/xr_loader.cpp
 #include "live_hand.h"    // THE LIVE HAND: your own hands as the headset poses them round its controllers
 #include <condition_variable>
 #include "training.h"
+#include "effort.h"   // EFFORT (0.3.29): the player's own effort, on this headset only
+#include "body_map.h" // ... its body map: the figure the effort is shown on
+#include "units.h"    // UNITS (0.3.29): metric or US standard, for what's shown
 #include "sound_studio.h"
 #include "entitlement.h"   // the Meta store's ownership check (store builds only)
 #ifdef _WIN32
@@ -632,6 +640,109 @@ struct App {
     XrTime liveSince[2] = {0, 0};
     bool liveLogged[2] = {false, false}, liveWas[2] = {false, false};
     int liveChanges[2] = {0, 0};   // (its comings and goings logged, the first few)
+    // BARE HANDS (0.3.29: readBareHands): a tracker per hand for the cameras' own view of it (the data source
+    // UNOBSTRUCTED; THE LIVE HAND's above is the controller's), what each hand holds (the interaction profile: Quest
+    // offers a bare hand as a simple controller, or with HAND + CONTROLLER as XR_EXT_hand_interaction's hand), and each
+    // bare hand through the competition build's rules (handTracked, handLost)
+    XrHandTrackerEXT bareTracker[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    XrPath simplePath = XR_NULL_PATH, handIxPath = XR_NULL_PATH, handProfile[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    bool hasHandAim = false;   // (XR_FB_hand_tracking_aim: the system's menu gesture on a bare left hand)
+    // HAND + CONTROLLER (XR_META_simultaneous_hands_and_controllers): one hand on its controller, the other bare
+    bool hasMixed = false, mixedOn = false;
+    PFN_xrVoidFunction xrResumeMixed_ = nullptr, xrPauseMixed_ = nullptr;
+    int bareHands = 0;        // SETTINGS > CONTROLLERS > HANDS: 0 GRAB (close your hand on the ball), 1 PINCH, 2 OFF in play
+    // ... > HAND SETTINGS > HAND + CONTROLLER: 0 OFF, 1 ON, 2 AUTO (autoMixed; as standard, the owner, 2026-12-05: "hand +
+    // controller by default": on only while one hand holds a controller and the other none, so play on two controllers,
+    // or on two bare hands with HAND TRACKING: FAST, is as it was)
+    int bareMixed = 2;
+    bool mixedNeed = false;   // (AUTO: on now)
+    double mixedSince = -1;   // (AUTO, while on: since when no hand has held a controller)
+    double mixedFrom = -1;    // (AUTO: this session's first frame; a controller not in yet counts as gone from there)
+    double ctlAt[2] = {-1, -1};   // (AUTO: when each hand last held its controller)
+    double oneSince = -1;     // (AUTO, while off: since when one hand has held its controller and the other none)
+    double mixedAt = -10;     // when HAND + CONTROLLER last turned on or off (the headset's switch follows: keepController)
+    // HAND TRACKING: FAST (0.3.29; XR_META_hand_tracking_frequency_hint, Meta's Fast Motion Mode): the cameras track a
+    // bare hand more often, for fast moves; it can shake a little, needs good light, and does nothing while HAND +
+    // CONTROLLER is on (Meta: that comes first)
+    int fastHands = 0;        // 0 STANDARD (as standard), 1 FAST
+    // RELEASE (0.3.29; the owner, 2026-12-05, on MOJO: "The awkward part of throwing with hands is still the release";
+    // THE THROW LOG that day: a controller let go 13 ms after the swing's fastest, a bare hand about 40 ms after, the
+    // hand by then at half its speed, and its spin read at the cap from the cameras' palm turning): 0 FINGERS (as
+    // standard: a bare hand lets go once its fingers read open, or once it has nearly stopped after a fast swing), 1 SWING
+    // (handTracked: as the swing starts to slow, or as the fingers start to open in a fast forward swing). Either way the
+    // spin comes from how the hand turned over the last 50 ms, as its speed does (SWING's own until the fourth build)
+    int bareRelease = 0;
+    bool hasFastHint = false, fastOn = false;
+    PFN_xrVoidFunction xrSetHandFreq_ = nullptr;
+    bool handsPage = false;   // SETTINGS > CONTROLLERS > HAND SETTINGS
+    // THE THROW LOG (0.3.29; the owner, 2026-12-05: "if we measured how i throw with the controllers compared to with
+    // hands"): each hand's last second as the game was given it, and a line in the log for each of your throws and drops
+    // (logThrow). Only with the developer's throw_log file (or developer mode): a bare hand's fingers stay on the headset
+    struct TraceSample {
+        double t = 0; Vec3 p{}; Quat q{}; Vec3 w{};
+        Vec3 palm{};   // a bare hand's turning as the cameras give it (w: what the game was given); a controller's own
+        float rv = -1; bool held = false;   // a bare hand's speed as the headset gives it (-1 none); its place not tracked
+        float tips = -1, pinch = -1, trigger = 0; bool seen = false, bare = false; const char* why = "";
+    };
+    std::vector<TraceSample> trace[2];   // (128 frames each, made when the log is first on: App lives on the stack)
+    int traceHead[2] = {0, 0}, traceN[2] = {0, 0};
+    double traceRelAt[2] = {-1, -1};   // a throw's release, its frames written once 0.15 s on (writeThrowTrace)
+    Vec3 traceRelP[2], traceTarget[2];  // ... where the hand was then, and the chest it was thrown at
+    bool traceHasTarget[2] = {false, false};
+    bool throwLog = false;
+    bool bare[2] = {false, false}, anyBare = false;   // (this frame: the hand is bare, its controller put down)
+    // (steadyControllers: HAND + CONTROLLER turned on or off, or a hand changed what it holds, then; each controller
+    // hand's last reading taken as good, held in place of an impossible one since heldSince, its last log line)
+    double inputSwitchAt = -10;
+    // (prevAt: when the reading before this one was taken, the headset's display time; oddAt: when it last jumped or
+    // went unseen)
+    struct Steady { HandInput last{}; bool ok = false; double heldSince = -1, loggedAt = -10, prevAt = 0, oddAt = -10; } steady[2];
+    // KEEP THE CONTROLLER (keepController): each hand's grip as the headset gives it this frame (its controller's, or the
+    // bare hand's), and each controller hand's last reading after steadyControllers and when it was last in use
+    Pose headGrip[2];
+    bool headGripOk[2] = {false, false};
+    struct CtlKeep {
+        HandInput ctl{}, last{};   // the controller's last reading; what was given for it last while kept
+        Pose aim{}, lastAim{};     // ... its pointer, the same
+        bool aimOk = false, ok = false;
+        double usedAt = -10;       // when it last moved kCtlMoved from anchor, or its trigger or grip was pressed
+        Vec3 anchor{};
+        bool keeping = false;      // the headset calls the hand bare, and it stays on its controller, since since
+        double since = 0;
+        Pose hand0{};              // the hand's grip as that began (its moves since carry the controller)
+        bool hand0Ok = false;
+        bool seen = false;         // on its controller, its reading tracked, last frame
+    } ctlKeep[2];
+    struct HandTrack {        // a bare hand over time (the competition build's)
+        HandInput last{};     // the last reading given to the game while seen
+        Vec3 pos[12]{}; Quat rot[12]{}; double at[12]{}; int n = 0, head = 0;   // its grip, for its speed and turning
+        bool lost = false, dropped = false, forceOpen = false;
+        double lostAt = 0, closedSince = -1, releaseUntil = 0, peakAt = 0, openAt = 0;
+        float peak = 0;       // the fastest forward speed while closed on a ball (a throw's swing)
+        float holdMin = 1.f;  // the most closed it has been since it closed (RELEASE: SWING, the fingers opening)
+        Vec3 vel{}, releaseVel{};
+        Vec3 turn{};          // its turning over the same 50 ms (rad/s, in the world: RELEASE: SWING's spin)
+        Vec3 palmW{};         // the palm's own turning as the cameras give it, this frame (THE THROW LOG)
+        bool posHeld = false; // ... the headset not tracking the palm's place this frame (held or inferred: its flags)
+        bool palmVOk = false; Vec3 palmV{};   // ... and the palm's speed as the headset gives it
+        int blend = 0;        // frames still held after coming back into view with the ball
+        bool grip = false;    // closed on the ball: closes at kGrabTips, opens only past kOpenTips
+        float tipsWas[8] = {}; double tipsAt[8] = {}; int tipsHead = 0;   // (how open it was a moment ago: closing fast)
+        float tips = 1.f;     // how open (the fingertips to the palm against the hand's size: ~1 open, ~0.45 a fist)
+        double lastAt = 0;    // when last seen (a throw let go out of view moves on from there)
+        double backHoldSince = -1;   // read open on the backswing since (the ball kept: handTracked)
+        const char* why = ""; // what the input made of it this frame (the log)
+    } ht[2];
+    bool bareWasHeld = false;   // (our ball in a bare hand last frame: its throw starts the recatch)
+    double bareThrowAt = -1, bareHintAt = 0;
+    float handPinch[2] = {0, 0}, prevHandPinch[2] = {0, 0};
+    bool handMenu = false, handA = false;   // the left hand's menu gesture; the hands' A button pressed
+    const char* handBtnLabel = nullptr;     // the A button on bare hands (PLAY AGAIN, READY, ...), where A is asked for
+    Pose handBtnPose;
+    bool handBtnHover = false;
+    bool handBtnIn[2] = {true, true};    // (a hand in the button: pressed only coming in from outside it)
+    double handBtnAt = 0, handAUntil = 0;   // (when it came; A held a moment after a press, so the host sees it)
+    bool shotBare = false;   // (pictures, --barehands: your own hands bare and open, as the headset would give them)
     // the plate styles (0-2, 4-6) split at the wrist (the cuff can be moved: TUNING)
     Model gauntletHand[avatar::kGauntletStyles], gauntletCuff[avatar::kGauntletStyles];
     // the grapple gauntlets (4-6): their fingers (and the thumb), each turned open about its hinge by the trigger
@@ -670,7 +781,7 @@ struct App {
     mutable ApartMemo apartMemo[8];
     mutable int apartNext = 0;
     // open art set only (absent in the original set): glossy floor + its mirrored light sources, additive glow layers
-    Model floor, floorReflect, courtFx, envFx, courtPulse;
+    Model floor, floorReflect, courtFx, envFx;
     Model deck[4];   // THE DECK: each room's solid floor out to the stands (made when first drawn; drawDeck)
     Model stadiumFx, floorReflectEnv;   // the stadium's light beams / halos and its reflection in the floor (not in PASSTHROUGH)
     Model courtOutline;                 // PASSTHROUGH > OUTLINE: the neon edges and the floor lines
@@ -744,6 +855,9 @@ struct App {
     double lastTime = 0;
     float hitFlash[kMaxPlayers] = {0, 0, 0, 0};
     bool reachCue[2] = {false, false};   // THE REACH ROUND THE FIST: a hand of yours could take your ball now (it brightens)
+    double buzzUntil[2] = {0, 0};        // each hand's buzz (haptic): when it ends and how strong, so a weaker one
+    float buzzAmp[2] = {0, 0};           // never cuts it short
+    bool buzzHum[2] = {false, false};    // (the one running is BALL FEEL HEAVY's hum: the next frame's hum replaces it)
     float bumpFlash = 0;            // FIST BUMP! (1 -> 0 over a second)
     float leadFlash = 0;            // FOUR CORNERS: a new leader (2.5 -> 0: the room flashes their colour, "ORANGE LEADS")
     // TRAINING (0.3.12): the lessons (training.h), your bests (training.cfg), its menu pages and what pops up on court
@@ -815,6 +929,24 @@ struct App {
     Net::CareerStats myCareer;
     bool myCareerOk = false;
     double myStatsAskAt = 0, deleteArmedUntil = 0;
+    // EFFORT (0.3.29, MY STATS > EFFORT): what the player's own body did while they played, from the headset's tracking
+    // (effort.h). Kept in effort.cfg on this headset; never sent anywhere (the owner, 2026-12-05)
+    effort::Tracker effort;
+    bool effortView = false;        // MY STATS: CAREER (false) or EFFORT
+    int effortSpan = 0;             // ... LAST MATCH, TODAY, ALL TIME
+    double effortEraseArmedUntil = 0;
+    // the body map's texture (body_map.h): its pixels worked out at first use, coloured again when the colours change
+    GLuint effortBodyTex = 0;
+    std::vector<bodymap::Texel> effortBody;
+    std::thread effortBodyThread;   // (its pixels, worked out while the game loads; joined at first use or by ~App)
+    bool effortBodyStarted = false;
+    float effortBodyCol[effort::kRegions][3] = {};
+    MatchState effortPrevMatch = MatchState::WaitingForPlayers;
+    int effortPrevPhase = -1;       // (a lesson's training::Phase last frame; -1: no lesson)
+    bool effortNewMatch = true;     // a match or lesson began: LAST MATCH starts afresh once the player plays in it
+    bool effortInMatch = false;     // ... they played in this one (its end counts it)
+    bool effortPlaying = false;     // counted last frame
+    double effortSaveAt = 0, effortDayAt = 0;
     // DEFAULTS (0.3.19, owner 2026-11-11): each settings page's own button puts that page back as a fresh install has
     // it; pressed twice within 4 s (the first press arms it: RESET? PRESS AGAIN). Which page is armed: DEF_*
     double defaultsArmedUntil = 0;
@@ -951,12 +1083,17 @@ struct App {
     // a frame, the see-through floor over it 1.7: "do we need the mirrored reflection court?"): OFF / SPECTATING / ON
     // as the three above; off, the floor as it is with nothing mirrored in it
     int gfxReflect = 1;
+    // UNITS (0.3.29, units.h; the owner, 2026-12-05: "there needs to be a toggle for standard units throughout the
+    // game"): every speed, distance and height shown in US standard units (MPH, feet, inches) instead of metric. This
+    // headset's own; the game's sums stay metric
+    bool usUnits = false;
     // the PC spectator's own (Spectator Controls > GRAPHICS; saved on that PC), all on: dcMsaa as gfxMsaa
     int dcMsaa = 2;
     bool dcGrade = true, dcBloom = true, dcAo = true, dcVignette = true, dcReflect = true;
     // the frame-rate guard, frames dropping in a match: how far it has stepped down (0.3.27, the owner, 2026-11-26: "Without
     // smoothing on, it looks bad"; until then BLOOM and SMOOTH EDGES went off together): 0 nothing, 1 BLOOM off (a PC's
-    // AMBIENT OCCLUSION too), 2 SMOOTH EDGES 4X down to 2X, 3 SMOOTH EDGES off; each step only after 3 s more of drops
+    // AMBIENT OCCLUSION too), 2 FLOOR REFLECTIONS off, 3 SMOOTH EDGES 4X down to 2X (never off since 2026-12-05); each
+    // step only after 3 s more of drops
     int gfxGuard = 0;
     int profSkip = 0;   // GPU PROFILE (developer): the part of the arena left out now (PROF_*; 0 none)
     bool profiling = false;   // (a GPU PROFILE running: the frame-rate guard stands back)
@@ -1169,6 +1306,12 @@ struct App {
     float micGain = 1.0f;          // automatic microphone gain
     int voiceSent = 0, voiceRecv = 0;
     float pttGripMax = 0; int pttHeldFrames = 0;   // push-to-talk diagnostics: the talk button's peak, frames held (per log line)
+    // POINT TO TALK (pointToTalk): the talk hand's finger out since, last out, the mic open by it now (and since when);
+    // the hand last seen (when; with a finger out by the head: the phone at the ear, gone from the cameras' view); frames
+    // talked by it (per voice log line); the last "almost" line (developer mode)
+    double pointSince = -1, pointLast = -1e9, pointOnAt = 0, pointSeenAt = -1e9, pointAlmostAt = 0;
+    bool pointTalk = false, pointSeenOut = false, pointUnseenLogged = false;
+    int pointFrames = 0;
     double voiceLogAt = 0;
     std::vector<int16_t> micBuf;
     std::map<uint32_t, double> spokeAt;   // speaker -> last voice frame (talking indicators)
@@ -1197,6 +1340,12 @@ struct App {
     GLuint capTex[2] = {}, capFbo[2] = {};
     bool fadeDark = false;         // the move pending is a blink through dark (startBlink), not a cross-fade
     float darkOut = 0, darkIn = 0; // the blink: darkening before the move, lightening after it
+    double placedAt = 0;           // when the game first placed the player (nowSeconds): THE START HOLDS STILL
+    bool startHeld = false;        // ... the headset's start-up re-centre held (only the first: startUpRecentre)
+    struct HeadAt { XrTime t; Pose p; };
+    std::deque<HeadAt> headHist;   // ... the head in the arena on the last frames (their display times), and the one
+    Pose holdPose{};               // from before the headset's start-up re-centre, kept there across it
+    bool holdHead = false;         // (on the next tracked frame)
     GLuint blackTex = 0;
     // director tools (spectators): the toolbar, the info panel with its rendered preview, team sharing
     bool dirOpen = false, prevDirTrig = true, rttPass = false;
@@ -1225,10 +1374,37 @@ struct App {
     App() = default;
     App(const App&) = delete;
     App& operator=(const App&) = delete;
-    ~App() { if (shapeThread.joinable()) shapeThread.join(); }   // (HANDS APART's thread writes into this App)
+    ~App() {   // (HANDS APART's thread and the body map's write into this App)
+        if (shapeThread.joinable()) shapeThread.join();
+        if (effortBodyThread.joinable()) effortBodyThread.join();
+    }
 };
 
 static const char* dataDir(const App& a) { return a.dataPath.empty() ? nullptr : a.dataPath.c_str(); }
+
+// EFFORT (0.3.29): effort.cfg beside settings.cfg, this headset's own; TODAY by the headset's own date
+static int localDate() {
+    const time_t now = time(nullptr);
+    struct tm tm {};
+#ifdef _WIN32
+    if (localtime_s(&tm, &now) != 0) return 0;
+#else
+    if (!localtime_r(&now, &tm)) return 0;
+#endif
+    return (tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday;
+}
+
+static void saveEffort(App& a) {
+    const char* d = dataDir(a);
+    if (d && !a.effort.save(std::string(d) + "/effort.cfg")) LOGW("effort: effort.cfg not written");
+}
+
+static void loadEffort(App& a) {
+    const char* d = dataDir(a);
+    // (the log says only that it was read: a bug report sends the log, and the effort never leaves the headset)
+    if (d && a.effort.load(std::string(d) + "/effort.cfg")) LOGI("effort: effort.cfg read");
+    a.effort.setDay(localDate());
+}
 
 #ifdef __ANDROID__
 static JavaVM* g_vm = nullptr;
@@ -1373,7 +1549,11 @@ static bool initGraphics(App& a) {
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     App* a = (App*)GetWindowLongPtrW(h, GWLP_USERDATA);
     switch (m) {
-    case WM_CLOSE: if (a) a->quit = true; return 0;
+    case WM_CLOSE:   // (logged: a window gone without a line in the log was a close or a kill, never told apart)
+        LOGI("window: closed (its close button, Alt+F4 or a close message from another program)");
+        if (a) a->quit = true;
+        return 0;
+    case WM_ENDSESSION: if (w) LOGI("window: Windows is signing out or shutting down"); return 0;
     case WM_SIZE: if (a) { a->winW = LOWORD(l); a->winH = HIWORD(l); } return 0;
     case WM_MOUSEWHEEL: if (a) a->dcWheel += (float)GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA; return 0;
     default: return DefWindowProcW(h, m, w, l);
@@ -1450,6 +1630,86 @@ static void mirrorToWindow(App& a, const Swap& s) {
 
 // ------------------------------------------------------------------ OpenXR
 static XrPath path(App& a, const char* s) { XrPath p; xrStringToPath(a.instance, s, &p); return p; }
+// HAND + CONTROLLER (SETTINGS > CONTROLLERS > HAND SETTINGS): the headset tracks a bare hand beside a held controller
+// while it is on (Meta: off at each session's start; it costs the headset something, so only while chosen: ON, or AUTO
+// while one controller is down)
+static void applyMixed(App& a) {
+#if defined(__ANDROID__) && defined(XR_META_simultaneous_hands_and_controllers)
+    const bool want = a.hasMixed && (a.bareMixed == 1 || (a.bareMixed == 2 && a.mixedNeed)) && a.session != XR_NULL_HANDLE;
+    if (want == a.mixedOn || !a.hasMixed || a.session == XR_NULL_HANDLE) return;
+    XrResult r;
+    if (want) {
+        XrSimultaneousHandsAndControllersTrackingResumeInfoMETA ri{XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_RESUME_INFO_META};
+        r = ((PFN_xrResumeSimultaneousHandsAndControllersTrackingMETA)a.xrResumeMixed_)(a.session, &ri);
+    } else {
+        XrSimultaneousHandsAndControllersTrackingPauseInfoMETA pi{XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_PAUSE_INFO_META};
+        r = ((PFN_xrPauseSimultaneousHandsAndControllersTrackingMETA)a.xrPauseMixed_)(a.session, &pi);
+    }
+    if (XR_SUCCEEDED(r)) {   // (only when the headset switched: a call that failed changed nothing)
+        a.mixedOn = want;
+        a.inputSwitchAt = nowSeconds();   // (the headset's controllers can read wrong a frame or two now: steadyControllers)
+        a.mixedAt = a.inputSwitchAt;      // (... and call held ones bare hands for a few seconds: keepController)
+    }
+    LOGI("hand + controller: %s (%d)", want ? "on" : "off", (int)r);
+#else
+    (void)a;
+#endif
+}
+// HAND TRACKING: FAST (XR_META_hand_tracking_frequency_hint, extension 695: not in our OpenXR headers, 1.1.49): a hint
+// for the session, asked for as it starts running and as it is chosen (nothing asked while STANDARD: as before)
+static const char* const kHandFreqExt = "XR_META_hand_tracking_frequency_hint";
+static void applyFastHands(App& a) {
+    const bool want = a.hasFastHint && a.fastHands == 1 && a.session != XR_NULL_HANDLE;
+    if (!a.hasFastHint || a.session == XR_NULL_HANDLE || want == a.fastOn) return;
+    using SetFreq = XrResult(XRAPI_PTR*)(XrSession, int32_t);
+    const XrResult r = ((SetFreq)a.xrSetHandFreq_)(a.session, want ? 2 : 1);   // (HIGH_META 2, DEFAULT_META 1)
+    if (XR_SUCCEEDED(r)) a.fastOn = want;
+    LOGI("hand tracking: %s (%d)%s", want ? "fast" : "standard", (int)r,
+         want && a.mixedOn ? " - hand + controller is on, which comes first" : "");
+}
+// a hand on its controller, as the headset says (not bare, not empty)
+static bool onController(const App& a, int h) {
+    return a.handProfile[h] != XR_NULL_PATH && a.handProfile[h] != a.simplePath && a.handProfile[h] != a.handIxPath;
+}
+// HAND + CONTROLLER: AUTO (the owner, 2026-12-05, on MOJO: "if your controller dies it can't just pick up that hand"):
+// on once one hand holds its controller and the other's has been gone kAutoOn (its battery dead, or put down and left);
+// off once neither hand has held one for kAutoOff (both put down: HAND TRACKING: FAST works only without it). Never off
+// while a controller is in a hand, and never on for a moment's drop (the owner, 2026-12-06, on MOJO: hands "popping
+// on" while she held the controllers, "not while I am actively using the controllers"): her left controller went
+// missing for a second or two again and again that evening, in the menus and in play, and AUTO, on 1.5 s into each
+// drop and off 3 s after, kept switching; each switch has the headset call held controllers bare hands for 1 to 8 s.
+// Never while the headset's own menu has the game's focus: it takes the hands meanwhile (MOJO 12-07 01:27:06-34, the
+// left hand, on its controller till then, called bare as the menu opened, and AUTO off 8 s in); AUTO looks again from
+// the game's return, each way kAutoOn or kAutoOff after it. kAutoOn 4 s (the owner, 2026-12-07, on MOJO: a hand "a bit
+// difficult now to get them to come on" at 5; "go to 4"): MOJO's left controller's drops in her hand were under 3 s.
+// The one hand on its controller has held it kAutoOn too (the 0.3.29 review, 12-07): from BARE HANDS, the first
+// controller picked up had turned AUTO on at once, the other's gone long before, and it stayed on with both in hand,
+// its switch landing as the second was picked up (the headset then calls a controller just taken a bare hand)
+constexpr double kAutoOn = 4.0, kAutoOff = 5.0;
+static void autoMixed(App& a, double now) {
+    if (a.bareMixed != 2 || !a.hasMixed) { a.mixedNeed = false; a.mixedSince = a.oneSince = -1; return; }
+    if (a.state != XR_SESSION_STATE_FOCUSED) { a.ctlAt[0] = a.ctlAt[1] = now; a.mixedSince = a.oneSince = -1; return; }
+    if (a.mixedFrom < 0) a.mixedFrom = now;
+    int held = 0;
+    for (int h = 0; h < 2; ++h) {
+        if (onController(a, h)) a.ctlAt[h] = now;
+        held += onController(a, h) || a.ctlKeep[h].keeping;   // (one kept on its controller holds it: keepController)
+    }
+    if (a.mixedNeed) {
+        if (held > 0) { a.mixedSince = -1; return; }
+        if (a.mixedSince < 0) a.mixedSince = now;
+        if (now - a.mixedSince < kAutoOff) return;
+    } else {
+        if (onController(a, 0) == onController(a, 1)) { a.oneSince = -1; return; }
+        if (a.oneSince < 0) a.oneSince = now;
+        const int gone = onController(a, 0) ? 1 : 0;
+        if (now - std::max({a.ctlAt[gone], a.mixedFrom, a.oneSince}) < kAutoOn) return;
+    }
+    a.mixedNeed = !a.mixedNeed;
+    a.mixedSince = a.oneSince = -1;
+    LOGI("hand + controller: auto %s (%d hand%s on a controller)", a.mixedNeed ? "on" : "off", held, held == 1 ? "" : "s");
+    applyMixed(a);
+}
 
 static bool initInstance(App& a) {
 #ifdef __ANDROID__
@@ -1497,6 +1757,34 @@ static bool initInstance(App& a) {
         }
         LOGI("live hands: hand tracking %s, controller data source %s, conforming to the controller %s", ht ? "yes" : "no",
              ds ? "yes" : "no", mr ? "yes" : "no");
+#if defined(__ANDROID__) && defined(XR_FB_hand_tracking_aim) && defined(XR_EXT_hand_interaction) && \
+    defined(XR_META_simultaneous_hands_and_controllers)
+        // BARE HANDS: the system's menu gesture on a bare hand (XR_FB_hand_tracking_aim), and HAND + CONTROLLER: one
+        // hand on its controller and the other bare (XR_META_simultaneous_hands_and_controllers, the bare one offered
+        // as XR_EXT_hand_interaction's hand)
+        bool aimX = false, ixX = false, mixX = false;
+        for (auto& e : exts) {
+            aimX |= !strcmp(e.extensionName, XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+            ixX |= !strcmp(e.extensionName, XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
+            mixX |= !strcmp(e.extensionName, XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME);
+        }
+        if (a.hasHandTracking && aimX) { a.hasHandAim = true; enable.push_back(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME); }
+        if (a.hasHandTracking && ixX && mixX) {
+            a.hasMixed = true;
+            enable.push_back(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
+            enable.push_back(XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME);
+        }
+        bool freqX = false;   // (HAND TRACKING: FAST)
+        std::string handX;    // (the log: every hand extension this headset offers, by name)
+        for (auto& e : exts) {
+            freqX |= !strcmp(e.extensionName, kHandFreqExt);
+            if (strstr(e.extensionName, "hand")) { handX += ' '; handX += e.extensionName; }
+        }
+        LOGI("hand extensions:%s", handX.c_str());
+        if (a.hasHandTracking && freqX) { a.hasFastHint = true; enable.push_back(kHandFreqExt); }
+        LOGI("bare hands: the menu gesture %s, hand + controller %s, fast hand tracking %s", aimX ? "yes" : "no",
+             ixX && mixX ? "yes" : "no", freqX ? "yes" : "no");
+#endif
     }
 #endif
 #ifdef __ANDROID__
@@ -1548,6 +1836,26 @@ static bool initInstance(App& a) {
         xrGetInstanceProcAddr(a.instance, "xrLocateHandJointsEXT", (PFN_xrVoidFunction*)&a.xrLocateHandJointsEXT_);
         a.hasHandTracking = htp.supportsHandTracking && a.xrCreateHandTrackerEXT_ && a.xrDestroyHandTrackerEXT_ && a.xrLocateHandJointsEXT_;
         LOGI("live hands: the headset %s", a.hasHandTracking ? "can" : "can't (no hand tracking)");
+        // (hand tracking off on the headset: its aim and FAST go with it, or FAST's hint is asked for and refused; the
+        // code review, 2026-12-05)
+        if (!a.hasHandTracking) a.hasHandAim = a.hasFastHint = false;
+    }
+#if defined(__ANDROID__) && defined(XR_META_simultaneous_hands_and_controllers)
+    if (a.hasMixed) {   // (HAND + CONTROLLER: the headset says whether it can, and its two calls)
+        XrSystemSimultaneousHandsAndControllersPropertiesMETA mp{XR_TYPE_SYSTEM_SIMULTANEOUS_HANDS_AND_CONTROLLERS_PROPERTIES_META};
+        XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+        sp.next = &mp;
+        xrGetSystemProperties(a.instance, a.system, &sp);
+        xrGetInstanceProcAddr(a.instance, "xrResumeSimultaneousHandsAndControllersTrackingMETA", &a.xrResumeMixed_);
+        xrGetInstanceProcAddr(a.instance, "xrPauseSimultaneousHandsAndControllersTrackingMETA", &a.xrPauseMixed_);
+        a.hasMixed = a.hasHandTracking && mp.supportsSimultaneousHandsAndControllers && a.xrResumeMixed_ && a.xrPauseMixed_;
+        LOGI("hand + controller: the headset %s", a.hasMixed ? "can" : "can't");
+    }
+#endif
+    if (a.hasFastHint) {   // (HAND TRACKING: FAST: its one call)
+        xrGetInstanceProcAddr(a.instance, "xrSetHandTrackingFrequencyHintMETA", &a.xrSetHandFreq_);
+        a.hasFastHint = a.xrSetHandFreq_ != nullptr;
+        LOGI("fast hand tracking: the headset %s", a.hasFastHint ? "can" : "can't");
     }
     if (a.hasFoveation) {
         xrGetInstanceProcAddr(a.instance, "xrCreateFoveationProfileFB", (PFN_xrVoidFunction*)&a.xrCreateFoveationProfileFB_);
@@ -1647,6 +1955,13 @@ static bool initActions(App& a) {
         {a.thumbstick, P(R, "thumbstick")}, {a.thumbstickL, P(L, "thumbstick")}}));
     suggest("/interaction_profiles/khr/simple_controller", with({
         {a.trigger, P(L, "select/click")}, {a.trigger, P(R, "select/click")}, {a.menu, P(L, "menu/click")}, {a.buttonB, P(R, "menu/click")}}));
+    a.simplePath = path(a, "/interaction_profiles/khr/simple_controller");   // (BARE HANDS: on Quest, a bare hand)
+    if (a.hasMixed) {   // (HAND + CONTROLLER: the bare hand beside a controller, its pinch the trigger)
+        suggest("/interaction_profiles/ext/hand_interaction_ext", {
+            {a.gripPose, P(L, "grip/pose")}, {a.gripPose, P(R, "grip/pose")}, {a.aimPose, P(L, "aim/pose")}, {a.aimPose, P(R, "aim/pose")},
+            {a.trigger, P(L, "pinch_ext/value")}, {a.trigger, P(R, "pinch_ext/value")}});
+        a.handIxPath = path(a, "/interaction_profiles/ext/hand_interaction_ext");
+    }
     return true;
 }
 
@@ -1668,7 +1983,12 @@ static std::string readyName(const App& a) {   // PRESS A: READY's button (A as 
     const int s = controls::firstSlot(btnMap(a), controls::J_READY, a.ctlKind);
     return s < 0 ? std::string("A") : std::string(controls::slotName(a.ctlKind, s));
 }
+static int talkHand(const App& a) {   // the hand TALK's button is on (0 left, 1 right; the left with none)
+    const int s = talkSlot(a);
+    return s >= 0 ? controls::slotHand(s) : 0;
+}
 static std::string talkHint(const App& a) {   // HOLD LEFT GRIP TO TALK, HOLD THE LEFT STICK IN TO TALK
+    if (a.bare[talkHand(a)]) return "POINT ONE FINGER TO TALK";   // (POINT TO TALK: that hand bare)
     const int s = talkSlot(a);
     if (s < 0) return "PUSH TO TALK: NO BUTTON";
     const bool stick = s == controls::S_LSTICK || s == controls::S_RSTICK;
@@ -1921,7 +2241,23 @@ static bool initSession(App& a) {
         if (XR_FAILED(r)) a.handTracker[h] = XR_NULL_HANDLE;
         LOGI("live hand (%s): %s (%d)", h ? "right" : "left", a.handTracker[h] != XR_NULL_HANDLE ? "tracker made" : "no tracker", (int)r);
     }
+#ifdef __ANDROID__   // (BARE HANDS: Quest only; on a PC no hand stands in for a controller)
+    for (int h = 0; h < 2 && a.hasHandTracking; ++h) {   // BARE HANDS: a tracker per hand, the cameras' own view of it
+        XrHandTrackingDataSourceEXT src = XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT;
+        XrHandTrackingDataSourceInfoEXT dsi{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT};
+        dsi.requestedDataSourceCount = 1;
+        dsi.requestedDataSources = &src;
+        XrHandTrackerCreateInfoEXT hc{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+        hc.next = &dsi;
+        hc.hand = h == 0 ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
+        hc.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+        const XrResult r = a.xrCreateHandTrackerEXT_(a.session, &hc, &a.bareTracker[h]);
+        if (XR_FAILED(r)) a.bareTracker[h] = XR_NULL_HANDLE;
+        LOGI("bare hand (%s): %s (%d)", h ? "right" : "left", a.bareTracker[h] != XR_NULL_HANDLE ? "tracker made" : "no tracker", (int)r);
+    }
 #endif
+#endif
+    a.mixedOn = false;   // (HAND + CONTROLLER: off at each session's start; on again if chosen as it starts running)
     XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     at.countActionSets = 1;
     at.actionSets = &a.actionSet;
@@ -2422,7 +2758,6 @@ static bool initContent(App& a) {
         a.gfx.loadModel("floor_reflect_env", a.floorReflectEnv);
         a.gfx.loadModel("court_outline", a.courtOutline);
         a.gfx.loadModel("env_fx", a.envFx);
-        a.gfx.loadModel("court_pulse", a.courtPulse);
     }
     a.startTime = nowSeconds();
     {   // The Crowd's burst pictures appear mid-match: loaded now (a texture loaded on first use stalls that frame; a
@@ -2533,6 +2868,14 @@ static bool initContent(App& a) {
                  (int)a.handShape[0][0].pts.size(), (int)a.handShape[0][1].pts.size());
         });   // (joined by ~App)
     }
+    if (!a.effortBodyStarted) {   // EFFORT's body map (body_map.h): its pixels on a thread too, ready long before MY STATS opens
+        a.effortBodyStarted = true;
+        a.effortBodyThread = std::thread([&a]() {
+            const double t0 = nowSeconds();
+            a.effortBody = bodymap::build();
+            LOGI("effort: the body map drawn in %.0f ms", (nowSeconds() - t0) * 1000.0);
+        });
+    }
     a.classicCol = loadCollision();
     a.game.useArena(ARENA_CLASSIC, a.classicCol);
     a.game.reset(true);
@@ -2566,7 +2909,7 @@ static void updateBuilder(App& a, PlayerInput& in);
 
 // ------------------------------------------------------------------ bug reports
 static const char* kBugCats[6] = {"GAMEPLAY", "MULTIPLAYER", "AVATAR / OUTFIT", "MENUS / TEXT", "GRAPHICS", "OTHER"};
-static const char* kAppVersion = "0.3.28";   // (0.3.20: the Meta competition build)
+static const char* kAppVersion = "0.3.29";   // (0.3.20: the Meta competition build)
 // A scrolling texture's offset, kept in [0, 1) (the textures repeat, so it looks the same). The headset's fragment
 // shader works at medium precision (16-bit floats): an offset that grows with the time played lost its fractions after
 // some minutes, and the ball's and fireballs' plasma broke into big square blocks (a tester's report, 2026-11-02).
@@ -2606,6 +2949,36 @@ static bool isDesktop(const App&) { return false; }
 #else
 static bool isDesktop(const App& a) { return a.desktop; }   // (the PC spectator window, no headset)
 #endif
+// UNITS' starting choice (the owner, 2026-12-05: "yes US should start on standard"): STANDARD where the headset's (the
+// PC's) region is the United States or one of its territories, METRIC elsewhere; a choice saved in settings.cfg wins
+static bool usRegion(const char* cc) {
+    static const char* kUs[] = {"US", "PR", "GU", "VI", "AS", "MP", "UM"};
+    for (const char* c : kUs)
+        if ((cc[0] & ~32) == c[0] && (cc[1] & ~32) == c[1]) return true;
+    return false;
+}
+static bool defaultUsUnits(const App& a) {
+    char cc[3] = {0, 0, 0};
+#ifdef __ANDROID__
+    if (a.android && a.android->config) AConfiguration_getCountry(a.android->config, cc);
+#else
+    (void)a;
+    // Windows' own Region setting (a country, whatever the language: the code review, 2026-12-06), else the language's
+    wchar_t geo[8] = {};
+    if (GetUserDefaultGeoName(geo, 8) == 3) { cc[0] = char(geo[0]); cc[1] = char(geo[1]); }
+    wchar_t name[LOCALE_NAME_MAX_LENGTH] = {};
+    if (!cc[0] && GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) > 0) {   // ("en-US": after the last dash)
+        if (wchar_t* u = wcschr(name, L'_')) *u = 0;   // (a sort order after it: "de-DE_phoneb")
+        const wchar_t* d = wcsrchr(name, L'-');
+        if (d && d[1] && d[2] && !d[3]) { cc[0] = char(d[1]); cc[1] = char(d[2]); }
+    }
+#endif
+    const bool us = cc[0] && usRegion(cc);
+    // (the region itself never in the log: a bug report carries the log, and PRIVACY.md keeps no region; the code
+    // review, 2026-12-05. Only what it chose, and whether there was a region to go by)
+    LOGI("units: %s to start%s", us ? "standard" : "metric", cc[0] ? "" : " (no region)");
+    return us;
+}
 
 // ---- GRAPHICS (0.3.22): what is in force now. The PC spectator has its own switches; a --gfx picture its list
 enum { GFX_MSAA2 = 1, GFX_MSAA4 = 2, GFX_GRADE = 8, GFX_BLOOM = 16, GFX_AO = 32, GFX_VIGNETTE = 64,
@@ -2638,13 +3011,14 @@ static bool wantBloom(const App& a) {
 }
 static int useSamples(const App& a) {
     const int w = wantSamples(a);
-    return a.gfxGuard >= 3 ? 0 : a.gfxGuard >= 2 ? std::min(w, 2) : w;
+    return a.gfxGuard >= 3 ? std::min(w, 2) : w;
 }
 static bool useBloom(const App& a) { return a.gfxGuard == 0 && wantBloom(a); }
-static bool useReflect(const App& a) {
+static bool wantReflect(const App& a) {
     if (a.shotGfx >= 0) return (a.shotGfx & GFX_NOREFLECT) == 0;
     return isDesktop(a) ? a.dcReflect : gfxOn(a, a.gfxReflect);
 }
+static bool useReflect(const App& a) { return a.gfxGuard < 2 && wantReflect(a); }
 static bool useGrade(const App& a) {
     if (a.shotGfx >= 0) return (a.shotGfx & GFX_GRADE) != 0;
     return isDesktop(a) ? a.dcGrade : gfxOn(a, a.gfxGrade);
@@ -2680,13 +3054,15 @@ enum { PROF_NONE, PROF_REFLECT, PROF_ACCENTS, PROF_FLOOR, PROF_ENV, PROF_ARENA, 
        PROF_CHARLIGHT,              // (0.3.28: the players lit as in 0.3.27, not by charLight: what the new lighting costs)
        PROF_MIRRORFULL,             // (0.3.28: the builder's mirror's figure at full detail, as in 0.3.27, where it is light)
        PROF_SHOWCASEFULL,           // (0.3.28: the title's figure's lower body at full detail, as before: what the lighter one saves)
+       PROF_FLOORLIVE,              // (the floor trial's measurement build: the floor's reflection by the live mirrors, as before)
        PROF_COUNT };
 static const char* const kProfName[PROF_COUNT] = {"", "floor reflections", "team accents", "floor", "stadium", "arena glass",
                                                    "glow layers", "crowd", "jumbotron", "players", "balls", "effects",
                                                    "lobby and training", "menu", "title avatar", "players in the floor",
                                                    "frosted strike zones", "back walls' hex", "builder's mirror", "builder's panels",
                                                    "character lighting (as 0.3.27)", "mirror's figure light (as 0.3.27: full)",
-                                                   "title avatar's lower body light (as before: full)"};
+                                                   "title avatar's lower body light (as before: full)",
+                                                   "floor reflections baked (as before: live mirrors)"};
 // (in front of where you look now, a little low: it stays there, so it is read without chasing your head)
 static void profNoteHere(App& a, const char* s) {
     a.profNote = s;
@@ -2774,10 +3150,13 @@ static void gpuProfile(App& a, double t) {
 // the frame-rate guard: while a match is on, frames dropping for 3 s running (fewer than 92% of the display's; the PC
 // spectator, under 55 a second: OBS sharing its graphics card) step the costly effects down until the match is over,
 // one step each 3 s the drops go on (0.3.27, smoothing kept longest: the owner, 2026-11-26): BLOOM off (on a PC, AMBIENT
-// OCCLUSION too), then SMOOTH EDGES 4X to 2X, then SMOOTH EDGES off; a step that changes nothing is passed over. (Frames
-// can drop for other reasons; then it costs a little look)
+// OCCLUSION too), then FLOOR REFLECTIONS off, then SMOOTH EDGES 4X to 2X; a step that changes nothing is passed over.
+// (Frames can drop for other reasons; then it costs a little look.) SMOOTH EDGES are never turned off: until 2026-12-05
+// a last step did, and a match with FLOOR REFLECTIONS on (80 to 85 a second on MOJO) went to no smoothing at all in 3 s:
+// the owner, "the bot in the match also looks grainy and half it's side walls and floor are dancing". The reflections,
+// the costlier, now go before the smoothing does
 static bool guardStepDoes(const App& a, int level) {
-    return level == 1 ? wantBloom(a) || (isDesktop(a) && a.dcAo) : level == 2 ? wantSamples(a) > 2 : level == 3 && wantSamples(a) > 0;
+    return level == 1 ? wantBloom(a) || (isDesktop(a) && a.dcAo) : level == 2 ? wantReflect(a) : level == 3 && wantSamples(a) > 2;
 }
 static void graphicsGuard(App& a, double t, float hz) {
     static double since = 0, first = 0, playFrom = 0;
@@ -2812,19 +3191,23 @@ static void graphicsGuard(App& a, double t, float hz) {
     if (slow >= 3) {
         a.gfxGuard = next;
         slow = 0;
-        static const char* kStep[4] = {"", "bloom off", "smooth edges 2x", "smooth edges off"};
+        static const char* kStep[4] = {"", "bloom off", "floor reflections off", "smooth edges 2x"};
         LOGI("graphics: frames dropping (%.0f a second, the display %.0f): %s until the match is over", fps, hz, kStep[next]);
     }
 }
 
 // FOVEATION's level onto both eyes' swapchains, when it changes
+// (the owner, 2026-12-06, on MOJO: "foviation cannot be on high in the menu, it's too noticable a difference at the
+// bottom of the menu texts": off while the menu, the avatar builder or the tuning page is up, FOVEATION's own level
+// everywhere else)
+static int foveationNow(const App& a) { return (a.menuOpen || a.builderOpen || a.tuneOpen) ? 0 : a.gfxFoveation; }
 static void applyFoveation(App& a) {
-    if (!a.hasFoveation || a.foveationSet == a.gfxFoveation || a.session == XR_NULL_HANDLE) return;
+    if (!a.hasFoveation || a.foveationSet == foveationNow(a) || a.session == XR_NULL_HANDLE) return;
     static const XrFoveationLevelFB kLevel[4] = {XR_FOVEATION_LEVEL_NONE_FB, XR_FOVEATION_LEVEL_LOW_FB, XR_FOVEATION_LEVEL_MEDIUM_FB,
                                                  XR_FOVEATION_LEVEL_HIGH_FB};
     static const char* kName[4] = {"off", "low", "medium", "high"};
-    const int k = std::max(0, std::min(3, a.gfxFoveation));
-    a.foveationSet = a.gfxFoveation;
+    const int k = std::max(0, std::min(3, foveationNow(a)));
+    a.foveationSet = foveationNow(a);
     XrFoveationLevelProfileCreateInfoFB lv{XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB};
     lv.level = kLevel[k];
     lv.verticalOffset = 0;
@@ -3125,8 +3508,23 @@ static void playerReportSubmit(App& a) {
 }
 
 
-static void haptic(App& a, int hand, float amp, float seconds) {
+// (whether a new buzz replaces the one running in that hand: hum, BALL FEEL HEAVY's, sent every frame)
+static bool buzzTakes(const App& a, int hand, float amp, bool hum, double now) {
+    return !(now < a.buzzUntil[hand] && amp < a.buzzAmp[hand]) || (hum && a.buzzHum[hand]);
+}
+static void haptic(App& a, int hand, float amp, float seconds, bool hum = false) {
     if (a.session == XR_NULL_HANDLE || hand < 0 || hand > 1) return;   // no headset (desktop self-tests)
+    // a new buzz replaces the one running in that hand, so a weaker one waits for a stronger one to end (SPEKKIOCT,
+    // through the owner, 2026-12-06: no buzz on taking the ball, only on being hit. BALL FEEL's HEAVY hum, sent every
+    // frame while the ball is held and swung, came straight after the GRAB / CAUGHT buzz in the same frame and cut it
+    // to a 25 ms hum: every controller, whenever the hand moved over 1.2 m/s as it took the ball). The hum replaces its
+    // own, weaker or not: as a swing slowed, each frame's weaker hum waited for the last to end (the review, 12-07:
+    // 25 ms on, 8 ms off at 90 Hz)
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!buzzTakes(a, hand, amp, hum, now)) return;
+    a.buzzUntil[hand] = now + seconds;
+    a.buzzAmp[hand] = amp;
+    a.buzzHum[hand] = hum;
     XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
     v.amplitude = amp;
     v.duration = (XrDuration)(seconds * 1e9);
@@ -3417,6 +3815,15 @@ static void placeHead(App& a, const Pose& headTrack, const Pose& target) {
     a.trackToWorld.q = q;
     a.trackToWorld.p = target.p - q.rotate(headTrack.p);
 }
+// THE START HOLDS STILL: the head (tracked in the headset's new space) put back where it was in the arena on the frame
+// before its start-up re-centre (holdPose), across the floor and facing the same way; the floor's height follows the
+// headset's, as tracking settling does
+static void holdHeadThere(App& a, const Pose& headTrack) {
+    const float floorY = a.trackToWorld.p.y;
+    const Vec3 f = a.holdPose.q.rotate({0, 0, -1});
+    placeHead(a, headTrack, {Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z)), a.holdPose.p});
+    a.trackToWorld.p.y = floorY;
+}
 
 static void startWarp(App& a, const Pose& target) {
     a.fadeTarget = target;
@@ -3586,6 +3993,7 @@ static void recenter(App& a, const Pose& headTrack, int local) {
     a.trackToWorld.p = pos - toX.rotate(headXZ);
     a.trackToWorld.p.y += a.floorFix;   // (the floor guard, if the headset has lost its floor)
     a.recentered = true;
+    if (a.placedAt == 0) a.placedAt = nowSeconds();
     LOGI("recentered: yaw %.1f deg", rad2deg(yaw));
 }
 
@@ -3599,7 +4007,7 @@ static void ownershipFailed(App& a, const PlayerInput& in) {
     if (a.net.inRoom()) a.net.leave();
     if (a.builderOpen) closeBuilder(a);
     if (a.tuneOpen) closeTuning(a);
-    a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.xpOpen = a.bugOpen = a.reportOpen = a.rulesOpen =
+    a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.handsPage = a.xpOpen = a.bugOpen = a.reportOpen = a.rulesOpen =
         a.helpOpen = a.movePlayersOpen = a.updateOpen = a.statsOpen = a.statsNoticeOpen = a.nameEdit = a.startTitle = false;
     a.replaysOpen = a.myReplaysOpen = false;
     a.ownFail = true;
@@ -3610,6 +4018,20 @@ static void ownershipFailed(App& a, const PlayerInput& in) {
 
 // KEEPING THE CENTRE: the origin changes whose time has come (their changeTime at or before this frame's)
 constexpr float kSettleMove = 0.05f, kSettleTurn = 3.f;   // a change smaller than both is tracking settling (m, degrees)
+// THE START HOLDS STILL (the owner, 2026-12-06, on MOJO's store build: at the start "a line move across the arena and
+// then a flash", "a drawing of the jumbotron floating", "pretty unforgivable"; a dark start with the loading picture
+// held over it was noticed more). 1-2 s after the start the headset re-centres its own space (MOJO's logs: 13 of 16
+// launches since 12-05, turned 6 to 47 degrees), and re-placing the player snapped the arena round. The game has
+// just placed the player facing in, so a re-centre that soon keeps the arena fixed in the room, as tracking settling
+// does; later ones (the Meta button, the headset back on) re-place the player as before. Only the first, within
+// kStartHold (the owner, 2026-12-07, on MOJO: "the meta key doesn't recenter correctly until you have recentered with
+// the right thumbstick": her Meta button recenters 5.4 and 5.9 s in came inside the 6 s this was then and were held
+// still too; the headset's own came 1.2 to 1.5 s in on each of the 8 launches timed to a tenth, and in the first 3 s
+// on every other launch logged since 12-05 that had one)
+constexpr double kStartHold = 3.0;   // seconds after the first placing
+static bool startUpRecentre(const App& a, double now) {
+    return a.placedAt > 0 && !a.startHeld && now - a.placedAt < kStartHold;
+}
 static void applySpaceChanges(App& a, XrTime t) {
     while (!a.spaceChanges.empty() && a.spaceChanges.front().changeTime <= t) {
         const App::PendingSpaceChange c = a.spaceChanges.front();
@@ -3621,7 +4043,19 @@ static void applySpaceChanges(App& a, XrTime t) {
         // recenter made where you already nearly faced the headset's own forward moved it 20 cm and turned it under 10
         // degrees: under 25 cm and 10 degrees until 2026-11-17, it was taken for settling and the court stayed where it
         // was, off to the side, the owner facing the lobby's right-hand posters)
-        if (c.poseValid && a.recentered && moved < kSettleMove && turned < kSettleTurn) {
+        const bool startHold = startUpRecentre(a, nowSeconds());
+        if (c.poseValid && a.recentered && startHold && !(moved < kSettleMove && turned < kSettleTurn)) {
+            a.startHeld = true;   // (the headset's own, once: a Meta button recenter after it re-places you)
+            // (the head kept where it was in the arena, read from the frame before and this one: whichever way the
+            // headset gives the change. Composing its delta, 810324c, left the owner off centre, 2026-12-06)
+            // (the last frame shown before the change's own time: a message that came late finds the frames after it
+            // already drawn in the new space)
+            a.holdHead = !a.headHist.empty();
+            for (const App::HeadAt& h : a.headHist)
+                if (h.t < c.changeTime || &h == &a.headHist.front()) a.holdPose = h.p;
+            LOGI("the headset's start-up re-centre (moved %.2f m, turned %.0f deg, %.1f s in, applied %.0f ms after its "
+                 "time): the arena held still", moved, turned, nowSeconds() - a.placedAt, (double)(t - c.changeTime) / 1e6);
+        } else if (c.poseValid && a.recentered && moved < kSettleMove && turned < kSettleTurn) {
             // small: tracking settling. Keep the court fixed across the room, but follow a new floor height
             // (compensating the height kept the court at the old, wrong floor)
             XrPosef dxz = d;
@@ -3637,6 +4071,831 @@ static void applySpaceChanges(App& a, XrTime t) {
             a.recentered = false;   // no valid delta: re-anchor on the next tracked frame
         }
     }
+}
+
+// BARE HANDS (0.3.29; the owner, 2026-12-05, on MOJO: "In a match, the pinch is ignored and instead we go into real
+// hands grab play like we made for the competition with an option to change hands mode to pinch to grab the ball in
+// options", and an option "to turn off ... the hand controllers ever turning on, not the menu hands, just the hand
+// controllers"). A controller put down and the hand in the cameras' view: that hand plays as its controller did, each
+// hand on its own (with HAND + CONTROLLER, one on a controller and one bare). The competition build's way (its
+// readHands; docs/PLAN_HANDS.md), drawn as THE LIVE HAND is:
+//   the grip:  the controller's grip frame where it sits against the palm in a hand posed round a controller
+//              (refJoint's palm), turned as readInput turns a controller's, so the gauntlet, the knuckle guard, the
+//              shield and the ball sit on the bare hand as they do round a controller; the hand drawn from its own
+//              joints (THE LIVE HAND's model), no controller in it
+//   the aim:   the headset's own pointing ray (the simple controller's aim) for the menus and posters
+//   trigger:   pointing (a menu, the lobby, the waiting area, spectating): the pinch; in play, HANDS: GRAB the hand
+//              closed on the ball (the fingers curled to the palm), HANDS: PINCH the pinch; HANDS: OFF out of play
+//   squeeze:   the hand closed (the fist bump)
+//   menu:      the left palm's pinch, as the headset gives it (the simple controller's menu, or the system's gesture)
+//   A:         a button to pinch or press, where A is asked for (PLAY AGAIN, READY, a lesson's START: updateHandButton)
+// Grab, hold, let go: handTracked and handLost, the competition build's (the owner's tests, 2026-11-15). The host plays
+// the hands rules for a player on bare hands (stepFrame: Tunables::recatchDelay, handsReach)
+static Pose refJoint(int side, int j);
+static constexpr float kGrabTips = 0.80f, kOpenTips = 0.90f;   // (closed on the ball at 0.80, open again past 0.90)
+// RELEASE: SWING (handTracked): a fast forward swing lets go once its forward speed falls under kSwingSlows of its
+// fastest (FINGERS: the hand's speed under 0.45 of it), or once the fingers open past kSwingOpenTips and kSwingOpenRise
+// over the most closed they were on the ball (a fist read 0.22 to 0.53 through MOJO's throws; a loose hold opens at
+// kOpenTips as ever), moving forward faster than kSwingOpenAhead
+static constexpr float kSwingSlows = 0.85f, kSwingOpenTips = 0.60f, kSwingOpenRise = 0.30f, kSwingOpenAhead = 2.5f;
+
+// in play: a match running (its countdown, between rounds, the meet) or a lesson's countdown and play
+static bool inPlay(const App& a) {
+    if (a.trainer.active()) return a.trainer.phase == training::Phase::Countdown || a.trainer.phase == training::Phase::Play;
+    if (a.spectating || inLobby(a) || a.net.localWaiting()) return false;
+    const MatchState m = a.game.match;
+    return m == MatchState::Countdown || m == MatchState::InProgress || m == MatchState::RoundSummary || m == MatchState::Meet;
+}
+// every hand bare or put down, none on a controller (the prompts say PINCH)
+static bool handsOnly(const App& a) {
+    if (!a.anyBare) return false;
+    for (int h = 0; h < 2; ++h)
+        if (!a.bare[h] && a.localIn.hand[h].tracked) return false;
+    return true;
+}
+
+// the game's grip for a bare hand whose controller's grip frame would be G: as readInput turns a controller's (the
+// aim's turn at the grip, the standard angle and place; never the player's own CONTROLLER ANGLE and HAND POSITION,
+// which are for controllers), so ctlInHand gives G back and everything drawn round a controller sits on the hand
+static Pose bareGrip(const App& a, int h, const Pose& G) {
+    Pose g = G;
+    if (a.toolFrame == 1) g = g * Pose{Quat::axisAngle({1, 0, 0}, deg2rad(-60.f)), {0, 0, 0}};
+    const Quat tq = g.q * gripEuler({a.tunePitchDeg, a.tuneYawDeg, a.tuneRollDeg}, h == 0);
+    return {tq, g.p + tq.rotate({(h == 0 ? -1.f : 1.f) * a.tuneX, a.tuneUp, -a.tuneFwd})};
+}
+
+// how open a hand is: its middle, ring and little fingertips to the palm against the hand's size (about 1.0 open, 0.45
+// a fist), from its joints in any one frame
+static float handTips(const Pose J[livehand::kJoints]) {
+    auto P = [&](int j) { return J[j].p; };
+    const float size = std::max(0.05f, length(P(XR_HAND_JOINT_MIDDLE_METACARPAL_EXT) - P(XR_HAND_JOINT_WRIST_EXT)) +
+                                           length(P(XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT) - P(XR_HAND_JOINT_MIDDLE_METACARPAL_EXT)));
+    float tips = 0;
+    for (int j : {XR_HAND_JOINT_MIDDLE_TIP_EXT, XR_HAND_JOINT_RING_TIP_EXT, XR_HAND_JOINT_LITTLE_TIP_EXT})
+        tips += length(P(j) - P(XR_HAND_JOINT_PALM_EXT));
+    return tips / (3 * size);
+}
+
+// POINT TO TALK (0.3.29; the owner, 2026-12-05: "if any one finger on the left hand is held up ... they can just raise
+// the finger to talk but it needs a momentary delay before opening up the mic. not a full second but you know."; "you
+// can refer to it as the "point-to-talk""; "if the pinky and thumb are extended together, that is an acceptable and
+// natural pose for humans to pretend they are holding a phone up to their ear so that needs to open the mic as well";
+// "you don't have to point it up you just have to extend it out right?"): on PUSH TO TALK, the bare hand TALK's button
+// is on (the left as standard) talks while one of its fingers is out and the other three are closed, whichever way it
+// points. The thumb doesn't count either way: the phone is the little finger out (with the thumb). Each finger's
+// straightness: its metacarpal joint to its tip against the length along its bones, 1 straight out from the palm (her
+// own hands round MOJO's controller: 0.40 to 0.42 for the fingers round the grip, 0.73 to 0.76 for the one on the
+// trigger). on: talking already, a little looser, so a word isn't cut off as the hand moves
+struct TalkPose {   // (fingers: 0 index, 1 middle, 2 ring, 3 little)
+    int finger = -1;   // the one finger out, -1 none
+    int best = 0;      // the straightest finger, how straight, and the straightest of the other three
+    float straight = 0, others = 0;
+};
+static TalkPose talkPose(const Pose J[livehand::kJoints], bool on) {
+    TalkPose r;
+    float ext[4];
+    for (int f = 0; f < 4; ++f) {
+        const int m = XR_HAND_JOINT_INDEX_METACARPAL_EXT + 5 * f;   // (its metacarpal, proximal, intermediate, distal, tip)
+        float len = 0;
+        for (int j = m; j < m + 4; ++j) len += length(J[j + 1].p - J[j].p);
+        ext[f] = len > 1e-4f ? length(J[m + 4].p - J[m].p) / len : 0.f;
+        if (ext[f] > ext[r.best]) r.best = f;
+    }
+    for (int f = 0; f < 4; ++f)
+        if (f != r.best) r.others = std::max(r.others, ext[f]);
+    r.straight = ext[r.best];
+    if (r.straight > (on ? 0.85f : 0.90f) && r.others < (on ? 0.85f : 0.80f)) r.finger = r.best;
+    return r;
+}
+
+// the mic opens once a finger has been out kPointTalkDelay ("not a full second"), and stays open kPointTalkHang after it
+// closes (a word's end; a frame or two unseen). A hand last seen with a finger out by the head, then gone from view (the
+// phone held to the ear, past the cameras), is taken as still out for up to kPointTalkUnseen; TALKING shows in front of
+// you meanwhile (drawVoiceHud). allowed: the talk hand bare, VOICE: PUSH TO TALK, in a room's voice; seen: tp is the
+// talk hand's pose this frame; byHead: it is within kPointTalkHead of the head
+static constexpr double kPointTalkDelay = 0.4, kPointTalkHang = 0.3, kPointTalkUnseen = 10.0;
+static constexpr float kPointTalkHead = 0.35f;
+static const char* const kFingerName[4] = {"index", "middle", "ring", "little"};
+static void pointToTalk(App& a, bool allowed, bool seen, const TalkPose& tp, bool byHead, bool holding, double now) {
+    if (seen) {
+        a.pointSeenOut = tp.finger >= 0 && byHead;
+        a.pointSeenAt = now;
+    }
+    const bool unseenOut = !seen && a.pointSeenOut && now - a.pointSeenAt < kPointTalkUnseen;
+    const bool out = allowed && (seen ? tp.finger >= 0 : unseenOut);
+    if (out) {
+        if (a.pointSince < 0) a.pointSince = now;
+        a.pointLast = now;
+    } else if (!allowed || now - a.pointLast > (a.pointTalk ? kPointTalkHang : 0.1)) {
+        a.pointSince = -1;   // (before it opens, a frame or two missed doesn't start the wait again)
+    }
+    const bool on = a.pointTalk ? a.pointSince >= 0 : out && now - a.pointSince >= kPointTalkDelay;
+    // (the log: developer mode or THE THROW LOG only, both a developer's own, as THE LIVE HAND's: measures of the hand.
+    // MOJO's store copy has THE THROW LOG on and developer mode off: 12-05, its first point to talk unlogged)
+    const bool log = a.devMode || a.throwLog;
+    if (on && !a.pointTalk) {
+        a.pointOnAt = now;
+        a.pointUnseenLogged = !seen;
+        if (log && seen)
+            LOGI("point to talk: on (the %s finger out: %.2f straight, the other three %.2f at most%s)", kFingerName[tp.finger],
+                 tp.straight, tp.others, holding ? "; holding the ball" : "");
+        else if (log)
+            LOGI("point to talk: on (the hand out of view by the head)");
+    } else if (on && !seen && !a.pointUnseenLogged) {
+        a.pointUnseenLogged = true;
+        if (log) LOGI("point to talk: the hand out of view by the head: talking on (up to %.0f s)", kPointTalkUnseen);
+    } else if (!on && a.pointTalk && log) {
+        LOGI("point to talk: off after %.1f s%s", now - a.pointOnAt,
+             !allowed ? " (not PUSH TO TALK on a bare hand in a room now)" : !seen && a.pointSeenOut ? " (out of view too long)" : "");
+    }
+    a.pointTalk = on;
+}
+
+// one bare hand from the cameras: false when it isn't seen. G: the controller's grip frame where it would sit in that
+// palm, the joints in it into a.liveJoint[h]; tips: how open (the middle, ring and little fingertips to the palm
+// against the hand's size: about 1.0 open, 0.45 a fist); w: the palm's turning; menu: the system's menu gesture
+static bool locateBare(App& a, XrTime t, int h, Pose& G, float& tips, Vec3& w, bool& wOk, bool& menu) {
+#ifdef XR_EXT_hand_tracking_data_source
+    if (a.bareTracker[h] == XR_NULL_HANDLE) return false;
+    XrHandJointLocationEXT jl[livehand::kJoints];
+    XrHandJointVelocityEXT jv[livehand::kJoints];
+    XrHandJointVelocitiesEXT vels{XR_TYPE_HAND_JOINT_VELOCITIES_EXT};
+    vels.jointCount = livehand::kJoints;
+    vels.jointVelocities = jv;
+#ifdef XR_FB_hand_tracking_aim
+    XrHandTrackingAimStateFB aim{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
+    if (a.hasHandAim) vels.next = &aim;
+#endif
+    XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+    locs.jointCount = livehand::kJoints;
+    locs.jointLocations = jl;
+    locs.next = &vels;
+    XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+    li.baseSpace = a.appSpace;
+    li.time = t;
+    if (XR_FAILED(a.xrLocateHandJointsEXT_(a.bareTracker[h], &li, &locs)) || !locs.isActive) return false;
+    const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    for (int j = 0; j < livehand::kJoints; ++j)
+        if ((jl[j].locationFlags & need) != need) return false;
+    Pose W[livehand::kJoints];
+    for (int j = 0; j < livehand::kJoints; ++j) W[j] = a.trackToWorld * fromXr(jl[j].pose);
+    const Pose ref = refJoint(h, XR_HAND_JOINT_PALM_EXT);   // (the palm in the controller's grip frame, round one)
+    G = W[XR_HAND_JOINT_PALM_EXT] * Pose{ref.q.conj(), ref.q.conj().rotate(Vec3{0, 0, 0} - ref.p)};
+    const Pose Gi{G.q.conj(), G.q.conj().rotate(Vec3{0, 0, 0} - G.p)};
+    for (int j = 0; j < livehand::kJoints; ++j) a.liveJoint[h][j] = Gi * W[j];
+    tips = handTips(W);
+    wOk = (jv[XR_HAND_JOINT_PALM_EXT].velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT) != 0;
+    if (wOk) {
+        const XrVector3f v = jv[XR_HAND_JOINT_PALM_EXT].angularVelocity;
+        w = a.trackToWorld.q.rotate({v.x, v.y, v.z});
+    }
+    // (THE THROW LOG: whether the headset tracked the palm's place this frame or held / inferred it, and its own speed
+    // for the palm: on STANDARD a natural throw's swing read still, then jumped on with the fingers open, 12-05)
+    App::HandTrack& ht = a.ht[h];
+    ht.posHeld = (jl[XR_HAND_JOINT_PALM_EXT].locationFlags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT) == 0;
+    ht.palmVOk = (jv[XR_HAND_JOINT_PALM_EXT].velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT) != 0;
+    if (ht.palmVOk) {
+        const XrVector3f v = jv[XR_HAND_JOINT_PALM_EXT].linearVelocity;
+        ht.palmV = a.trackToWorld.q.rotate({v.x, v.y, v.z});
+    }
+    menu = false;
+#ifdef XR_FB_hand_tracking_aim
+    menu = h == 0 && a.hasHandAim && (aim.status & XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB);
+#endif
+    return true;
+#else
+    (void)a; (void)t; (void)h; (void)G; (void)tips; (void)w; (void)wOk; (void)menu;
+    return false;
+#endif
+}
+
+// GRAB: a seen bare hand closed on the ball or not, from how open it is (tips), with a gap (the owner, 2026-11-15: "too
+// tight of a fist"): a hand curled round a ball grabs, only a hand opening lets go; and a hand closing fast counts as
+// closed at once, before its fingers curl that far (catching a ball as it comes back). 1 closed, 0 open
+static float bareGripStep(App::HandTrack& s, float tips, double now) {
+    s.tips = tips;
+    float before = tips;
+    for (int k = 0; k < 8; ++k)
+        if (s.tipsAt[k] > 0 && now - s.tipsAt[k] < 0.06) before = std::max(before, s.tipsWas[k]);
+    s.tipsWas[s.tipsHead] = tips; s.tipsAt[s.tipsHead] = now; s.tipsHead = (s.tipsHead + 1) % 8;
+    const bool closing = tips < 0.93f && before - tips > 0.07f;
+    if (!s.grip && (tips < kGrabTips || closing)) s.grip = true;
+    else if (s.grip && tips > kOpenTips) s.grip = false;
+    return s.grip ? 1.f : 0.f;
+}
+
+// a seen bare hand through the competition build's rules: its speed, a throw's follow-through, back after a loss.
+// grab: HANDS: GRAB in play (the hand closed is the trigger; RELEASE: SWING reads its fingers opening)
+static HandInput handTracked(App& a, int h, HandInput hi, const Vec3& fwd, double now, bool grab) {
+    App::HandTrack& s = a.ht[h];
+    const Vec3 p = hi.grip.p;
+    s.pos[s.head] = p; s.rot[s.head] = hi.grip.q; s.at[s.head] = now; s.head = (s.head + 1) % 12; s.n = std::min(12, s.n + 1);
+    for (int k = 2; k <= s.n; ++k) {   // the speed over about the last 50 ms, and the turning
+        const int i = (s.head - k + 12) % 12;
+        if (now - s.at[i] >= 0.045 || k == s.n) {
+            if (now - s.at[i] > 1e-3) {
+                const float inv = (float)(1.0 / (now - s.at[i]));
+                s.vel = (p - s.pos[i]) * inv;
+                Quat d = hi.grip.q * s.rot[i].conj();   // (the turn since then, in the world: its axis times its angle)
+                if (d.w < 0) d = {-d.x, -d.y, -d.z, -d.w};
+                const float sh = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+                s.turn = sh > 1e-6f ? Vec3{d.x, d.y, d.z} * (2.f * std::atan2(sh, d.w) / sh * inv) : Vec3{};
+            }
+            break;
+        }
+    }
+    const bool swing = a.bareRelease == 1;
+    if (s.lost) {   // back in view: with the ball (lost holding it), held two frames more, so the game measures the
+        // hand's real motion before it lets go (thrown out of view: let go as it comes back, with that motion). The
+        // game measures a throw only from frames the hand was seen (the hands rules), so the jump doesn't count
+        s.lost = false;
+        s.n = 0; s.head = 0;   // (its speed from the frames seen since: averaged across the gap, an overhead throw read slow)
+        s.turn = {};           // (nor is a turn across the gap the hand's)
+        s.blend = s.last.tracked && s.last.trigger > 0.5f && !s.dropped ? 2 : 0;
+        s.dropped = false; s.releaseUntil = 0;
+    }
+    // the ball's spin from that turning, as a controller's from its own, on either RELEASE (SWING's own until 0.3.29's
+    // fourth MOJO build): the palm's turning as the cameras give it ran backwards to the hand's own in 61 of 66 of her
+    // bare throws (12-05, the throw log: a natural topspin, as her controllers', thrown as backspin) and at 1.6 to 2
+    // times its size; the grip's turn bends the ball as her controllers' did (about 1.1 m down over 10 m)
+    hi.angVel = s.turn;
+    s.why = "";
+    const bool heldBack = s.blend > 0;
+    if (heldBack) { --s.blend; hi.trigger = std::max(hi.trigger, 0.6f); s.why = "held-back"; }
+    // (RELEASE: SWING's own rules wait for the hand's own speed: not while it is held back after a loss, nor before a
+    // few frames are seen since, its speed until then spanning the gap)
+    const bool fresh = !heldBack && s.n >= 4;
+    // (2) a throw's follow-through: closed on the ball for a moment, a fast forward swing, then a sharp stop
+    if (hi.trigger > 0.5f) {
+        if (s.closedSince < 0) { s.closedSince = now; s.holdMin = s.tips; }
+        else s.holdMin = std::min(s.holdMin, s.tips);
+    } else {
+        s.closedSince = -1;
+    }
+    const bool onBall = s.closedSince >= 0 && now - s.closedSince > 0.25;
+    const float speed = length(s.vel), ahead = dot(s.vel, fwd);
+    if (!onBall || now - s.peakAt > 0.3) s.peak = 0;
+    if (onBall && ahead > s.peak && (!swing || fresh)) { s.peak = ahead; s.peakAt = now; }
+    if (s.peak > 4.f && (swing ? fresh && ahead < kSwingSlows * s.peak : speed < 0.45f * s.peak)) {
+        // (RELEASE: SWING: as the swing starts to slow, where a controller's trigger lets go, not once it has nearly
+        // stopped: MOJO's throws let go at the follow-through had slowed to 2.8 m/s from 16.8)
+        // (the hand's speed and how open it read: only in the developer's throw log, PRIVACY.md: "It is off in the game
+        // as it ships". The diagnostic log a bug report carries has the event alone, a gameplay event)
+        if (a.devMode || a.throwLog)
+            LOGI("bare hands: let go %s (%.1f m/s swing, now %.1f)", swing ? "as the swing slows" : "at the follow-through",
+                 s.peak, swing ? ahead : speed);
+        else LOGI("bare hands: let go %s", swing ? "as the swing slows" : "at the follow-through");
+        s.forceOpen = true; s.openAt = now; s.peak = 0; s.closedSince = -1;
+        s.why = swing ? "swing-slows" : "follow-through";
+    } else if (swing && grab && fresh && onBall && ahead > kSwingOpenAhead &&
+               s.tips > std::max(kSwingOpenTips, s.holdMin + kSwingOpenRise)) {
+        // (RELEASE: SWING: the fingers opening in a fast forward swing let go at once: in MOJO's throws they read 0.58
+        // open at the swing's fastest and past kOpenTips only 58 ms on, the hand slowed to 2 m/s by then)
+        if (a.devMode || a.throwLog)   // (the numbers in the throw log only, as above)
+            LOGI("bare hands: let go as the fingers open (%.2f open, from %.2f; %.1f m/s forward)", s.tips, s.holdMin, ahead);
+        else LOGI("bare hands: let go as the fingers open");
+        s.forceOpen = true; s.openAt = now; s.peak = 0; s.closedSince = -1;
+        s.why = "swing-opens";
+    }
+    // never let go on the backswing: a hand closed on the ball that reads open while it moves away from the opponent
+    // (the fingers misread in a wind-up, or a tracking jump as the hand comes back) keeps the ball, up to 0.4 s, until
+    // it moves forward (the owner's test, 2026-11-15: 17 throws went home, most let go moving backwards)
+    if (hi.trigger < 0.35f && s.last.trigger > 0.5f && dot(s.vel, fwd) < -0.5f && !s.forceOpen &&
+        (s.backHoldSince < 0 || now - s.backHoldSince < 0.4)) {
+        if (s.backHoldSince < 0) s.backHoldSince = now;
+        hi.trigger = 0.6f;
+        s.why = "held-backswing";
+    } else if (hi.trigger >= 0.35f || dot(s.vel, fwd) >= -0.5f) {
+        s.backHoldSince = -1;
+    }
+    if (s.forceOpen) {   // (open until the fingers really open, so the ball just thrown isn't caught again)
+        if (hi.trigger < 0.35f || now - s.openAt > 0.6) s.forceOpen = false;
+        else { hi.trigger = 0; hi.squeeze = 0; if (!*s.why) s.why = "kept-open"; }
+    }
+    s.last = hi;
+    s.lastAt = now;
+    return hi;
+}
+
+// a bare hand the cameras lost (out of view, behind the other, too fast)
+static HandInput handLost(App& a, int h, const Vec3& fwd, double now) {
+    App::HandTrack& s = a.ht[h];
+    HandInput out{};
+    if (!s.last.tracked) return out;   // (never seen: no hand)
+    if (!s.lost) {
+        s.lost = true; s.lostAt = now; s.dropped = false;
+        const float speed = length(s.vel), ahead = dot(s.vel, fwd);
+        // (3) lost during a fast forward swing with the ball: let go with the last good motion
+        s.releaseUntil = (s.last.trigger > 0.5f && speed > 2.5f && ahead > 0.6f * speed) ? now + 0.08 : 0;
+        s.releaseVel = s.vel;
+        if (s.releaseUntil > 0 && (a.devMode || a.throwLog))   // (its speed in the throw log only, as handTracked's)
+            LOGI("bare hands: lost mid-throw (%.1f m/s): let go with that motion", speed);
+        else if (s.releaseUntil > 0) LOGI("bare hands: lost mid-throw: let go with that motion");
+    }
+    const double gone = now - s.lostAt;
+    out = s.last;
+    if (now < s.releaseUntil) {   // (on along its motion from when it was last seen: the first frame moves too, so
+        // the throw never reads as standing still: 4 of 13 such throws dropped in the owner's test)
+        out.grip.p = s.last.grip.p + s.releaseVel * (float)(now - s.lastAt);
+        out.trigger = out.squeeze = 0;
+        out.tracked = true;
+        s.why = "lost-let-go";
+    } else if (s.last.trigger > 0.5f && gone < 3.0) {   // holding: kept, and it can't be let go out of view
+        out.grip.p = s.last.grip.p + s.vel * (float)std::min(0.1, now - s.lastAt);
+        out.tracked = false;
+        s.why = "lost-holding";
+    } else if (s.last.trigger > 0.5f && !s.dropped) {   // gone 3 s with the ball: let go where it is (it goes home)
+        s.dropped = true;
+        out.trigger = out.squeeze = 0;
+        out.tracked = true;
+        s.why = "lost-3s";
+        LOGI("bare hands: out of view for 3 s with the ball: it goes home");
+    } else {
+        out.tracked = false;
+        out.trigger = out.squeeze = 0;
+        s.why = "lost";
+    }
+    return out;
+}
+
+// KEEP THE CONTROLLER (the owner, 2026-12-06, on MOJO: hands popping on while she held the controllers: "it is only
+// helpful however if i don't have the controllers or one dies, not while I am actively using the controllers"). While
+// HAND + CONTROLLER is on, the headset now and then calls a held controller's hand bare, mostly round a throw (MOJO,
+// 12-05 18:16-18:17, astrobleem's right hand in a match: three times in 30 s, each under 2 s), and for a few seconds
+// after it turns on or off. A hand whose controller was in use in the kCtlInUse before (moved kCtlMoved, or its
+// trigger or grip pressed) stays on its controller for up to kCtlKeep: the controller's last reading carried by the
+// hand's own moves meanwhile, its trigger and grip as they were. Still bare after that, it plays bare; a controller left
+// still (put down) gives its hand at once, and with HAND + CONTROLLER off (both controllers put down) nothing is kept.
+// A controller's first reading after a gap (gone, bare or unseen) only marks where it lies: MOJO 12-07 01:27:03, the
+// right controller put down 6 s before showed a moment as AUTO turned on, its reading far from where it was last
+// seen, and that move was taken for use (its hand kept 3 s on a controller lying on the table)
+constexpr float kCtlMoved = 0.015f;
+constexpr double kCtlInUse = 2.0, kCtlKeep = 3.0;
+// (after steadyControllers: each controller hand's reading, and when it was last in use; a kept one back on its controller)
+static void noteControllers(App& a, const PlayerInput& in, double now) {
+    for (int h = 0; h < 2; ++h) {
+        App::CtlKeep& c = a.ctlKeep[h];
+        const bool bareNow = a.handProfile[h] != XR_NULL_PATH && !onController(a, h);
+        if (c.keeping && !bareNow) {
+            c.keeping = false;
+            if (onController(a, h))
+                LOGI("hand + controller: the %s hand's controller back after %.1f s", h ? "right" : "left", now - c.since);
+        }
+        const bool seen = onController(a, h) && in.hand[h].tracked, back = seen && !c.seen;
+        c.seen = seen;
+        if (!seen) continue;
+        const HandInput& hi = in.hand[h];
+        if (back) c.anchor = hi.grip.p;
+        if (length(hi.grip.p - c.anchor) > kCtlMoved || hi.trigger > 0.1f || hi.squeeze > 0.1f) {
+            c.usedAt = now;
+            c.anchor = hi.grip.p;
+        }
+        c.ctl = hi;
+        c.aim = a.aim[h];
+        c.aimOk = a.aimValid[h];
+        c.ok = true;
+    }
+}
+// (readBareHands, for a hand the headset calls bare: true while it stays on its controller, hi then its reading)
+static bool keepController(App& a, int h, HandInput& hi, double now) {
+    App::CtlKeep& c = a.ctlKeep[h];
+    if (!c.keeping) {
+        if (!c.ok || !(a.mixedOn || now - a.mixedAt < kCtlKeep) || now - c.usedAt > kCtlInUse) { c.ok = false; return false; }
+        c.keeping = true;
+        c.since = now;
+        c.hand0Ok = false;
+        c.last = c.ctl;
+        c.lastAim = c.aim;
+        LOGI("hand + controller: the %s hand kept on its controller (the headset called it bare)", h ? "right" : "left");
+    }
+    if (now - c.since > kCtlKeep) {
+        c.keeping = c.ok = false;
+        LOGI("hand + controller: the %s hand bare (%.0f s with no controller)", h ? "right" : "left", kCtlKeep);
+        return false;
+    }
+    if (a.headGripOk[h]) {   // (moved as the hand moves: the hand's grip now against where it was as this began)
+        const Pose& g = a.headGrip[h];
+        if (!c.hand0Ok) { c.hand0 = g; c.hand0Ok = true; }
+        const Quat r = g.q * c.hand0.q.conj();
+        c.last.grip = {r * c.ctl.grip.q, g.p + r.rotate(c.ctl.grip.p - c.hand0.p)};
+        c.last.angVel = hi.angVel;
+        c.lastAim = {r * c.aim.q, g.p + r.rotate(c.aim.p - c.hand0.p)};
+    }
+    hi = c.last;
+    a.aim[h] = c.lastAim;
+    a.aimValid[h] = c.aimOk;
+    return true;
+}
+
+static void readBareHands(App& a, XrTime t, PlayerInput& in) {
+    const double now = nowSeconds();
+    autoMixed(a, now);   // (HAND + CONTROLLER: AUTO)
+    a.handMenu = false;
+    a.anyBare = false;
+    const bool play = inPlay(a);
+    const bool pointing = a.menuOpen || a.builderOpen || a.tuneOpen || inLobby(a) || a.net.localWaiting() || a.spectating;
+    Vec3 fwd = in.head.q.rotate({0, 0, -1});
+    fwd.y = 0;
+    fwd = length(fwd) > 1e-3f ? normalize(fwd) : Vec3{0, 0, -1};
+    // (after our own throw from a bare hand, neither bare hand takes the ball straight back: the host's hands rules
+    // too, Tunables::recatchDelay; here so a guest's look-ahead never shows a catch the host won't make)
+    const int L = a.net.localIndex();
+    const Ball* ball = L >= 0 && L < a.game.np ? &a.game.pl[L].ball : nullptr;
+    const bool heldNow = ball && ball->state == BallState::Held && ball->heldHand >= 0 && ball->heldHand < 2 && a.bare[ball->heldHand];
+    if (a.bareWasHeld && ball && ball->state == BallState::Flying) a.bareThrowAt = now;
+    a.bareWasHeld = heldNow;
+    const int th = talkHand(a);   // (POINT TO TALK: the hand TALK's button is on, bare and seen this frame)
+    bool talkSeen = false, talkByHead = false;
+    TalkPose talkNow;
+    for (int h = 0; h < 2; ++h) {
+        App::HandTrack& s = a.ht[h];
+        const bool offered = a.bareTracker[h] != XR_NULL_HANDLE && a.handProfile[h] != XR_NULL_PATH &&
+                             (a.handProfile[h] == a.simplePath || a.handProfile[h] == a.handIxPath) &&
+                             !keepController(a, h, in.hand[h], now);   // (KEEP THE CONTROLLER: one in use stays)
+        if (!offered) {
+            if (a.bare[h]) s = App::HandTrack{};
+            a.bare[h] = false;
+            a.handPinch[h] = 0;
+            continue;
+        }
+        a.bare[h] = a.anyBare = true;
+        const float pinch = in.hand[h].tracked ? in.hand[h].trigger : 0.f;   // (the headset's pinch: the select)
+        a.handPinch[h] = pinch;
+        Pose G;
+        float tips = 1;
+        Vec3 w{};
+        bool wOk = false, gesture = false;
+        const bool seen = locateBare(a, t, h, G, tips, w, wOk, gesture);
+        if (seen && gesture) a.handMenu = true;
+        HandInput hi{};
+        if (seen) {
+            hi.tracked = true;
+            hi.grip = bareGrip(a, h, G);
+            hi.angVel = wOk ? w : in.hand[h].angVel;
+            s.palmW = hi.angVel;   // (RELEASE: SWING gives the game the grip's turn instead: handTracked)
+            const float closed = bareGripStep(s, tips, now);   // (closed on the ball, with a gap)
+            hi.trigger = pointing || a.bareHands != 0 ? pinch : closed;   // (HANDS: GRAB in play: the hand closed)
+            hi.squeeze = closed;
+            a.liveOk[h] = livehand::plausible(a.liveJoint[h]);
+            // (the forearm meets the hand's wrist, 2 cm on from it along the forearm, as THE LIVE HAND's)
+            avatar::setLiveWrist(h, a.liveOk[h], ctlToHand(a, h, a.liveJoint[h][1].transform({0, 0, 0.02f})), hi.grip);
+            if (h == th) {
+                talkSeen = true;
+                talkNow = talkPose(a.liveJoint[h], a.pointTalk);
+                talkByHead = length(G.p - in.head.p) < kPointTalkHead;
+            }
+        } else {
+            a.liveOk[h] = false;
+        }
+        hi = seen ? handTracked(a, h, hi, fwd, now, !pointing && a.bareHands == 0) : handLost(a, h, fwd, now);
+        if (!pointing && a.bareThrowAt >= 0 && now - a.bareThrowAt < a.game.tun.recatchDelay) hi.trigger = 0;
+        if (play && !pointing && a.bareHands == 2) {   // HANDS: OFF: out of play (the menus still point and pinch)
+            hi = HandInput{};
+            a.liveOk[h] = false;
+            if (now > a.bareHintAt) {
+                a.bareHintAt = now + 8.0;
+                a.net.noticeLocal("HANDS ARE OFF IN A MATCH: PICK UP YOUR CONTROLLERS (SETTINGS > CONTROLLERS)");
+            }
+        }
+        hi.bare = hi.tracked;   // (sent: the host plays the hands rules for it, and nobody draws a controller in it)
+        hi.swing = hi.bare && a.bareRelease == 1;   // (RELEASE: SWING: its throw measured as it lets go, Game::handVelocity)
+        in.hand[h] = hi;
+        if (hi.tracked) a.rawGrip[h] = hi.grip;
+    }
+    const bool talkOk = a.bare[th] && a.voiceMode == 0 && a.net.voiceZone();
+    pointToTalk(a, talkOk, talkSeen, talkNow, talkByHead, ball && ball->state == BallState::Held && ball->heldHand == th, now);
+    // (developer mode or THE THROW LOG: a pose nearly one finger out, at most once a second, so the numbers can be set
+    // from real hands)
+    if ((a.devMode || a.throwLog) && talkOk && talkSeen && !a.pointTalk && talkNow.finger < 0 && talkNow.straight > 0.8f &&
+        talkNow.others < 0.85f && now - a.pointAlmostAt > 1.0) {
+        a.pointAlmostAt = now;
+        LOGI("point to talk: almost (the straightest, the %s finger, %.2f; the other three %.2f at most)",
+             kFingerName[talkNow.best], talkNow.straight, talkNow.others);
+    }
+}
+
+// THE CONTROLLER IN YOUR HAND through the headset's own switching (MOJO, 2026-12-05 18:19:40, astrobleem playing: as
+// HAND + CONTROLLER: AUTO turned itself off, a ball held still in the right controller went at 22.5 m/s: for two frames
+// the headset put that controller 4 m away, then unseen, its trigger let go, then back where it was). A controller
+// hand's reading further from the last good one than kGlitchSpeed covers in the time since the reading before it is
+// held as it was (no hand moves 45 m/s: 0.5 m a frame at 90 Hz, and more over a frame or two dropped, so a hard throw's
+// fastest, 16 m/s on MOJO, isn't taken for a jump then: the code review, 2026-12-05; a reading that stays wrong is still
+// held for kGlitchHold, the time since the last good one isn't counted), and for kGlitchHold after HAND +
+// CONTROLLER turns on or off or a hand changes what it holds, so is one unseen, or with its trigger let go all at once
+// (from holding to under 0.1 in a frame) once that controller has jumped or gone unseen since the switch (a finger
+// flicked off the trigger in a throw does that too); each for up to kGlitchHold, then taken as it is (a recenter, a
+// controller found again somewhere else). Bare hands keep their own rules (readBareHands)
+static constexpr float kGlitchSpeed = 45.f;
+static constexpr double kGlitchHold = 0.25;
+static void steadyControllers(App& a, PlayerInput& in, double now, double readAt) {
+    const bool switching = now - a.inputSwitchAt < kGlitchHold;
+    for (int h = 0; h < 2; ++h) {
+        HandInput& hi = in.hand[h];
+        App::Steady& s = a.steady[h];
+        if (a.bare[h] || hi.bare) { s = App::Steady{}; continue; }
+        const char* why = nullptr;
+        float jump = 0;
+        bool jumped = false;
+        if (s.ok && s.last.tracked) {
+            jump = hi.tracked ? length(hi.grip.p - s.last.grip.p) : 0.f;
+            jumped = jump > kGlitchSpeed * (float)std::max(readAt - s.prevAt, 1.0 / 90.0);
+            if (jumped) why = "jumped";
+            else if (switching && !hi.tracked) why = "unseen";
+            else if (switching && s.oddAt >= a.inputSwitchAt && s.last.trigger >= 0.35f && hi.trigger < 0.1f)
+                why = "its trigger let go all at once";
+            if (jumped || (switching && !hi.tracked)) s.oddAt = now;
+        }
+        if (why && (s.heldSince < 0 || now - s.heldSince < kGlitchHold)) {
+            if (s.heldSince < 0) {
+                s.heldSince = now;
+                if (now - s.loggedAt > 1.0) {
+                    s.loggedAt = now;
+                    if (jumped)
+                        LOGI("controllers: the %s hand's reading held a moment (jumped %.0f cm)", h ? "right" : "left", jump * 100.f);
+                    else
+                        LOGI("controllers: the %s hand's reading held a moment (%s)", h ? "right" : "left", why);
+                }
+            }
+            hi = s.last;
+            s.prevAt = readAt;
+            continue;
+        }
+        s.heldSince = -1;
+        s.last = hi;
+        s.prevAt = readAt;
+        s.ok = true;
+    }
+}
+
+// THE THROW LOG: a hand's frame k back from the newest, its speed there (over 35 ms) and its turning (its grip's turn
+// over the frames since 45 ms before, rad/s in the world: as RELEASE: SWING reads it, handTracked, and for a controller
+// the same way, to set beside its own reading)
+static const App::TraceSample& traceAt(const App& a, int h, int k) { return a.trace[h][(a.traceHead[h] + 255 - k) % 128]; }
+static float traceSpeed(const App& a, int h, int k) {
+    for (int j = k + 1; j < a.traceN[h]; ++j) {
+        const double dt = traceAt(a, h, k).t - traceAt(a, h, j).t;
+        if (dt >= 0.035) return length(traceAt(a, h, k).p - traceAt(a, h, j).p) / (float)dt;
+    }
+    return 0.f;
+}
+static Vec3 traceTurn(const App& a, int h, int k) {
+    for (int j = k + 1; j < a.traceN[h]; ++j) {
+        const double dt = traceAt(a, h, k).t - traceAt(a, h, j).t;
+        if (dt < 0.045) continue;
+        Quat d = traceAt(a, h, k).q * traceAt(a, h, j).q.conj();
+        if (d.w < 0) d = {-d.x, -d.y, -d.z, -d.w};
+        const float sh = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+        return sh > 1e-6f ? Vec3{d.x, d.y, d.z} * (2.f * std::atan2(sh, d.w) / sh / (float)dt) : Vec3{};
+    }
+    return {};
+}
+// ... a throw's frames (a second line, "throw trace:", written 0.15 s after the release): from 0.3 s before the release
+// to 0.15 s after, each frame's ms from the release (- before), its speed, how open a bare hand was (-1 on a controller),
+// the trigger (a bare hand's: its grip), its grip's turning and the palm's as the cameras give it (a controller: its
+// own), in rad/s, and a bare palm's speed as the headset gives it (-1 none); ~ its place not tracked by the headset
+// (held or inferred), * a bare hand not seen. Then a third, "throw path:", from 0.25 s before the release to 0.05 s
+// after: where the hand's grip was and the game's launcher point on it, in mm from the grip at the release, after to=,
+// the chest it was thrown at (in a match): its own measure of the throw against others, offline
+static void writeThrowTrace(App& a, int h) {
+    const double rel = a.traceRelAt[h];
+    a.traceRelAt[h] = -1;
+    const int n = a.traceN[h];
+    if (rel < 0 || n < 2 || a.trace[h].size() != 128) return;
+    int k0 = 0;
+    while (k0 + 1 < n && rel - traceAt(a, h, k0 + 1).t < 0.3) ++k0;
+    std::string tr;
+    char f[64];
+    for (int k = k0; k >= 0 && tr.size() < 1900; --k) {
+        const App::TraceSample& x = traceAt(a, h, k);
+        snprintf(f, sizeof f, " %d:%.1f:%.2f:%.2f:%.0f:%.0f:%.1f%s%s", (int)std::lround((x.t - rel) * 1000.0), traceSpeed(a, h, k),
+                 x.tips, x.trigger, length(traceTurn(a, h, k)), length(x.palm), x.rv, x.held ? "~" : "", x.seen ? "" : "*");
+        tr += f;
+    }
+    LOGI("throw trace: %s%s", h ? "right" : "left", tr.c_str());
+    const Vec3 o = a.traceRelP[h];
+    auto mm = [](float v) { return (int)std::lround(v * 1000.f); };
+    std::string pa;
+    char g[80];
+    for (int k = k0; k >= 0 && pa.size() < 1800; --k) {
+        const App::TraceSample& x = traceAt(a, h, k);
+        const double dt = x.t - rel;
+        if (dt < -0.25 || dt > 0.05) continue;
+        const Vec3 d = x.p - o, l = x.p + x.q.rotate(a.game.tun.launcherOffset) - o;
+        snprintf(g, sizeof g, " %d:%d,%d,%d:%d,%d,%d", (int)std::lround(dt * 1000.0), mm(d.x), mm(d.y), mm(d.z), mm(l.x), mm(l.y), mm(l.z));
+        pa += g;
+    }
+    const Vec3 to = a.traceTarget[h] - o;
+    if (a.traceHasTarget[h]) snprintf(g, sizeof g, "to=%d,%d,%d", mm(to.x), mm(to.y), mm(to.z));
+    else snprintf(g, sizeof g, "to=-");
+    LOGI("throw path: %s %s%s", h ? "right" : "left", g, pa.c_str());
+}
+
+// ... each hand as the game is given it this frame (while the log is on)
+static void traceHands(App& a, const PlayerInput& in) {
+    if (!a.throwLog) { a.traceN[0] = a.traceN[1] = 0; a.traceRelAt[0] = a.traceRelAt[1] = -1; return; }
+    const double now = nowSeconds();
+    for (int h = 0; h < 2; ++h) {
+        if (a.trace[h].size() != 128) { a.trace[h].assign(128, App::TraceSample{}); a.traceHead[h] = a.traceN[h] = 0; }
+        App::TraceSample& s = a.trace[h][a.traceHead[h]];
+        const HandInput& hi = in.hand[h];
+        s.t = now;
+        s.p = hi.grip.p;
+        s.q = hi.grip.q;
+        s.w = hi.angVel;
+        s.palm = a.bare[h] ? a.ht[h].palmW : hi.angVel;
+        s.rv = a.bare[h] && a.ht[h].palmVOk ? length(a.ht[h].palmV) : -1.f;
+        s.held = a.bare[h] && a.ht[h].posHeld;
+        s.trigger = hi.trigger;
+        s.bare = a.bare[h];
+        s.seen = hi.tracked && !(a.bare[h] && a.ht[h].lost);
+        s.tips = a.bare[h] ? a.ht[h].tips : -1.f;
+        s.pinch = a.bare[h] ? a.handPinch[h] : -1.f;
+        s.why = a.bare[h] ? a.ht[h].why : "";
+        a.traceHead[h] = (a.traceHead[h] + 1) % 128;
+        a.traceN[h] = std::min(128, a.traceN[h] + 1);
+        if (a.traceRelAt[h] >= 0 && now - a.traceRelAt[h] >= 0.15) writeThrowTrace(a, h);
+    }
+}
+// ... and a line for each of your throws and drops from a hand: the release (the frame its trigger, or a bare hand's
+// grip, went under 0.35), the swing's fastest (peak, peakAgo ms before the release) and the hand's speed at the release
+// (rel), each over 35 ms; what the game measured (game: the throw's hand speed, averaged over its last 0.15 s, 0.08 on
+// RELEASE: SWING); the frames in those 0.15 s and how many saw the hand; the spin thrown, the turning the game read it
+// from (spinIn: the fastest in its last 0.12 s), the grip's own turn over the same (turnIn, as SWING reads it) and the
+// hand's over 0.1 s (steady); each reading as the bend it gives over 10 m (bend: the game's; bendTurn: the grip's turn;
+// bendPalm: the palm's as the cameras give it), in m, + right and + up, before CURVE ASSIST; in a match, the throw's own
+// direction against the chest of the player it was at, before AIM ASSIST (aim: degrees, + right and + up); on a bare
+// hand, the palm's own turning (palmIn), how open it was (tips: 1 open, 0.45 a fist) at the peak, at the release and at
+// its most closed, when it read open (openAgo ms before the release, -1 not in the last half second), the headset's
+// pinch, and what let go; on a controller, its trigger at the peak and when it began to let go (under 0.9)
+static void logThrow(App& a, const GameEvent& e) {
+    const int h = e.hand & 1, n = a.traceN[h];
+    if (n < 4 || a.trace[h].size() != 128) return;
+    if (a.traceRelAt[h] >= 0) writeThrowTrace(a, h);   // (one still waiting: written now, with the frames there are)
+    auto at = [&](int k) -> const App::TraceSample& { return traceAt(a, h, k); };   // (k back)
+    int r = 0;
+    for (int k = 0; k + 1 < n && at(0).t - at(k).t < 0.3; ++k)
+        if (at(k).trigger < 0.35f && at(k + 1).trigger >= 0.35f) { r = k; break; }
+    const App::TraceSample& R = at(r);
+    auto speed = [&](int k) { return traceSpeed(a, h, k); };
+    auto ms = [&](int k) { return (int)std::lround((R.t - at(k).t) * 1000.0); };
+    float peak = 0;
+    int pk = r, frames = 0, seen = 0;
+    for (int k = r; k < n && R.t - at(k).t < 0.5; ++k) {
+        const float s = speed(k);
+        if (s > peak) { peak = s; pk = k; }
+    }
+    for (int k = r; k < n && R.t - at(k).t < 0.15; ++k) { ++frames; seen += at(k).seen ? 1 : 0; }
+    Vec3 turnV{}, palmV{};
+    float spinIn = 0, steady = 0;
+    for (int k = r; k < n && R.t - at(k).t < a.game.tun.spinWindow; ++k) {
+        spinIn = std::max(spinIn, length(at(k).w));
+        const Vec3 tv = traceTurn(a, h, k);
+        if (length2(tv) > length2(turnV)) turnV = tv;
+        if (length2(at(k).palm) > length2(palmV)) palmV = at(k).palm;
+    }
+    for (int k = r + 1; k < n; ++k)
+        if (R.t - at(k).t >= 0.1) {
+            const Quat d = R.q * at(k).q.conj();
+            steady = 2.f * std::acos(std::min(1.f, std::fabs(d.w))) / (float)(R.t - at(k).t);
+            break;
+        }
+    const int L = a.net.localIndex();
+    const bool thrown = e.type == EventType::Throw, ok = L >= 0 && L < a.game.np;
+    const Vec3 handV = ok ? a.game.handVelocity(L, h, 0.f) : Vec3{};
+    const float game = length(handV);
+    const float spin = thrown && ok ? length(a.game.pl[L].ball.spin) : 0.f;
+    // (the bends: the throw's own direction at the ball's speed, flown 10 m with each reading)
+    const bool flew = thrown && ok && game > 0.1f;
+    const Vec3 vdir = flew ? handV / game : Vec3{0, 0, -1};
+    const Vec3 right = length(cross(vdir, {0, 1, 0})) > 1e-3f ? normalize(cross(vdir, {0, 1, 0})) : Vec3{1, 0, 0};
+    const Vec3 upv = cross(right, vdir);
+    auto bend = [&](const Vec3& w, char* out, size_t sz) {
+        if (!flew) { snprintf(out, sz, "-"); return; }
+        const Vec3 off = a.game.bendOver(vdir * std::max(e.value, a.game.tun.minSpeed), w, 10.f);
+        snprintf(out, sz, "%+.2f,%+.2f", dot(off, right), dot(off, upv));
+    };
+    char bGame[24], bTurn[24], bPalm[24], aim[32] = "-";
+    bend(ok ? a.game.peakAngVel(L, h, 0.f) : Vec3{}, bGame, sizeof bGame);
+    bend(turnV, bTurn, sizeof bTurn);
+    bend(palmV, bPalm, sizeof bPalm);
+    a.traceHasTarget[h] = false;
+    if (flew && a.game.match == MatchState::InProgress && !a.trainer.active()) {   // (TRAINING: its targets, not a player)
+        const int q = a.game.aimTarget(L, R.p, vdir);
+        if (q >= 0 && q < a.game.np && q != L) {
+            a.traceTarget[h] = a.game.chestPoint(q);
+            a.traceHasTarget[h] = true;
+            const Vec3 to = normalize(a.game.chestPoint(q) - R.p);
+            float side = std::atan2(vdir.x, -vdir.z) - std::atan2(to.x, -to.z);   // (clockwise from above: a turn right)
+            if (side > kPi) side -= 2.f * kPi;
+            if (side < -kPi) side += 2.f * kPi;
+            const float up = std::asin(clampf(vdir.y, -1.f, 1.f)) - std::asin(clampf(to.y, -1.f, 1.f));
+            snprintf(aim, sizeof aim, "%+.1f,%+.1f", rad2deg(side), rad2deg(up));
+        }
+    }
+    char more[320] = "";
+    if (R.bare) {
+        float least = 9.f;
+        int open = -1;
+        for (int k = r; k < n && R.t - at(k).t < 0.5; ++k) {
+            if (at(k).tips >= 0.f) least = std::min(least, at(k).tips);
+            if (open < 0 && k + 1 < n && at(k).tips > kOpenTips && at(k + 1).tips <= kOpenTips) open = ms(k);
+        }
+        snprintf(more, sizeof more, " palmIn=%.1f bendPalm=%s tipsPeak=%.2f tipsRel=%.2f tipsMin=%.2f openAgo=%d pinchPeak=%.2f "
+                 "pinchRel=%.2f why=%s release=%s tracking=%s", length(palmV), bPalm, at(pk).tips, R.tips, least < 9.f ? least : -1.f,
+                 open, at(pk).pinch, R.pinch, *R.why ? R.why : "opened", a.bareRelease == 1 ? "swing" : "fingers",
+                 a.fastOn ? "fast" : "standard");
+    } else {
+        int start = -1;
+        for (int k = r; k + 1 < n && R.t - at(k).t < 0.5; ++k)
+            if (at(k).trigger < 0.9f && at(k + 1).trigger >= 0.9f) { start = ms(k); break; }
+        snprintf(more, sizeof more, " trigPeak=%.2f trigStartAgo=%d", at(pk).trigger, start);
+    }
+    LOGI("throw log: %s %s %s ball=%.1f game=%.2f peak=%.2f peakAgo=%d rel=%.2f frames=%d seen=%d spin=%.1f spinIn=%.1f "
+         "turnIn=%.1f steady=%.1f bend=%s bendTurn=%s aim=%s%s", R.bare ? "bare" : "controller", h ? "right" : "left",
+         thrown ? "throw" : "drop", thrown ? e.value : 0.f, game, peak, ms(pk), speed(r), frames, seen, spin, spinIn,
+         length(turnV), steady, bGame, bTurn, aim, more);
+    a.traceRelAt[h] = R.t;   // (its frames once 0.15 s on: traceHands)
+    a.traceRelP[h] = R.p;
+}
+
+// the A button on bare hands: where the game asks for A (PLAY AGAIN after a match, READY in rooms for four, a lesson's
+// START / NEXT / TRY AGAIN) and no hand holds a controller, a button in front of you to point at and pinch, or press
+static const char* handButtonLabel(const App& a, const PlayerInput& in) {
+    if (!a.anyBare || a.menuOpen || a.builderOpen) return nullptr;
+    for (int h = 0; h < 2; ++h)
+        if (in.hand[h].tracked && !a.bare[h]) return nullptr;   // (a controller in a hand: its own A)
+    const Game& g = a.game;
+    if (a.trainer.active()) {
+        if (a.trainer.phase == training::Phase::Card) return "START";
+        if (a.trainer.phase == training::Phase::Done)
+            return a.trainer.result.passed && training::nextInTrack(a.trainer.lesson) >= 0 ? "NEXT LESSON" : "TRY AGAIN";
+        return nullptr;
+    }
+    if (a.spectating || inLobby(a) || a.net.localWaiting()) return nullptr;
+    if (g.match == MatchState::MatchSummary && (a.net.mode() == Net::Mode::Offline || a.net.mode() == Net::Mode::Host))
+        return "PLAY AGAIN";
+    const int L = a.net.localSlot();
+    if (a.net.inRoom() && g.np == 4 && g.tun.readyUp && g.match == MatchState::WaitingForPlayers && L >= 0 && !g.pl[L].ready)
+        return "READY";
+    return nullptr;
+}
+
+static void updateHandButton(App& a, const PlayerInput& in) {
+    a.handA = false;
+    a.handBtnHover = false;
+    const double now = nowSeconds();
+    const char* label = handButtonLabel(a, in);
+    if (!label) {
+        a.handBtnLabel = nullptr;
+        a.handAUntil = 0;
+        std::copy(a.handPinch, a.handPinch + 2, a.prevHandPinch);
+        return;
+    }
+    if (label != a.handBtnLabel) {   // placed once, in front of you at chest height, turned up toward your eyes
+        a.handBtnLabel = label;
+        a.handBtnAt = now;
+        a.handBtnIn[0] = a.handBtnIn[1] = true;   // (a hand already where it comes: it must leave first, never a press)
+        Vec3 f = in.head.q.rotate({0, 0, -1});
+        f.y = 0;
+        f = length(f) > 1e-3f ? normalize(f) : Vec3{0, 0, -1};
+        a.handBtnPose = {yawToward(f) * Quat::axisAngle({1, 0, 0}, deg2rad(-35.f)), in.head.p + f * 0.45f + Vec3{0, -0.42f, 0}};
+    }
+    const Pose& k = a.handBtnPose;
+    const Vec3 nz = k.q.rotate({0, 0, 1});
+    bool press = false;
+    for (int h = 0; h < 2; ++h) {
+        if (!in.hand[h].tracked || !a.bare[h]) { a.handBtnIn[h] = true; continue; }   // (seen again inside: not a press)
+        const Vec3 o = a.aim[h].p, d = a.aim[h].q.rotate({0, 0, -1});
+        const float den = dot(d, nz);
+        bool hover = false;
+        if (a.aimValid[h] && den < -1e-3f) {
+            const float tt = dot(k.p - o, nz) / den;
+            const Vec3 lp = k.q.conj().rotate(o + d * tt - k.p);
+            hover = tt > 0 && tt < 3 && std::fabs(lp.x) < 0.18f && std::fabs(lp.y) < 0.07f;
+        }
+        const Vec3 gp = k.q.conj().rotate(in.hand[h].grip.p - k.p);   // pressed by hand
+        const bool poke = std::fabs(gp.x) < 0.17f && std::fabs(gp.y) < 0.06f && gp.z < 0.04f && gp.z > -0.10f;
+        // (pushed: a hand coming into it, half a second after it came, never one resting where it appeared)
+        const bool pushed = poke && !a.handBtnIn[h] && now - a.handBtnAt > 0.6;
+        a.handBtnIn[h] = poke;
+        a.handBtnHover = a.handBtnHover || hover || poke;
+        if ((hover && a.handPinch[h] > 0.8f && a.prevHandPinch[h] <= 0.8f) || pushed) press = true;
+    }
+    std::copy(a.handPinch, a.handPinch + 2, a.prevHandPinch);
+    if (press) {
+        a.handAUntil = now + 0.25;   // (a quarter second: a guest's input reaches the host with it)
+        LOGI("bare hands: %s pressed", label);
+    }
+    a.handA = now < a.handAUntil;
+}
+
+static void drawHandButton(App& a) {
+    if (!a.handBtnLabel) return;
+    const float btn[4] = {0.10f, 0.03f, 0.03f, 0.95f}, hov[4] = {0.75f, 0.15f, 0.10f, 0.98f};
+    const float white[4] = {1, 1, 1, 1}, grey[4] = {0.55f, 0.6f, 0.68f, 1};
+    a.gfx.drawPanel(Mat4::fromPose(a.handBtnPose, {0.34f, 0.12f, 1}), a.handBtnHover ? hov : btn);
+    a.gfx.drawText(a.handBtnLabel, a.handBtnPose * Pose{Quat{}, {0, 0, 0.004f}}, 0.045f, white);
+    a.gfx.drawText("POINT AND PINCH, OR PRESS IT", a.handBtnPose * Pose{Quat{}, {0, -0.09f, 0.004f}}, 0.02f, grey);
 }
 
 static PlayerInput readInput(App& a, XrTime t, int local) {
@@ -3751,10 +5010,18 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         if (a.fadeDark) { a.fadeDark = false; a.darkIn = kBlinkIn; }
         else a.fadeT = 0.5f;
     }
+    if (a.holdHead && headOk) {   // THE START HOLDS STILL: the head where it was in the arena on the frame before
+        a.holdHead = false;
+        holdHeadThere(a, headTrack);
+    }
     if (headOk && (!a.recentered || (rc && !a.prevRecenter))) {
         LOGI("recenter cause: %s", !a.recentered ? "initial/reference-space change" : "button (B / thumbstick click)");
         recenter(a, headTrack, local);
         a.replaceBuilder = true;   // (the builder, if open, placed again in front of you below)
+    }
+    if (headOk) {
+        a.headHist.push_back({t, a.trackToWorld * headTrack});
+        if (a.headHist.size() > 45) a.headHist.pop_front();   // (half a second at 90 Hz)
     }
     const bool y = controls::held(bm, controls::J_PEEK, a.ctlKind, a.btnDown);   // (Y as standard)
     a.prevY = y;
@@ -3764,6 +5031,9 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         a.lanTriggerPoll = 0;
         const char* ext = dataDir(a);
         if (ext) {
+            // THE THROW LOG: on while the developer's throw_log file is there (adb shell touch <externalDataPath>/throw_log)
+            const bool tl = a.devMode || fileExists(std::string(ext) + "/throw_log");
+            if (tl != a.throwLog) { a.throwLog = tl; LOGI("throw log %s", tl ? "on" : "off"); }
             std::string f = std::string(ext) + "/lan_toggle";
             if (fileExists(f)) {
                 fileRemove(f);
@@ -3814,6 +5084,8 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         in.hand[h].tracked = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
         in.hand[h].grip = a.trackToWorld * fromXr(loc.pose);
         const Pose trueGrip = in.hand[h].grip;   // (where the controller really is: THE LIVE HAND's joints are in it)
+        a.headGrip[h] = trueGrip;                // (KEEP THE CONTROLLER: a hand's, when the headset calls it bare)
+        a.headGripOk[h] = in.hand[h].tracked;
         // The original attaches the gauntlet to the legacy Oculus Touch controller pose, whose forward axis is the
         // controller's pointing (aim) direction, not the OpenXR grip (handle) axis. Use the aim orientation at the
         // grip position as the tool frame.
@@ -3893,7 +5165,12 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         in.hand[h].trigger = getFloat(a, a.trigger, a.handPath[h]);
         in.hand[h].squeeze = getFloat(a, a.squeeze, a.handPath[h]);
     }
-    in.buttonA = controls::held(btnMap(a), controls::J_READY, a.ctlKind, a.btnDown);   // READY (A and X as standard)
+    readBareHands(a, t, in);    // BARE HANDS: a hand put down from its controller plays as it did
+    steadyControllers(a, in, nowSeconds(), t * 1e-9);   // (a controller's impossible frame held as it was: the headset switching)
+    noteControllers(a, in, nowSeconds());   // (KEEP THE CONTROLLER: each one's reading, and when it was last in use)
+    updateHandButton(a, in);    // (... and A, where it is asked for)
+    traceHands(a, in);          // (THE THROW LOG, while it is on)
+    in.buttonA = controls::held(btnMap(a), controls::J_READY, a.ctlKind, a.btnDown) || a.handA;   // READY (A and X as standard)
     in.avatar = avatar::sentLook(a.myAvatar);   // (with a country: the team kit, which older builds can show too; or
                                                 // COUNTRY KIT = MY OUTFIT, which they show as the team kit)
     float pttGrip = 0;   // TALK's buttons (the left grip as standard: BUTTONS; the grips as suit each controller)
@@ -3904,9 +5181,10 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
                 pttGrip = std::max(pttGrip, s == controls::S_LGRIP ? a.gripVal[0] : s == controls::S_RGRIP ? a.gripVal[1]
                                             : a.btnDown[s] ? 1.f : 0.f);
     }
-    a.ptt = pttGrip > 0.6f;
+    a.ptt = pttGrip > 0.6f || a.pointTalk;   // (POINT TO TALK: the bare talk hand's one finger out, readBareHands)
     a.pttGripMax = std::max(a.pttGripMax, pttGrip);
     if (a.ptt) ++a.pttHeldFrames;
+    if (a.pointTalk) ++a.pointFrames;
     if (a.spectating && a.watchIp && !a.menuOpen) spectatorCamera(a, headTrack, in);
     if (a.startTitle && headOk && a.recentered) {
         a.startTitle = false;
@@ -3926,7 +5204,7 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
             if (a.session != XR_NULL_HANDLE) xrRequestExitSession(a.session); else a.quit = true;
         }
     }
-    bool menu = getBool(a, a.menu);
+    bool menu = getBool(a, a.menu) || a.handMenu;   // (BARE HANDS: the left palm's pinch, either way the headset gives it)
     if (menu && !a.prevMenu && !a.ownFail) {
         if (a.builderOpen) closeBuilder(a);
         else if (a.tuneOpen) closeTuning(a);
@@ -4002,7 +5280,8 @@ enum class MenuAct { None, MainMenu, Nav, Quit, Bug, BugCat, BugNote, BugSend, B
                      BouncePage, BounceWalls, BounceGrip, BounceAssist, BounceBack, FeelThrow, FeelPunch, BounceGutter, BounceCurve, BounceAimWalls,
                      SimpleMatch, SimplePower, SimpleStandard, SetupCustom, SetupSimple, SavesPage, SaveLoad, SaveStore, SavesBack,
                      TrainMode, TrainOpts, TrainOptsDone, TrainOptMaiden, GfxFoveation, GfxMsaa, GfxGrade, GfxBloom, GfxReflect,
-                     MutedPage, Unmute, MutedPrev, MutedNext, MusicDown, MusicUp, MusicMenu, MusicGame, SoundsDown, SoundsUp };
+                     MutedPage, Unmute, MutedPrev, MutedNext, MusicDown, MusicUp, MusicMenu, MusicGame, SoundsDown, SoundsUp,
+                     StatsTab, EffortSpan, EffortErase, Units, BareHands, BareMixed, HandsPage, FastHands, BareRelease };
 // HOW TO PLAY > CREDITS: one page, film-credit style (small grey headings, the names under them)
 enum { CR_HEAD, CR_NAME, CR_SMALL };
 struct CreditRow { int kind; const char* text; };
@@ -4035,7 +5314,7 @@ struct MenuItem {
     bool enabled;
 };
 
-static void haptic(App& a, int hand, float amp, float seconds);
+static void haptic(App& a, int hand, float amp, float seconds, bool hum);
 
 // ---- MATCH OPTIONS: the page's choices <-> the rules, their labels, and whether a match is on
 // DEFAULTS (0.3.19): each settings page back as a fresh install has it, that page only. Never: a person muted by
@@ -4043,7 +5322,7 @@ static void haptic(App& a, int hand, float amp, float seconds);
 // LEVEL and FIST BUMP FIRST (yours, not the rules') and which rules and room you picked
 static int defaultMsaa();   // (SMOOTH EDGES' default for this headset: by loadSettings)
 enum { DEF_SETTINGS, DEF_GRAPHICS, DEF_VOICE, DEF_PASSTHROUGH, DEF_MATCH, DEF_CONTROLLERS, DEF_BALL, DEF_BUTTONS, DEF_BOUNCES,
-       DEF_MYOPTS };
+       DEF_MYOPTS, DEF_HANDS };
 static const char* defaultsLabel(const App& a, int page) {
     const bool armed = a.defaultsArmed == page && nowSeconds() < a.defaultsArmedUntil;
     (void)page;
@@ -4069,10 +5348,21 @@ static void applyDefaults(App& a, int page) {
         a.turnMode = 0;
         if (!a.net.inherited()) { a.net.setBotFill(true); a.botFill = true; }   // (a room taken over keeps its own)
         break;
-    case DEF_CONTROLLERS:   // (POINTER, the standard angle and place)
+    case DEF_CONTROLLERS:   // (POINTER, the standard angle and place; BARE HANDS: GRAB)
         a.pointerHand = 1;
+        a.bareHands = 0;
         a.ctlTilt = a.ctlTwist = a.ctlTurn = 0;
         a.ctlUp = a.ctlFwd = a.ctlOut = 0;
+        break;
+    case DEF_HANDS:   // (HAND SETTINGS: GRAB, HAND + CONTROLLER AUTO, HAND TRACKING STANDARD, RELEASE FINGERS)
+        a.bareHands = 0;
+        a.bareMixed = 2;
+        a.mixedNeed = false;
+        a.mixedSince = a.oneSince = -1;
+        applyMixed(a);
+        a.fastHands = 0;
+        applyFastHands(a);
+        a.bareRelease = 0;
         break;
     case DEF_BUTTONS:   // (BUTTONS: STANDARD, the pointer in the right hand)
         a.btnMap = controls::standard();
@@ -4103,7 +5393,7 @@ static void applyDefaults(App& a, int page) {
         a.fxLevel = 0;
         a.gfxFoveation = 3; a.gfxMsaa = defaultMsaa(); a.gfxMsaaChosen = false; a.gfxGrade = a.gfxBloom = a.gfxReflect = 1;   // (GRAPHICS: the defaults)
         a.net.setLookAhead(true);   // (BALL LOOK-AHEAD: on, from 0.3.21)
-        a.discordOn = true;
+        a.discordOn = true;   // (UNITS: on MY STATS now, so this DEFAULTS leaves it)
         break;
     case DEF_VOICE:   // (anyone muted by name stays muted)
         a.voiceMode = 0; a.micDenied = false;
@@ -4244,10 +5534,14 @@ static std::string timeLabel(float secs, bool rounds) {
 // THROW POWER and KNUCKLE RETURNS, each step's name (0.3.25 the second; 0.3.26 FULL EFFORT; 0.3.27 FIRM and MAX EFFORT, 3)
 static const char* throwPowerName(int v) { static const char* k[4] = {"REGULATION", "NATURAL", "FULL EFFORT", "FIRM"}; return k[std::max(0, std::min(3, v))]; }
 static const char* knuckleReturnsName(int v) { static const char* k[4] = {"REGULATION", "PUNCH", "FULL EFFORT", "MAX EFFORT"}; return k[std::max(0, std::min(3, v))]; }
-static const char* gutterName(int v) { static const char* k[4] = {"OFF", "12 CM", "25 CM", "40 CM"}; return k[std::max(0, std::min(3, v))]; }   // (THE GUTTER, 0.3.27)
+static std::string gutterName(int v, bool us) {   // (THE GUTTER, 0.3.27: OFF, 12, 25, 40 CM; UNITS, 0.3.29: or 5, 10, 16 IN)
+    static const double k[4] = {0, 0.12, 0.25, 0.40};
+    v = std::max(0, std::min(3, v));
+    return v ? units::shortLength(k[v], us) : std::string("OFF");
+}
 // "SQUARE - BEST OF 3", "SQUARE - TIMED MATCH - HOTDOG - 5 MIN", "SQUARE - BEST OF 3 - 2 MIN ROUNDS - KNUCKLE GUARDS": the
 // room, its match and what differs
-static std::string rulesLine(const Tunables& t) {
+static std::string rulesLine(const Tunables& t, bool us = false) {   // (us: UNITS STANDARD, for a line shown)
     static const char* kTeams[3] = {"FREE-FOR-ALL", "2 V 2", "3 V 1"};
     std::string s = !t.experimental ? roomName(t) : (t.expRoom == ROOM_BLITZ ? std::string("FIREBALL BLITZ - ") +   // (0.3.24: its teams)
                                                                                                    (t.teamMode != TEAMS_FFA && t.blitzTeamsNow() ? std::string(kTeams[std::min(2, t.teamMode)]) + " - " : std::string()) +
@@ -4280,7 +5574,7 @@ static std::string rulesLine(const Tunables& t) {
     else if (t.fullPunchNow()) s += " - FULL EFFORT PUNCHES";
     else if (t.punchReturnsNow()) s += " - PUNCH RETURNS";
     if (t.gutterNow() != t.gutterStd())   // (THE GUTTER, 0.3.27: 12 CM the standard, so only another size or none)
-        s += t.gutterNow() ? std::string(" - GUTTER ") + gutterName(t.gutterNow()) : std::string(" - NO GUTTER");
+        s += t.gutterNow() ? std::string(" - GUTTER ") + gutterName(t.gutterNow(), us) : std::string(" - NO GUTTER");
     return s;
 }
 // ---- CUSTOM TRAINING (0.3.22): MY OPTIONS, your own room options in the lessons (training::lessonOptions)
@@ -4382,7 +5676,7 @@ static std::vector<SimpleOpt> simpleOpts(const Tunables& t) {
     return o;
 }
 // what CUSTOM SETTINGS has set beyond the simple page's options: the rules line's parts the simple rules don't have
-static std::string customExtras(const Tunables& t) {
+static std::string customExtras(const Tunables& t, bool us = false) {
     auto parts = [](const std::string& l) {
         std::vector<std::string> v;
         for (size_t a = 0;;) {
@@ -4394,7 +5688,7 @@ static std::string customExtras(const Tunables& t) {
         return v;
     };
     const Tunables sr = simpleRules(t);
-    const std::vector<std::string> mine = parts(rulesLine(t)), simple = parts(rulesLine(sr));
+    const std::vector<std::string> mine = parts(rulesLine(t, us)), simple = parts(rulesLine(sr, us));
     std::string out;
     for (const std::string& x : mine)
         if (std::find(simple.begin(), simple.end(), x) == simple.end()) out += (out.empty() ? "" : " - ") + x;
@@ -4436,7 +5730,7 @@ static void roomRulesNotice(App& a) {
     a.roomToldFor = a.net.hostSession();
     a.roomJoinedAt = 0;
     if (sameRules(a.game.tun, plainRules(a.game.tun))) return;   // (as the rules say, its format aside)
-    std::string l = "THIS ROOM: " + rulesLine(a.game.tun);
+    std::string l = "THIS ROOM: " + rulesLine(a.game.tun, a.usUnits);
     if (l.size() > 96) l = l.substr(0, 93) + "...";
     a.net.noticeLocal(l.c_str());
     LOGI("room rules: %s", l.c_str());
@@ -4477,7 +5771,7 @@ static void applyRules(App& a) {
         a.rulesPending = true;
         Tunables t;
         optionsInto(a, t);
-        a.net.noticeLocal(("NEXT MATCH: " + rulesLine(t)).substr(0, 47).c_str());
+        a.net.noticeLocal(("NEXT MATCH: " + rulesLine(t, a.usUnits)).substr(0, 47).c_str());
         return;
     }
     optionsInto(a, a.game.tun);
@@ -4754,12 +6048,27 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({kReplaySpeedNames[a.rv.speed], 0.395f, -0.345f, 0.13f, 0.085f, MenuAct::ReplaySpeed, 0, a.rv.on});
         return v;
     }
-    if (a.statsOpen && !a.nameEdit) {   // MY STATS: the dashboard is drawn by drawStats; here its one button
+    if (a.statsOpen && !a.nameEdit) {   // MY STATS: the dashboard is drawn by drawStats; here its buttons
+        // (CAREER | EFFORT, 0.3.29: either side of the title)
+        v.push_back({"CAREER", -0.35f, 0.29f, 0.19f, 0.05f, MenuAct::StatsTab, 0, true});
+        v.push_back({"EFFORT", 0.35f, 0.29f, 0.19f, 0.05f, MenuAct::StatsTab, 1, true});
+        // UNITS (0.3.29; the owner, 2026-12-05: "it should be available in the my stats section", first under GRAPHICS
+        // AND VIEW): the same place on both tabs, under the tiles on the left (their middle), across from ERASE and DELETE
+        v.push_back({a.usUnits ? "UNITS: STANDARD" : "UNITS: METRIC", -0.225f, -0.415f, 0.40f, 0.045f, MenuAct::Units, 0, true});
+        if (a.effortView) {   // EFFORT: the span, and ERASE (two presses)
+            static const char* kSpan[3] = {"LAST MATCH", "TODAY", "ALL TIME"};
+            for (int k = 0; k < 3; ++k)
+                v.push_back({kSpan[k], -0.23f + 0.23f * k, 0.222f, 0.21f, 0.045f, MenuAct::EffortSpan, (uint32_t)k, true});
+            const bool armed = nowSeconds() < a.effortEraseArmedUntil;
+            v.push_back({armed ? "PRESS AGAIN TO ERASE" : "ERASE MY EFFORT", 0.24f, -0.495f, 0.40f, 0.055f, MenuAct::EffortErase, 0,
+                         a.effort.all.seconds > 0 || a.effort.last.seconds > 0});
+            return v;
+        }
         const bool armed = nowSeconds() < a.deleteArmedUntil;
         v.push_back({armed ? "PRESS AGAIN TO DELETE" : "DELETE MY STATS", 0.24f, -0.495f, 0.40f, 0.055f, MenuAct::DeleteStats, 0,
                      a.net.onlineReady() && a.myCareerOk && a.myCareer.known});
-        if (a.devMode)   // (RECORD MY MATCHES: developer mode only, 0.3.28)
-            v.push_back({a.recordOn ? "RECORD MY MATCHES: ON" : "RECORD MY MATCHES: OFF", 0.24f, -0.41f, 0.40f, 0.05f, MenuAct::Record, 0, true});
+        if (a.devMode)   // (RECORD MY MATCHES: developer mode only, 0.3.28; in UNITS' row, 0.3.29)
+            v.push_back({a.recordOn ? "RECORD MY MATCHES: ON" : "RECORD MY MATCHES: OFF", 0.24f, -0.415f, 0.40f, 0.045f, MenuAct::Record, 0, true});
         return v;
     }
     if (a.bugOpen && !a.nameEdit) {
@@ -4865,7 +6174,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
             v.push_back({throwL, 0.19f, 0.045f, 0.36f, 0.072f, MenuAct::FeelThrow, 0, true});   // (0.3.25)
             if (gutterRoom) {   // (THE GUTTER, 0.3.27: beside KNUCKLE RETURNS)
                 v.push_back({punchL, -0.19f, -0.04f, 0.36f, 0.072f, MenuAct::FeelPunch, 0, true});
-                v.push_back({std::string("GUTTER: ") + gutterName(a.optGutter), 0.19f, -0.04f, 0.36f, 0.072f, MenuAct::BounceGutter, 0, true});
+                v.push_back({std::string("GUTTER: ") + gutterName(a.optGutter, a.usUnits), 0.19f, -0.04f, 0.36f, 0.072f, MenuAct::BounceGutter, 0, true});
             } else {
                 v.push_back({punchL, 0, -0.04f, 0.40f, 0.072f, MenuAct::FeelPunch, 0, true});
             }
@@ -5158,7 +6467,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({std::string("SMOOTH EDGES: ") + kMs[a.gfxMsaa % 3], cx, 0.205f, cw, rh, MenuAct::GfxMsaa, 0, true});
         v.push_back({std::string("BLOOM: ") + kOn[a.gfxBloom % 3], -cx, 0.137f, cw, rh, MenuAct::GfxBloom, 0, true});
         v.push_back({std::string("FLOOR REFLECTIONS: ") + kOn[a.gfxReflect % 3], cx, 0.137f, cw, rh, MenuAct::GfxReflect, 0, true});
-        v.push_back({std::string("COLOR GRADING: ") + kOn[a.gfxGrade % 3], 0, 0.069f, cw, rh, MenuAct::GfxGrade, 0, true});   // (CONTACT RINGS out, 11-26)
+        v.push_back({std::string("COLOR GRADING: ") + kOn[a.gfxGrade % 3], -cx, 0.069f, cw, rh, MenuAct::GfxGrade, 0, true});   // (CONTACT RINGS out, 11-26; UNITS to MY STATS, 12-05)
         static const char* fx[3] = {"HIT EFFECTS: FULL", "HIT EFFECTS: SOFT", "HIT EFFECTS: LOW"};
         char b[48];
         snprintf(b, sizeof b, a.roomFeel == 0 ? "NORMAL" : "%+d%%", a.roomFeel * 10);   // (10% a step, +-50%: owner 2026-10-30)
@@ -5182,9 +6491,27 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         saveBackRow(v, a, DEF_GRAPHICS, -0.39f, 0.055f);
         return v;
     }
+    if (a.settingsOpen && a.handsPage) {   // HAND SETTINGS (0.3.29): how your bare hands play, and how they are tracked
+        static const char* match[3] = {"IN A MATCH: GRAB", "IN A MATCH: PINCH", "IN A MATCH: OFF"};
+        static const char* mixed[3] = {"HAND + CONTROLLER: OFF", "HAND + CONTROLLER: ON", "HAND + CONTROLLER: AUTO"};
+        // (four rows 0.14 apart, each with its two lines of what it does under it: drawMenuText)
+        v.push_back({match[a.bareHands % 3], 0, 0.19f, 0.56f, 0.065f, MenuAct::BareHands, 0, a.hasHandTracking});
+        v.push_back({a.hasMixed ? mixed[a.bareMixed % 3] : "HAND + CONTROLLER: NOT ON THIS HEADSET", 0, 0.05f, 0.56f, 0.065f,
+                     MenuAct::BareMixed, 0, a.hasMixed});
+        v.push_back({!a.hasFastHint ? "HAND TRACKING: NOT ON THIS HEADSET" : a.fastHands ? "HAND TRACKING: FAST" : "HAND TRACKING: STANDARD",
+                     0, -0.09f, 0.56f, 0.065f, MenuAct::FastHands, 0, a.hasFastHint});
+        v.push_back({a.bareRelease == 1 ? "RELEASE: SWING" : "RELEASE: FINGERS", 0, -0.23f, 0.56f, 0.065f, MenuAct::BareRelease, 0,
+                     a.hasHandTracking});
+        saveBackRow(v, a, DEF_HANDS, -0.385f, 0.055f);
+        return v;
+    }
     if (a.settingsOpen && a.ctlPage) {   // CONTROLLERS: POINTER, and CONTROLLER ANGLE (your hands follow it as you set it)
-        v.push_back({a.pointerHand == 1 ? "POINTER: RIGHT" : "POINTER: LEFT", -0.19f, 0.15f, 0.36f, 0.07f, MenuAct::Hand, 0, true});
-        v.push_back({"BUTTONS", 0.19f, 0.15f, 0.36f, 0.07f, MenuAct::BtnPage, 0, true});   // (what each button does)
+        v.push_back({a.pointerHand == 1 ? "POINTER: RIGHT" : "POINTER: LEFT", -0.19f, 0.195f, 0.36f, 0.06f, MenuAct::Hand, 0, true});
+        v.push_back({"BUTTONS", 0.19f, 0.195f, 0.36f, 0.06f, MenuAct::BtnPage, 0, true});   // (what each button does)
+        // BARE HANDS (0.3.29): how a bare hand plays a match; the rest on HAND SETTINGS
+        static const char* bareLabel[3] = {"HANDS: GRAB", "HANDS: PINCH", "HANDS: OFF"};
+        v.push_back({bareLabel[a.bareHands % 3], -0.19f, 0.12f, 0.36f, 0.06f, MenuAct::BareHands, 0, a.hasHandTracking});
+        v.push_back({"HAND SETTINGS", 0.19f, 0.12f, 0.36f, 0.06f, MenuAct::HandsPage, 0, a.hasHandTracking});
         // (two columns: CONTROLLER ANGLE's three rows on the left, HAND POSITION's on the right, 0.3.26)
         const char* name[6] = {"TILT", "TWIST", "TURN", "UP", "AHEAD", "OUT"};   // (AHEAD: FORWARD is too long for its button)
         const int val[6] = {a.ctlTilt, a.ctlTwist, a.ctlTurn, a.ctlUp, a.ctlFwd, a.ctlOut};
@@ -5192,8 +6519,8 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
             char b[32];
             const bool pos = k >= 3;
             // (0: the standard one; "STANDARD" came out too small to read in a column's width)
-            if (val[k] == 0) snprintf(b, sizeof b, pos ? "%s: 0 CM" : "%s: 0", name[k]);
-            else if (pos) snprintf(b, sizeof b, "%s: %+d CM", name[k], val[k]);
+            if (pos) snprintf(b, sizeof b, "%s: %s", name[k], units::signedCm(val[k], a.usUnits).c_str());   // (UNITS)
+            else if (val[k] == 0) snprintf(b, sizeof b, "%s: 0", name[k]);
             else snprintf(b, sizeof b, "%s: %+d", name[k], val[k]);
             const float y = -0.005f - 0.085f * (k % 3), x = pos ? 0.19f : -0.19f;
             const int most = pos ? kCtlPosMax : kCtlMax;
@@ -5365,7 +6692,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
             Tunables lt;
             lt.advanced = lg.advanced; lt.shields = lg.shields; lt.knuckleMode = lg.knuckleMode;
             lt.basicMatchTime = lg.matchTime; lt.advancedRoundTime = lg.roundTime;
-            snprintf(buf, sizeof buf, "JOIN  %s  %s%s", lg.name, rulesLine(lt).c_str(), mine ? "  (IN)" : lg.full ? "  FULL" : "");
+            snprintf(buf, sizeof buf, "JOIN  %s  %s%s", lg.name, rulesLine(lt, a.usUnits).c_str(), mine ? "  (IN)" : lg.full ? "  FULL" : "");
             v.push_back({buf, rx, 0.08f - 0.09f * i, bw, 0.07f, MenuAct::JoinRoom, lg.ip, !lg.full && !mine});   // into the room's waiting area
         }
     }
@@ -5610,7 +6937,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         if (a.session != XR_NULL_HANDLE) xrRequestExitSession(a.session); else a.quit = true;
         break;
     case MenuAct::Nav: {
-        a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.xpOpen = a.bugOpen = a.reportOpen = a.rulesOpen = a.helpOpen = a.movePlayersOpen = a.updateOpen = false;
+        a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.handsPage = a.xpOpen = a.bugOpen = a.reportOpen = a.rulesOpen = a.helpOpen = a.movePlayersOpen = a.updateOpen = false;
         a.statsOpen = false;
         a.replaysOpen = a.myReplaysOpen = false;
         a.rv.on = false;
@@ -5630,7 +6957,10 @@ static void menuActivate(App& a, const MenuItem& it) {
         case NAV_SPECTATE: if (a.net.mode() != Net::Mode::Spectate) go(MenuAct::Spectate); break;
         case NAV_AVATAR: go(MenuAct::Avatar); break;
         case NAV_SETTINGS: a.settingsOpen = true; break;
-        case NAV_STATS: a.statsOpen = true; a.myStatsAskAt = 0; a.deleteArmedUntil = 0; break;
+        case NAV_STATS:   // (offline with no career shown yet: EFFORT, which needs no server)
+            a.statsOpen = true; a.myStatsAskAt = 0; a.deleteArmedUntil = a.effortEraseArmedUntil = 0;
+            if (!a.net.onlineReady() && !a.myCareerOk) a.effortView = true;
+            break;
         case NAV_REPORT: go(MenuAct::Report); break;
         case NAV_BUG: go(MenuAct::Bug); break;
         case NAV_HELP: a.helpOpen = true; a.creditsOpen = false; break;
@@ -5671,6 +7001,22 @@ static void menuActivate(App& a, const MenuItem& it) {
             a.deleteArmedUntil = nowSeconds() + 4.0;
         }
         break;
+    case MenuAct::StatsTab:   // MY STATS: CAREER or EFFORT
+        a.effortView = it.ip == 1;
+        a.deleteArmedUntil = a.effortEraseArmedUntil = 0;
+        break;
+    case MenuAct::EffortSpan: a.effortSpan = std::min(2, (int)it.ip); break;
+    case MenuAct::EffortErase:   // two presses within 4 s: every span and the height, from this headset
+        if (nowSeconds() < a.effortEraseArmedUntil) {
+            a.effort.clearAll();
+            a.effortEraseArmedUntil = 0;
+            saveEffort(a);
+            a.net.noticeLocal("YOUR EFFORT IS ERASED");
+            LOGI("effort: erased");
+        } else {
+            a.effortEraseArmedUntil = nowSeconds() + 4.0;
+        }
+        break;
     case MenuAct::Bug:
         a.bugReturnTitle = a.titleOpen; a.titleOpen = false; a.settingsOpen = false; a.xpOpen = false;
         a.bugOpen = true; a.bugCat = -1; a.bugNote.clear();
@@ -5681,7 +7027,7 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::BugSend: bugSubmit(a); a.bugOpen = false; a.titleOpen = a.bugReturnTitle; break;
     case MenuAct::BugCancel: a.bugOpen = false; a.titleOpen = a.bugReturnTitle; break;
     case MenuAct::Report:
-        a.settingsOpen = false; a.voicePage = false; a.ptPage = false; a.gfxPage = false; a.ctlPage = false; a.roomBallPage = false; a.roomBouncePage = false; a.btnPage = false; a.reportOpen = true;
+        a.settingsOpen = false; a.voicePage = false; a.ptPage = false; a.gfxPage = false; a.ctlPage = false; a.roomBallPage = false; a.roomBouncePage = false; a.btnPage = false; a.handsPage = false; a.reportOpen = true;
         a.reportWho = 0; a.reportName[0] = 0; a.reportWhy = -1; a.reportNote.clear();
         break;
     case MenuAct::ReportWho:
@@ -5927,7 +7273,7 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::Multi: a.titleOpen = false; break;
     case MenuAct::Settings: a.settingsOpen = true; break;
     case MenuAct::Back: saveSettings(a);   // (SAVE AND BACK: saved already, change by change; once more as it says)
-        if (a.voicePage && a.mutedPage) a.mutedPage = false; else if (a.btnPage) a.btnPage = false; else if (a.ctlPage) a.ctlPage = false; else if (a.voicePage) a.voicePage = false; else if (a.ptPage) a.ptPage = false; else if (a.gfxPage) a.gfxPage = false; else a.settingsOpen = false; saveSettings(a); break;
+        if (a.voicePage && a.mutedPage) a.mutedPage = false; else if (a.btnPage) a.btnPage = false; else if (a.handsPage) a.handsPage = false; else if (a.ctlPage) a.ctlPage = false; else if (a.voicePage) a.voicePage = false; else if (a.ptPage) a.ptPage = false; else if (a.gfxPage) a.gfxPage = false; else a.settingsOpen = false; saveSettings(a); break;
     case MenuAct::GfxPage: a.gfxPage = true; break;
     case MenuAct::CtlPage: a.ctlPage = true; break;
     case MenuAct::BallPage: a.roomBallPage = true; a.roundsPad = false; break;   // (the room's BALL FEEL)
@@ -6050,6 +7396,41 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::DevBotWin: a.devBotWin = a.devBotWin == 3 ? -1 : 3; saveSettings(a); break;
     case MenuAct::VoiceMode: a.voiceMode = (a.voiceMode + 1) % 3; a.micDenied = false; saveSettings(a); break;
     case MenuAct::BtnPage: a.btnPage = true; break;
+    case MenuAct::BareHands: {   // (BARE HANDS: GRAB, PINCH, OFF)
+        a.bareHands = (a.bareHands + 1) % 3;
+        static const char* say[3] = {"HANDS: CONTROLLERS DOWN, CLOSE YOUR HAND ON THE BALL TO GRAB, OPEN IT TO THROW",
+                                     "HANDS: CONTROLLERS DOWN, PINCH THE BALL TO GRAB, LET GO TO THROW",
+                                     "HANDS: MENUS ONLY - A MATCH NEEDS YOUR CONTROLLERS"};
+        a.net.noticeLocal(say[a.bareHands]);
+        saveSettings(a);
+        break;
+    }
+    case MenuAct::BareMixed: {   // (HAND + CONTROLLER: OFF, AUTO, ON, at once)
+        static const int next[3] = {2, 0, 1};   // (OFF to AUTO to ON to OFF)
+        a.bareMixed = next[a.bareMixed % 3];
+        a.mixedNeed = false;
+        a.mixedSince = a.oneSince = -1;
+        applyMixed(a);
+        static const char* say[3] = {"HAND + CONTROLLER: OFF - YOUR HANDS PLAY WITH BOTH CONTROLLERS DOWN",
+                                     "HAND + CONTROLLER: ON - PUT ONE CONTROLLER DOWN AND PLAY THAT HAND BARE",
+                                     "HAND + CONTROLLER: AUTO - ON WHEN ONE CONTROLLER STOPS, AS WITH A FLAT BATTERY"};
+        a.net.noticeLocal(say[a.bareMixed % 3]);
+        saveSettings(a);
+        break;
+    }
+    case MenuAct::HandsPage: a.handsPage = true; break;
+    case MenuAct::FastHands:   // (HAND TRACKING: STANDARD or FAST, at once)
+        a.fastHands = a.fastHands ? 0 : 1;
+        applyFastHands(a);
+        a.net.noticeLocal(a.fastHands ? "HAND TRACKING: FAST - FOR FAST THROWS, IN GOOD LIGHT" : "HAND TRACKING: STANDARD");
+        saveSettings(a);
+        break;
+    case MenuAct::BareRelease:   // (RELEASE: FINGERS or SWING, from the next throw)
+        a.bareRelease = a.bareRelease ? 0 : 1;
+        a.net.noticeLocal(a.bareRelease ? "RELEASE: SWING - THE BALL GOES AS YOUR SWING PEAKS, OR AS YOUR FINGERS START TO OPEN"
+                                        : "RELEASE: FINGERS - THE BALL GOES ONCE YOUR FINGERS OPEN, AS BEFORE");
+        saveSettings(a);
+        break;
     case MenuAct::BtnSlot: {   // BUTTONS: that button's next job (a job that must keep a button keeps its last: say so)
         controls::Map m = btnMap(a);
         const int s = (int)(it.ip % controls::S_COUNT);
@@ -6092,6 +7473,7 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::GfxFoveation: a.gfxFoveation = (a.gfxFoveation + 1) % 4; saveSettings(a); logGraphics(a); break;
     case MenuAct::GfxMsaa: a.gfxMsaa = (a.gfxMsaa + 1) % 3; a.gfxMsaaChosen = true; saveSettings(a); logGraphics(a); break;
     case MenuAct::GfxGrade: a.gfxGrade = a.gfxGrade >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
+    case MenuAct::Units: a.usUnits = !a.usUnits; saveSettings(a); LOGI("units: %s", a.usUnits ? "standard" : "metric"); break;
     case MenuAct::GfxBloom: a.gfxBloom = a.gfxBloom >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::GfxReflect: a.gfxReflect = a.gfxReflect >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::Crowd: a.crowdMode = a.crowdMode < 2 ? 2 : 0; saveSettings(a); break;
@@ -6211,8 +7593,187 @@ static void updateMenu(App& a, PlayerInput& in) {
     for (int h = 0; h < 2; ++h) { in.hand[h].trigger = 0; in.hand[h].squeeze = 0; }   // no grabbing / shields in the menu
 }
 
+// EFFORT's body map (0.3.29): how hard each part worked for its size, 0..1, as a colour: cool blue (little) through
+// teal, green and amber to red (the hardest)
+static void effortHeatColour(float h, float out[4]) {
+    static const float k[5][3] = {{0.10f, 0.20f, 0.34f}, {0.08f, 0.52f, 0.62f}, {0.50f, 0.82f, 0.30f},
+                                  {1.00f, 0.62f, 0.14f}, {1.00f, 0.24f, 0.16f}};
+    h = clampf(h, 0.f, 1.f) * 4.f;
+    const int i = std::min(3, (int)h);
+    const float t = h - (float)i;
+    for (int c = 0; c < 3; ++c) out[c] = k[i][c] + (k[i + 1][c] - k[i][c]) * t;
+    out[3] = 1.f;
+}
+
+// ... the figure (body_map.h): one smooth body, front and back, in one texture coloured for the effort's numbers
+static GLuint effortBodyTexture(App& a, const float col[effort::kRegions][3]) {
+    if (!a.effortBodyTex) {
+        if (a.effortBodyThread.joinable()) a.effortBodyThread.join();   // (long done by now)
+        if (a.effortBody.empty()) a.effortBody = bodymap::build();
+        glGenTextures(1, &a.effortBodyTex);
+        glBindTexture(GL_TEXTURE_2D, a.effortBodyTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        a.effortBodyCol[0][0] = -1.f;   // (coloured below)
+    }
+    if (std::memcmp(col, a.effortBodyCol, sizeof a.effortBodyCol) != 0) {
+        std::memcpy(a.effortBodyCol, col, sizeof a.effortBodyCol);
+        std::vector<uint8_t> px;
+        bodymap::paint(a.effortBody, col, px);
+        glBindTexture(GL_TEXTURE_2D, a.effortBodyTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bodymap::kW, bodymap::kH, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    return a.effortBodyTex;
+}
+
+// ... one view of it: its feet at footY, H panel metres tall, centred across on cx. lit: coloured by heat (else plain)
+static void drawEffortBody(App& a, float cx, float footY, float H, bool front, const float heat[effort::kRegions], bool lit) {
+    static const float plain[3] = {0.17f, 0.21f, 0.27f}, white[4] = {1, 1, 1, 1};
+    float col[effort::kRegions][3];
+    for (int r = 0; r < effort::kRegions; ++r) {
+        float c[4];
+        if (lit) effortHeatColour(heat[r], c);
+        else std::memcpy(c, plain, sizeof plain);
+        std::memcpy(col[r], c, sizeof col[r]);
+    }
+    using namespace bodymap;
+    const float uv[4] = {0.5f, 1.f, front ? 0.f : 0.5f, 0.f};
+    const Vec3 at = a.menuPose.transform({cx + 0.5f * (kX0 + kX1) * H, footY + 0.5f * (kY0 + kY1) * H, 0.004f});
+    a.gfx.drawTexturedPanel(Mat4::fromPose({a.menuPose.q, at}, {(kX1 - kX0) * H, (kY1 - kY0) * H, 1}), effortBodyTexture(a, col),
+                            white, false, uv);
+}
+
+// MY STATS > EFFORT (0.3.29): the player's own effort on this headset (effort.h), for LAST MATCH, TODAY or ALL TIME:
+// twelve number tiles on the left, the body map front and back on the right
+static void drawEffort(App& a) {
+    auto at = [&](float x, float y, float z) { return a.menuPose.transform({x, y, z}); };
+    auto quad = [&](float x, float y, float w, float h, float z, const float* c) {
+        a.gfx.drawPanel(Mat4::fromPose({a.menuPose.q, at(x, y, z)}, {w, h, 1}), c);
+    };
+    auto text = [&](const std::string& s, float x, float y, float h, const float* c) {
+        a.gfx.drawText(s, {a.menuPose.q, at(x, y, 0.006f)}, h, c);
+    };
+    auto fit = [&](const std::string& s, float x, float y, float h, float w, const float* c) {   // (shrunk to fit w)
+        const float tw = h * 0.75f * (float)s.size();
+        text(s, x, y, tw > w ? h * w / tw : h, c);
+    };
+    const float white[4] = {1, 1, 1, 1}, grey[4] = {0.45f, 0.5f, 0.56f, 1}, tile[4] = {0.02f, 0.04f, 0.07f, 1};
+    const effort::Tracker& E = a.effort;
+    const int span = std::max(0, std::min(2, a.effortSpan));
+    const effort::Totals& s = span == 0 ? E.last : span == 1 ? E.today : E.all;
+    const bool any = s.seconds >= 1.0;
+    char v[48], l[48];
+    auto num = [](char* b, size_t n, double x, const char* unit) {   // (under 10: a decimal)
+        if (x < 9.95) std::snprintf(b, n, "%.1f%s", x, unit);
+        else std::snprintf(b, n, "%.0f%s", x, unit);
+    };
+    if (any) {   // the tiles, two across
+        for (int k = 0; k < 12; ++k) {
+            v[0] = l[0] = 0;
+            switch (k) {
+            case 0: num(v, sizeof v, s.kcal, " KCAL"); std::snprintf(l, sizeof l, "CALORIES"); break;
+            case 1: num(v, sizeof v, s.activeKcal, " KCAL"); std::snprintf(l, sizeof l, "ACTIVE CALORIES"); break;
+            case 2: {
+                const int sec = (int)s.seconds;
+                if (sec < 3600) std::snprintf(v, sizeof v, "%d:%02d", sec / 60, sec % 60);
+                else std::snprintf(v, sizeof v, "%d H %02d MIN", sec / 3600, sec / 60 % 60);
+                std::snprintf(l, sizeof l, "TIME PLAYED");
+                break;
+            }
+            case 3: {
+                const float x = s.mets();
+                std::snprintf(v, sizeof v, "%.1f METS", x);
+                std::snprintf(l, sizeof l, "INTENSITY: %s", x < 3.f ? "LIGHT" : x < 6.f ? "MODERATE" : "VIGOROUS");
+                break;
+            }
+            case 4: {   // (each arm's in the total's unit)
+                const double tot = s.armPath[0] + s.armPath[1];
+                const units::Scale sc = units::distanceScale(tot, a.usUnits);
+                std::snprintf(v, sizeof v, "%s", units::distance(tot, a.usUnits).c_str());
+                std::snprintf(l, sizeof l, "ARM SWING L %s R %s", units::number(s.armPath[0] * sc.perMetre).c_str(),
+                              units::number(s.armPath[1] * sc.perMetre).c_str());
+                break;
+            }
+            case 5: std::snprintf(v, sizeof v, "%s", units::speed(s.fastestHand, a.usUnits).c_str()); std::snprintf(l, sizeof l, "FASTEST HAND"); break;
+            case 6: std::snprintf(v, sizeof v, "%d", s.throws); std::snprintf(l, sizeof l, "THROWS"); break;
+            case 7:
+                if (s.bestThrowW > 0) {
+                    std::snprintf(v, sizeof v, "%.0f W", s.bestThrowW);
+                    std::snprintf(l, sizeof l, "STRONGEST THROW %.0f J", s.bestThrowJ);
+                } else {
+                    std::snprintf(v, sizeof v, "-");
+                    std::snprintf(l, sizeof l, "STRONGEST THROW");
+                }
+                break;
+            case 8:
+                std::snprintf(v, sizeof v, "%d", s.ducks);
+                if (s.ducks) std::snprintf(l, sizeof l, "DUCKS  DEEPEST %s", units::shortLength(s.deepestDuck, a.usUnits).c_str());
+                else std::snprintf(l, sizeof l, "DUCKS");
+                break;
+            case 9: std::snprintf(v, sizeof v, "%d", s.dodges); std::snprintf(l, sizeof l, "DODGES"); break;
+            case 10: std::snprintf(v, sizeof v, "%s", units::distance(s.moved, a.usUnits).c_str()); std::snprintf(l, sizeof l, "DISTANCE MOVED"); break;
+            default:
+                if (span == 0) {   // (LAST MATCH: the height the estimate used)
+                    std::snprintf(v, sizeof v, "%s", units::height(E.stature(), a.usUnits).c_str());
+                    std::snprintf(l, sizeof l, "YOUR HEIGHT AS READ");
+                } else {
+                    std::snprintf(v, sizeof v, "%d", s.matches);
+                    std::snprintf(l, sizeof l, "MATCHES");
+                }
+                break;
+            }
+            const float x = (k % 2) ? -0.105f : -0.345f, y = 0.135f - 0.095f * (float)(k / 2);
+            quad(x, y, 0.23f, 0.085f, 0.002f, tile);
+            fit(v, x, y + 0.012f, 0.032f, 0.21f, white);
+            fit(l, x, y - 0.027f, 0.0135f, 0.21f, grey);
+        }
+    } else {
+        text("NO EFFORT YET", -0.225f, 0.06f, 0.032f, white);
+        fit("PLAY A MATCH OR A LESSON:", -0.225f, 0.0f, 0.018f, 0.46f, grey);
+        fit("YOUR EFFORT IS COUNTED ON THIS HEADSET", -0.225f, -0.035f, 0.018f, 0.46f, grey);
+    }
+    // the body map, front and back, with its key and the hardest worked
+    float heat[effort::kRegions];
+    s.heat(heat);
+    bool lit = false;
+    for (float h : heat) lit = lit || h > 0.f;
+    const float H = 0.37f, foot = -0.235f;
+    drawEffortBody(a, 0.155f, foot, H, true, heat, lit);
+    drawEffortBody(a, 0.375f, foot, H, false, heat, lit);
+    text("FRONT", 0.155f, foot - 0.028f, 0.014f, grey);
+    text("BACK", 0.375f, foot - 0.028f, 0.014f, grey);
+    const float ky = foot - 0.07f, kx0 = 0.085f, kx1 = 0.445f;
+    const int N = 24;
+    for (int i = 0; i < N; ++i) {
+        float c[4];
+        effortHeatColour(((float)i + 0.5f) / (float)N, c);
+        quad(kx0 + (kx1 - kx0) * ((float)i + 0.5f) / (float)N, ky, (kx1 - kx0) / (float)N * 1.04f, 0.014f, 0.003f, c);
+    }
+    text("LIGHT", kx0 + 0.03f, ky - 0.024f, 0.012f, grey);
+    text("HARD", kx1 - 0.025f, ky - 0.024f, 0.012f, grey);
+    if (lit) {   // the two that worked hardest for their size
+        int top[2] = {-1, -1};
+        for (int r = 0; r < effort::kRegions; ++r) {
+            if (top[0] < 0 || heat[r] > heat[top[0]]) { top[1] = top[0]; top[0] = r; }
+            else if (top[1] < 0 || heat[r] > heat[top[1]]) top[1] = r;
+        }
+        std::snprintf(l, sizeof l, "HARDEST: %s AND %s", effort::regionName(top[0]), effort::regionName(top[1]));
+        fit(l, 0.265f, ky - 0.06f, 0.0145f, 0.38f, white);
+    }
+    // left of the ERASE button (x 0.04 to 0.44): each line under 0.36 wide
+    text("ESTIMATES FROM HOW YOU MOVE", -0.22f, -0.457f, 0.0125f, grey);
+    text("KEPT ON THIS HEADSET, NEVER SENT", -0.22f, -0.482f, 0.0125f, grey);
+    text("ERASE CLEARS THEM FROM THIS HEADSET", -0.22f, -0.507f, 0.0125f, grey);
+}
+
 // MENU > MY STATS: the player's career from the community server as a dashboard: three rings (win rate, throw
-// accuracy, blocks), four number tiles, the top speed on a bar. Asked again every 5 s while open.
+// accuracy, blocks), four number tiles, the top speed on a bar. Asked again every 5 s while open. EFFORT (0.3.29): the
+// other tab, drawEffort
 static void drawStats(App& a) {
     auto at = [&](float x, float y, float z) { return a.menuPose.transform({x, y, z}); };
     auto quad = [&](float x, float y, float w, float h, float z, const float* c, float ang = 0.f) {
@@ -6223,6 +7784,11 @@ static void drawStats(App& a) {
     };
     const float white[4] = {1, 1, 1, 1}, grey[4] = {0.45f, 0.5f, 0.56f, 1}, cyan[4] = {0.3f, 0.85f, 1.0f, 1};
     const float dim[4] = {0.06f, 0.09f, 0.13f, 1}, tile[4] = {0.02f, 0.04f, 0.07f, 1};
+    if (a.effortView) {
+        text("MY STATS", 0, 0.29f, 0.055f, cyan);
+        drawEffort(a);
+        return;
+    }
     char buf_stats[64];
     const double t = nowSeconds();
     if (a.net.onlineReady() && t > a.myStatsAskAt) { a.myStatsAskAt = t + 5.0; a.net.requestMyStats(); }
@@ -6267,14 +7833,16 @@ static void drawStats(App& a) {
         text(buf_stats, x, y + 0.012f, 0.040f, white);
         text(tl[k], x, y - 0.033f, 0.015f, grey);
     }
-    // the top speed on a 0-100 km/h bar
-    const float kmh = c.topSpeed * 3.6f, fr = std::min(1.f, kmh / 100.f), y = -0.31f, w = 0.80f;
+    // the top speed on a bar to 100 KM/H, or to 60 MPH (UNITS)
+    const bool us = a.usUnits;
+    const float top = us ? 60.f / (float)units::kMphPerMps : 100.f / 3.6f;   // (the bar's end, m/s)
+    const float fr = std::min(1.f, c.topSpeed / top), y = -0.31f, w = 0.80f;
     quad(0, y, w, 0.026f, 0.002f, dim);
     quad(-w * 0.5f + w * fr * 0.5f, y, w * fr, 0.026f, 0.003f, gold);
-    std::snprintf(buf_stats, sizeof buf_stats, "TOP THROW SPEED  %d KM/H", (int)std::lround(kmh));
+    std::snprintf(buf_stats, sizeof buf_stats, "TOP THROW SPEED  %s", units::speed(c.topSpeed, us).c_str());
     text(buf_stats, 0, y + 0.04f, 0.020f, white);
     text("0", -w * 0.5f, y - 0.035f, 0.014f, grey);
-    text("100 KM/H", w * 0.5f - 0.04f, y - 0.035f, 0.014f, grey);
+    text(us ? "60 MPH" : "100 KM/H", w * 0.5f - 0.04f, y - 0.035f, 0.014f, grey);
     // left of the DELETE button (x 0.04 to 0.44): each line under 0.36 wide (a letter is 0.75 x its height)
     text("YOUR STATS ARE SHOWN TO OTHER PLAYERS", -0.22f, -0.457f, 0.0125f, grey);
     text("AND SPECTATORS", -0.22f, -0.482f, 0.0125f, grey);
@@ -6289,14 +7857,25 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     switch (it.act) {
     // GRAPHICS AND VIEW
     case MenuAct::GfxFoveation: return "FOVEATION: THE EDGES OF YOUR VIEW DRAWN IN LESS DETAIL,|SO THE MIDDLE STAYS SMOOTH - HIGH SAVES THE MOST";
-    case MenuAct::GfxMsaa: return "SMOOTH EDGES: NO JAGGED EDGES OR SHIMMER ON THE LINES|IT COSTS FRAMES: IF THEY DROP IN A MATCH, 4X GOES TO 2X, THEN OFF";
+    case MenuAct::GfxMsaa: return "SMOOTH EDGES: NO JAGGED EDGES OR SHIMMER ON THE LINES|IT COSTS FRAMES: IF THEY DROP IN A MATCH, 4X GOES TO 2X, NEVER OFF";
     case MenuAct::GfxGrade: return "COLOR GRADING: RICHER, BRIGHTER COLOURS EVERYWHERE|OFF: STILL ON WHILE YOU WATCH A MATCH";
     case MenuAct::GfxBloom: return "BLOOM: A SOFT GLOW ROUND THE NEON AND BRIGHT LIGHTS|OFF: STILL ON WHILE YOU WATCH - OFF BY ITSELF IF FRAMES DROP";
-    case MenuAct::GfxReflect: return "FLOOR REFLECTIONS: THE COURT MIRRORED IN A GLOSSY FLOOR|OFF: STILL ON WHILE YOU WATCH A MATCH";
+    case MenuAct::GfxReflect: return "FLOOR REFLECTIONS: THE COURT MIRRORED IN A GLOSSY FLOOR|OFF: STILL ON WHILE YOU WATCH A MATCH|IF FRAMES DROP IN A MATCH, OFF UNTIL IT ENDS (BEFORE SMOOTH EDGES STEPS DOWN)";
     case MenuAct::FovDown: case MenuAct::FovUp: return "FIELD OF VIEW: HOW BIG THE ARENA FEELS|ONLY THE PICTURE: YOUR REACH AND THE COURT STAY TRUE";
     case MenuAct::Fx: return "HIT EFFECTS: HOW BIG THE FLASHES ARE WHEN A BALL HITS|SOFT AND LOW: GENTLER, FOR PLAYERS SENSITIVE TO LIGHT";
     case MenuAct::LookAhead: return "BALL LOOK-AHEAD: ONLINE, THE BALLS SHOWN WHERE THE HOST|WILL HAVE THEM, SO A HIT LANDS WHEN YOU SEE IT";
     case MenuAct::Discord: return "DISCORD STATUS: YOUR DISCORD SHOWS YOU PLAYING PROJECT ARENA";
+    // MY STATS (0.3.29: CAREER and EFFORT)
+    case MenuAct::StatsTab:
+        return ip ? "EFFORT: WHAT YOUR BODY DID - CALORIES, ARM SWING, YOUR THROWS' POWER,|DUCKS, DODGES, AND WHICH PARTS WORKED HARDEST|KEPT ON THIS HEADSET, NEVER SENT"
+                  : "CAREER: YOUR ONLINE MATCHES AGAINST OTHER PLAYERS, ON THE COMMUNITY SERVER|(OTHER PLAYERS AND SPECTATORS SEE THEM)";
+    case MenuAct::EffortSpan: {
+        static const char* k[3] = {"LAST MATCH: THE LAST MATCH OR LESSON YOU PLAYED", "TODAY: EVERYTHING YOU PLAYED TODAY",
+                                   "ALL TIME: EVERYTHING YOU PLAYED ON THIS HEADSET"};
+        return k[std::min(2, ip)];
+    }
+    case MenuAct::EffortErase: return "ERASE MY EFFORT: YOUR EFFORT GONE FROM THIS HEADSET,|EVERY DAY OF IT (PRESS TWICE)";
+    case MenuAct::Units: return "UNITS: METRIC (KM/H, METRES, CENTIMETRES) OR STANDARD|(MPH, FEET, INCHES), FOR EVERY SPEED, DISTANCE AND HEIGHT";
     // REPLAYS (0.3.28)
     case MenuAct::ReplaysToggle: return "REPLAYS: KEEP THE MATCH YOU JUST PLAYED IN THIS ROOM ON THIS HEADSET|TO WATCH AFTER IT - ERASED AT THE NEXT MATCH, NEVER YOUR VOICE";
     case MenuAct::ReplaysBots: return "RECORD MY BOT PLAY: YOUR MATCHES AGAINST BOTS KEPT TOO (PRACTICE AND|A ROOM'S BOT) TO WATCH AFTER - ON THIS HEADSET, NEVER TRAINING";
@@ -6347,7 +7926,8 @@ static std::string menuTip(const App& a, const MenuItem& it) {
         if (ip == DEF_BALL || ip == DEF_BOUNCES) return "BACK TO STANDARD: THIS PAGE AS EVERY MATCH STARTS";
         return "DEFAULTS: THIS PAGE BACK AS A NEW INSTALL HAS IT";
     // VOICE AND MUTES
-    case MenuAct::VoiceMode: return "VOICE: PUSH TO TALK - HOLD THE TALK BUTTON TO SPEAK|OPEN MIC - ALWAYS ON - OFF: NO VOICE CHAT";
+    case MenuAct::VoiceMode: return "VOICE: PUSH TO TALK - HOLD THE TALK BUTTON TO SPEAK|BARE HANDS: POINT TO TALK - ONE FINGER OUT "
+                                    "(OR YOUR HAND AS A PHONE)|OPEN MIC - ALWAYS ON - OFF: NO VOICE CHAT";
     case MenuAct::BtnPage: return a.voicePage ? "TALK BUTTON: THE BUTTON YOU HOLD TO TALK|PRESS TO CHOOSE IT ON THE BUTTONS PAGE"
                                               : "BUTTONS: CHOOSE WHAT EACH CONTROLLER BUTTON DOES";
     case MenuAct::MuteSpec: return "SPECTATORS: HEAR THE PEOPLE WATCHING, OR MUTE THEM";
@@ -6376,6 +7956,11 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::PtPeek: return "PEEK: HOLD THE BUTTON TO SEE YOUR ROOM WHILE YOU PLAY";
     // CONTROLLERS AND BUTTONS
     case MenuAct::Hand: return "POINTER: THE HAND THAT POINTS AT THE MENUS";
+    case MenuAct::BareHands: return "HANDS: HOW YOUR BARE HANDS PLAY, CONTROLLERS DOWN|GRAB: CLOSE ON THE BALL - PINCH - OFF: MENUS ONLY";
+    case MenuAct::HandsPage: return "HAND SETTINGS: HOW YOUR BARE HANDS PLAY AND ARE TRACKED";
+    case MenuAct::BareMixed: return "HAND + CONTROLLER: ONE HAND BARE BESIDE A CONTROLLER|AUTO: ON WHEN ONE CONTROLLER STOPS (A FLAT BATTERY)";
+    case MenuAct::FastHands: return "HAND TRACKING: FAST TRACKS YOUR HANDS MORE OFTEN|FOR FAST THROWS - IT CAN SHAKE, AND NEEDS GOOD LIGHT";
+    case MenuAct::BareRelease: return "RELEASE: WHEN A BARE HAND LETS GO OF THE BALL|FINGERS: ONCE THEY OPEN - SWING: AS THE SWING PEAKS";
     case MenuAct::CtlAdj: {
         static const char* k[6] = {"TILT: YOUR HANDS' ANGLE, UP OR DOWN", "TWIST: YOUR HANDS ROLLED LEFT OR RIGHT",
                                    "TURN: YOUR HANDS TURNED LEFT OR RIGHT", "UP: YOUR HANDS HIGHER OR LOWER ON THE CONTROLLERS",
@@ -6397,7 +7982,9 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::OptZone: return "STRIKE ZONE: A BALL THAT TOUCHES IT AS IT PASSES IS A STRIKE|SMALL, REGULATION OR LARGE";
     case MenuAct::OptStrike: return "STRIKES: HOW MUCH FASTER A BALL GETS WITH EACH STRIKE";
     case MenuAct::OptGrowth: return "BALL GROWTH: HOW MUCH BIGGER A BALL GETS WITH EACH STRIKE";
-    case MenuAct::OptFoul: return "FOUL LINE: MOVED IN HALF-METRE STEPS - LONGER: TOWARD THE|MIDDLE, A LONGER THROW TO CLEAR IT - SHORTER: THE OTHER WAY";
+    case MenuAct::OptFoul:   // (UNITS: half a metre is 20 inches)
+        return std::string("FOUL LINE: MOVED IN ") + (a.usUnits ? "20-INCH" : "HALF-METRE") +
+               " STEPS - LONGER: TOWARD THE|MIDDLE, A LONGER THROW TO CLEAR IT - SHORTER: THE OTHER WAY";
     case MenuAct::OptHealth: return "HEALTH: HOW MANY HITS A PLAYER TAKES BEFORE THEY ARE OUT";
     case MenuAct::OptBalls: return "BALLS: HOW MANY BALLS EACH PLAYER HAS - RAPID FIRE: NO WAIT";
     case MenuAct::OptTeams: return "TEAMS: EVERYONE FOR THEMSELVES, 2 V 2,|OR 3 V 1 WITH YOU AS THE ONE";
@@ -6427,7 +8014,9 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::BounceAssist: return "BANK ASSIST: A BANK SHOT'S LAST LEG|NUDGED TOWARD THE OTHER PLAYER";
     case MenuAct::FeelThrow: return "THROW POWER: EACH STEP ON TAKES MORE EFFORT FOR THE SAME|SPEED - NATURAL: A LIGHT THROW GOES SLOW";
     case MenuAct::FeelPunch: return "KNUCKLE RETURNS: HOW FAST A PUNCHED BALL GOES BACK|PUNCH: YOUR PUNCH SETS THE SPEED, NOT THE INCOMING BALL";
-    case MenuAct::BounceGutter: return "GUTTER: A CURVED EDGE WHERE THE FLOOR AND CEILING MEET|THE SIDE WALLS - WILD ANGLES - 12 CM THE STANDARD";
+    case MenuAct::BounceGutter:
+        return "GUTTER: A CURVED EDGE WHERE THE FLOOR AND CEILING MEET|THE SIDE WALLS - WILD ANGLES - " +
+               units::shortLength(0.12, a.usUnits) + " THE STANDARD";
     case MenuAct::BounceCurve: return "CURVE ASSIST: A CURVED THROW BENDS MORE|TOWARD THE OTHER PLAYER";
     case MenuAct::BounceAimWalls: return "AIM OFF WALLS: AIM ASSIST HELPS A BANK SHOT LAND TOO,|NOT ONLY A STRAIGHT THROW";
     default: return "";
@@ -6658,8 +8247,8 @@ static void drawMenu(App& a) {
         }
         if (a.trainer.phase == Phase::Card) {
             text(L.teach, 0, 0.18f, 0.028f, white);
-            text(L.tip1, 0, 0.11f, 0.021f, white);
-            text(L.tip2, 0, 0.065f, 0.021f, white);
+            text(units::text(L.tip1, a.usUnits), 0, 0.11f, 0.021f, white);
+            text(units::text(L.tip2, a.usUnits), 0, 0.065f, 0.021f, white);
             text(goal(), 0, -0.01f, 0.024f, gold);
             text(best, 0, -0.07f, 0.019f, grey);
             text(!a.film.have ? "A VIDEO OF THIS LESSON IS COMING" : a.trainVideo ? "THE VIDEO ON THE RIGHT: A REAL RUN OF THIS LESSON"
@@ -6835,7 +8424,8 @@ static void drawMenu(App& a) {
             text(corners ? "WALL GRIP: IT LEAVES SPINNING - BANK ASSIST: A BANK'S LAST LEG NUDGED TOWARD THE NEAREST RIVAL"
                          : "WALL GRIP: IT LEAVES SPINNING - BANK ASSIST: A BANK'S LAST LEG NUDGED TOWARD THE OTHER PLAYER", 0, -0.202f, 0.015f, grey);
             text("CURVE ASSIST: A CURVE BENDS MORE THEIR WAY - AIM OFF WALLS: AIM ASSIST HELPS A BANK LAND", 0, -0.227f, 0.015f, grey);
-            text("GUTTER: CURVED WALL EDGES, 12 CM THE STANDARD - POWER STEPS: MORE EFFORT FOR THE SAME SPEED", 0, -0.252f, 0.015f, grey);
+            text("GUTTER: CURVED WALL EDGES, " + units::shortLength(0.12, a.usUnits) + " THE STANDARD - POWER STEPS: MORE EFFORT FOR THE SAME SPEED", 0,
+                 -0.252f, 0.015f, grey);
             text("WITH AN OLDER VERSION IN THE MATCH: STANDARD - ANYTHING ELSE: CUSTOM IN THE STATS", 0, -0.277f, 0.015f, grey);
         } else {   // (FOUR CORNERS: THROW POWER, KNUCKLE RETURNS)
             text("POWER: HOW THROWS AND PUNCHES FEEL, FOR EVERYONE IN THE MATCH", 0, 0.205f, 0.019f, white);
@@ -6863,7 +8453,7 @@ static void drawMenu(App& a) {
         text("MY SAVES: YOUR OWN SETTINGS FOR THIS ROOM, THREE OF THEM", 0, 0.222f, 0.02f, white);
         for (int k = 0; k < 3; ++k) {
             const std::vector<int>& sv = a.roomSaves[room][k];
-            const std::string l = sv.size() >= kSaveFields ? rulesLine(rulesOfSave(t, sv)) : std::string("-");
+            const std::string l = sv.size() >= kSaveFields ? rulesLine(rulesOfSave(t, sv), a.usUnits) : std::string("-");
             text(l, 0, 0.135f - 0.13f * (float)k - 0.052f, l.size() > 70 ? 0.014f : 0.016f, grey);
         }
         text("SAVE HERE: THE SETTINGS AS YOU HAVE THEM NOW - LOAD: BACK TO THEM (NOTHING CHANGES UNTIL START)", 0, -0.255f, 0.016f, grey);
@@ -6876,7 +8466,7 @@ static void drawMenu(App& a) {
         const std::vector<SimpleOpt> so = simpleOpts(t);
         for (size_t k = 0; k < so.size() && k < 4; ++k)
             if (!so[k].what.empty()) text(so[k].what, k % 2 ? 0.19f : -0.19f, 0.135f - 0.145f * (float)(k / 2) - 0.052f, 0.0145f, grey);
-        const std::string extra = customExtras(t);
+        const std::string extra = customExtras(t, a.usUnits);
         if (!extra.empty()) {   // (set on CUSTOM SETTINGS too: START plays them; ALL STANDARD puts them back)
             std::string l = "ALSO FROM CUSTOM SETTINGS: " + extra;
             if (l.size() > 100) l = l.substr(0, 97) + "...";
@@ -7085,7 +8675,7 @@ static void drawMenu(App& a) {
                     pair(2, 0, "CATCHES", v);
                     std::snprintf(v, sizeof v, "%d%%", c.faced ? (int)std::lround(100.f * (float)c.blocks / (float)c.faced) : 0);
                     pair(2, 1, "BLOCKS", v);
-                    std::snprintf(v, sizeof v, "%d KM/H", (int)std::lround(c.topSpeed * 3.6f));
+                    std::snprintf(v, sizeof v, "%s", units::speed(c.topSpeed, a.usUnits).c_str());
                     textL("TOP THROW SPEED", left, -0.288f, th, white);
                     textR(v, right, -0.288f, th, cyan);
                 }
@@ -7101,27 +8691,38 @@ static void drawMenu(App& a) {
             bt("MULTIPLAYER", 0, kBestsMultiY, 0.03f, white);
         }
     } else if (a.settingsOpen && !a.nameEdit) {
-        text(a.btnPage ? "BUTTONS" : a.ctlPage ? "CONTROLLERS" : a.voicePage ? (a.mutedPage ? "MUTED PLAYERS" : "VOICE CHAT") : a.ptPage ? "PASSTHROUGH" : a.gfxPage ? "GRAPHICS AND VIEW" : "SETTINGS", 0, 0.29f, 0.055f, cyan);
+        text(a.btnPage ? "BUTTONS" : a.handsPage ? "HAND SETTINGS" : a.ctlPage ? "CONTROLLERS" : a.voicePage ? (a.mutedPage ? "MUTED PLAYERS" : "VOICE CHAT") : a.ptPage ? "PASSTHROUGH" : a.gfxPage ? "GRAPHICS AND VIEW" : "SETTINGS", 0, 0.29f, 0.055f, cyan);
         if (a.btnPage) {   // BUTTONS
             const float amber[4] = {1.0f, 0.75f, 0.2f, 1};
             text("POINT AT A BUTTON TO CHANGE ITS JOB - THE TRIGGER AND MENU STAY AS THEY ARE", 0, 0.205f, 0.018f, white);
             if (nowSeconds() < a.btnNoteUntil) text(a.btnNote, 0, -0.32f, 0.018f, amber);
             else text("A GRIP: TALK, PEEK, NAMES OR NOTHING - TALK, READY AND RECENTER KEEP A BUTTON", 0, -0.32f, 0.016f, grey);
         }
-        if (a.ctlPage && !a.btnPage) {
+        if (a.handsPage) {   // HAND SETTINGS: what each choice does, under it
+            text("GRAB: CLOSE YOUR HAND ON THE BALL, OPEN IT TO THROW", 0, 0.135f, 0.016f, grey);
+            text("PINCH: PINCH THE BALL TO HOLD IT - OFF: YOUR HANDS POINT AT MENUS ONLY", 0, 0.11f, 0.016f, grey);
+            text("ONE HAND BARE BESIDE THE OTHER HAND'S CONTROLLER", 0, -0.005f, 0.016f, grey);
+            text("AUTO: ON WHEN ONE CONTROLLER STOPS, AS WITH A FLAT BATTERY", 0, -0.03f, 0.016f, grey);
+            text("FAST: YOUR HANDS TRACKED MORE OFTEN, FOR FAST THROWS", 0, -0.145f, 0.016f, grey);
+            text("IT CAN SHAKE A LITTLE AND NEEDS GOOD LIGHT - NONE WHILE HAND + CONTROLLER IS ON", 0, -0.17f, 0.016f, grey);
+            text("FINGERS: THE BALL GOES ONCE YOUR FINGERS OPEN, OR YOUR HAND STOPS", 0, -0.285f, 0.016f, grey);
+            text("SWING: AS YOUR SWING PEAKS OR YOUR FINGERS START TO OPEN", 0, -0.31f, 0.016f, grey);
+        }
+        if (a.ctlPage && !a.btnPage && !a.handsPage) {
             text("CONTROLLER ANGLE", -0.19f, 0.065f, 0.026f, white);
             text("HAND POSITION", 0.19f, 0.065f, 0.026f, white);
             text("HOW YOUR HANDS SIT ON THE CONTROLLERS: WATCH THEM AS YOU SET IT", 0, -0.262f, 0.018f, grey);
             text("ANGLE IN DEGREES - TILT: UP / DOWN - TWIST: ROLL - TURN: LEFT / RIGHT", 0, -0.294f, 0.016f, grey);
-            text("POSITION IN CM, PALMS DOWN - OUT: FROM YOUR OTHER HAND - THIS HEADSET ONLY", 0, -0.324f, 0.0155f, grey);
+            text(a.usUnits ? "POSITION IN INCHES, PALMS DOWN - OUT: FROM YOUR OTHER HAND - THIS HEADSET ONLY"
+                           : "POSITION IN CM, PALMS DOWN - OUT: FROM YOUR OTHER HAND - THIS HEADSET ONLY", 0, -0.324f, 0.0155f, grey);
         }
         if (a.gfxPage) {
             const float strip[4] = {0.004f, 0.007f, 0.016f, 0.985f};
             quad(0, -0.092f, 0.98f, 0.26f, -0.001f, strip);   // a strip behind the slider only: the arena shows around it
             // (the effects above it: what SPECTATING means, or the frame-rate guard's doing)
             const float amber[4] = {1.0f, 0.8f, 0.3f, 1};
-            if (a.gfxGuard) text(a.gfxGuard >= 3 ? "FRAMES DROPPED: BLOOM, SMOOTH EDGES OFF TILL THE MATCH ENDS"
-                                 : a.gfxGuard == 2 ? "FRAMES DROPPED: BLOOM OFF, SMOOTH EDGES 2X TILL THE MATCH ENDS"
+            if (a.gfxGuard) text(a.gfxGuard >= 3 ? "FRAMES DROPPED: BLOOM, REFLECTIONS OFF, SMOOTH EDGES 2X TILL THE MATCH ENDS"
+                                 : a.gfxGuard == 2 ? "FRAMES DROPPED: BLOOM, FLOOR REFLECTIONS OFF TILL THE MATCH ENDS"
                                                    : "FRAMES DROPPED: BLOOM OFF TILL THE MATCH ENDS", 0, 0.012f, 0.016f, amber);
             else text("OFF: STILL ON WHILE YOU WATCH - ONLY WHAT THIS HEADSET SHOWS", 0, 0.012f, 0.016f, grey);
             text("FIELD OF VIEW", 0, -0.025f, 0.03f, white);
@@ -7279,6 +8880,8 @@ static void drawMenu(App& a) {
                             (it.act == MenuAct::OptBot && it.ip == 2 && a.optBotAdapt) ||
                             (it.act == MenuAct::StudioSection && (int)it.ip == a.studioSection) || (it.act == MenuAct::StudioVote && studioVoteLit(a, it.ip)) ||
                             (it.act == MenuAct::MyTabMatches && !a.myClipsTab) || (it.act == MenuAct::MyTabClips && a.myClipsTab) ||
+                            (it.act == MenuAct::StatsTab && (int)it.ip == (a.effortView ? 1 : 0)) ||
+                            (it.act == MenuAct::EffortSpan && (int)it.ip == a.effortSpan) ||
                             (it.act == MenuAct::ClipWatch && (int)it.ip == a.clipSel && a.rv.on && !a.rv.clipPath.empty());
         // SIMPLE SETUP | CUSTOM SETTINGS (0.3.26, the owner: "they need to be together and possibly a different color"):
         // amber, the page you are on lit
@@ -7363,7 +8966,7 @@ static void drawMenu(App& a) {
         if (!a.net.otherVersion())   // both headsets have to be on the same network to see each other
             text(a.net.online() ? "WITH ONLINE: ON" : "WITH ONLINE: OFF (LAN)", 0.25f, -0.10f, 0.022f, grey);
     }
-    if (!a.statsOpen && !a.trainOpen && a.trainBoard < -1 && !(a.trainer.active() && !otherPage(a))) text("POINT AND PULL THE TRIGGER TO SELECT", 0, -0.455f, 0.022f, grey);
+    if (!a.statsOpen && !a.trainOpen && a.trainBoard < -1 && !(a.trainer.active() && !otherPage(a))) text(handsOnly(a) ? "POINT AND PINCH TO SELECT" : "POINT AND PULL THE TRIGGER TO SELECT", 0, -0.455f, 0.022f, grey);
     if ((a.titleOpen || a.settingsOpen || a.updateOpen) && !a.nameEdit) {   // the version, bottom right (owner, 2026-10-30)
 #ifdef __ANDROID__
         snprintf(buf, sizeof buf, "VERSION %s", kAppVersion);
@@ -7380,7 +8983,7 @@ static void drawMenu(App& a) {
     // HOVER TEXT (0.3.27): the option under the pointer for 0.35 s says what it does, in a band at the panel's foot (0.3.28)
     {
         const MenuItem* h = a.menuHover >= 0 && a.menuHover < (int)items.size() ? &items[a.menuHover] : nullptr;
-        const std::string tip = h && (a.settingsOpen || a.rulesOpen || a.replaysOpen) && !a.nameEdit ? menuTip(a, *h) : std::string();
+        const std::string tip = h && (a.settingsOpen || a.rulesOpen || a.replaysOpen || a.statsOpen) && !a.nameEdit ? menuTip(a, *h) : std::string();
         const int key = tip.empty() ? -1 : (int)h->act * 4096 + (int)(h->ip & 4095);
         if (key != a.tipKey) { a.tipKey = key; a.tipSince = nowSeconds(); }
         if (key >= 0 && nowSeconds() - a.tipSince > 0.35) {
@@ -7665,7 +9268,7 @@ static void reachCue(App& a) {
         if (b.state == BallState::Held && b.heldHand >= 0 && b.heldHand < 2) {
             const float sp = length(a.game.recentHandVel(L, b.heldHand, a.game.holdLocal(b.heldHand), a.game.now));
             const float amp = clampf((sp - 1.f) / 6.f, 0.f, 0.6f);
-            if (amp > 0.04f) haptic(a, b.heldHand, amp, 0.025f);
+            if (amp > 0.04f) haptic(a, b.heldHand, amp, 0.025f, true);
         }
     }
 }
@@ -7743,6 +9346,7 @@ static void handleEvents(App& a) {
             LOGI("event %s player %d hand %d value %.2f pos (%.2f %.2f %.2f) spin %.1f", eventName(e.type), e.player, e.hand, e.value,
                  e.pos.x, e.pos.y, e.pos.z, e.player >= 0 ? length(a.game.pl[e.player].ball.spin) : 0.f);
         logHitTrail(a, e);
+        if (a.throwLog && mine && e.hand >= 0 && (e.type == EventType::Throw || e.type == EventType::ThrowFail)) logThrow(a, e);
         switch (e.type) {
         // haptics: strong and long enough to feel through the Touch controllers' motors
         case EventType::Grab: if (mine && e.hand >= 0) haptic(a, e.hand, 0.85f, 0.12f); break;
@@ -7838,7 +9442,7 @@ static void updateSides(App& a) {
     float lit[2][3];   // The Crowd: an end's lights flare with its fans' cheers
     for (int p = 0; p < 2; ++p)
         for (int k = 0; k < 3; ++k) lit[p][k] = a.sideRGB[p][k] * (1.f + 0.9f * a.crowdFlare[p]);
-    a.gfx.setSideColors(a.sidesOn || a.crowdFlare[0] > 0.01f || a.crowdFlare[1] > 0.01f, lit[0], lit[1]);
+    a.gfx.setSideColors(a.sidesOn || a.crowdFlare[0] > 0.01f || a.crowdFlare[1] > 0.01f, lit[0], lit[1], a.sidesOn);
 }
 
 // the two players' careers from the community server: the room we are in, or the match we watch (every 5 s)
@@ -7867,7 +9471,7 @@ static int careerLines(const App& a, int p, char out[5][48]) {
     std::snprintf(out[1], 48, "THROW ACCURACY %d%%", c.throws ? (int)std::lround(100.0 * c.onTarget / c.throws) : 0);
     // (each line about as wide as the first: they share a column on the jumbotron)
     std::snprintf(out[2], 48, "BLOCKS %d%%  -  %u CATCHES", c.faced ? (int)std::lround(100.0 * c.blocks / c.faced) : 0, c.catches);
-    std::snprintf(out[3], 48, "TOP SPEED %d KM/H", (int)std::lround(c.topSpeed * 3.6f));
+    std::snprintf(out[3], 48, "TOP SPEED %s", units::speed(c.topSpeed, a.usUnits).c_str());
     std::snprintf(out[4], 48, "%u HITS (%u FROM RETURNS)", c.hits, c.returnHits);
     return 5;
 }
@@ -9038,7 +10642,11 @@ static const Model& gauntletOf(const App& a, const AvatarDesc& d) {
 // the front of the fist to where a ball is held, in the palm (Game::holdLocal), a flare at each end. (Until 0.3.23 it
 // ran to the old launch point 25 cm ahead of the hand, where the ball sat before 0.3.22's palm: the owner, 2026-11-21,
 // "that long green tractor beam, they are supposed to be in the palm of the hand like a palm grappling".) Drawing
-// only: the throw, the catch and what is sent are as they were (every player's trigger travels already)
+// only: the throw, the catch and what is sent are as they were (every player's trigger travels already). The tether
+// only while that hand holds its ball (tether), and in the avatar builder's mirror as its trigger is pulled (the owner,
+// 2026-12-07, on MOJO with GRAPPLER, one hand bare: "those tractor beams coming from the hand and gauntlet are... well
+// alot to look at"): with the gauntlets round the controller (0.3.29) a finger resting on the trigger, and a bare hand
+// closed, drew it to a glowing ball of plasma under an empty hand
 static float grappleOpen(float trigger) {
     const float t = clampf((trigger - 0.05f) / 0.80f, 0.f, 1.f);
     return t * t * (3.f - 2.f * t);
@@ -9067,7 +10675,7 @@ static void drawGrappleTether(App& a, const Mat4& gm, const Vec3& E, const DrawP
     a.gfx.draw(a.grappleFlare, gm * Mat4::fromPose({Quat{}, B}, {0.056f * t, 0.056f * t, 0.056f * t}), pp, pass);
 }
 static void drawGrapple(App& a, int k, const Mat4& gm, const Mat4& fist, const DrawParams& dp, int pass, float trigger,
-                        bool left) {
+                        bool left, bool tether) {
     const App::GrappleRig& G = a.grapple[k];
     const float t = grappleOpen(trigger);
     for (int f = 0; f < 5; ++f) {
@@ -9076,7 +10684,7 @@ static void drawGrapple(App& a, int k, const Mat4& gm, const Mat4& fist, const D
         const Mat4 H = Mat4::fromPose({q, G.piv[f] - q.rotate(G.piv[f])});
         a.gfx.draw(a.gauntletFinger[k][f], fist * H * g_lancerLocal, dp, pass);
     }
-    drawGrappleTether(a, gm, avatar::fistPose().transform(G.emit), dp, pass, trigger, left);
+    if (tether) drawGrappleTether(a, gm, avatar::fistPose().transform(G.emit), dp, pass, trigger, left);
 }
 
 // the lancer's sections that are its controller and its fist (tools/blender/make_props.py lancer(); a model's sections are
@@ -9239,7 +10847,7 @@ static void openHand(Pose J[], float o) {
 // 2026-12-02, of the claws opening on her own hand: "not sure if this would add confusion to the controllers or not";
 // on keeping her own fingers and the others seeing the claws open, "yes")
 static void handJoints(const App& a, int h, bool live, float trigger, float squeeze, bool grapple,
-                       Pose J[livehand::kJoints]) {
+                       Pose J[livehand::kJoints], float open = 0.f) {
     static const float kIndex[3] = {11.9f, -1.5f, -1.1f}, kOpen[3] = {-10.f, -14.f, -7.f};
     static const float kMiddle[3] = {1.8f, 5.5f, 3.9f};
     const float t = std::round(clampf(trigger, 0.f, 1.f) * 32.f) / 32.f;
@@ -9257,8 +10865,14 @@ static void handJoints(const App& a, int h, bool live, float trigger, float sque
         bendFinger(J, 17, th);
         bendFinger(J, 22, th);
     }
-    if (grapple && !live) openHand(J, grappleOpen(t));
+    // (BARE HANDS: a bare hand posed, anyone's but your own as the headset gives it, opened `open` of the way: bareOpen)
+    if (!live) openHand(J, std::max(grapple ? grappleOpen(t) : 0.f, open));
 }
+// BARE HANDS: how far a bare hand posed from its grip is drawn open (its grip read open: as far as a relaxed open hand,
+// its fingers not quite straight; closed on the ball: as round the controller). Your own hand as the headset gives it
+// is drawn as it is
+static constexpr float kBareOpen = 0.85f;
+static float bareOpen(float squeeze) { return kBareOpen * (1.f - clampf(squeeze, 0.f, 1.f)); }
 // THE LIVE HAND's model posed from J: in the glove's colour (the plate gauntlets; the PHANTOM's and the ARC CLAW's dark,
 // as their fists' were), or in its own skin (the CONTROLLER's). The last few poses of each side are kept posed (a hand is
 // drawn per eye and pass, a mirror's again)
@@ -9300,8 +10914,9 @@ static Model* posedHand(App& a, int side, const Pose J[livehand::kJoints], HandL
 static const int kArmourBones[2][9] = {{1, 2, 3, 4, 7, 8, 9, 11, -1}, {12, 13, 14, 17, 18, 19, 22, 23, 24}};
 // a style drawn round the controller in hand h: its armour there, the hand's model, and the controller's, one the hand
 // is known to fit (the Touch Plus, as the CONTROLLER's posed hand: other controllers keep the fists until one is)
-static bool roundGauntlet(const App& a, int k, int h) {
-    return avatar::plateGauntlet(k) && a.ctlModel[h & 1].valid() && a.ctlPosedHand.valid() &&
+static bool roundGauntlet(const App& a, int k, int h, bool bare = false) {
+    // (BARE HANDS: round the hand itself, with or without a controller's model: none is drawn in it)
+    return avatar::plateGauntlet(k) && ((a.ctlModel[h & 1].valid() && a.ctlPosedHand.valid()) || bare) &&
            a.liveHand[h & 1].valid() && a.liveArmour[k][h & 1][0].valid() && a.liveArmour[k][h & 1][1].valid();
 }
 // ...and the arm's end in it (avatar.cpp: the forearm meets the hand's wrist, 2 cm on from it along the forearm, as THE
@@ -9362,11 +10977,11 @@ static Mat4 manGripOf(bool man) {
 // a plate or grapple gauntlet round the controller (roundGauntlet), its fingers posed as handJoints has them; man: on a
 // masculine body (A MAN'S HAND)
 static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& dp, int pass, float trigger, int h,
-                              float squeeze, bool own, bool man) {
+                              float squeeze, bool own, bool man, bool bare = false, bool tether = false) {
     const int s = h & 1;
     if (g_ctlPose[0] >= 0.f) { trigger = g_ctlPose[0]; squeeze = g_ctlPose[1]; }   // (--ctlpose, for pictures)
     Pose J[livehand::kJoints];
-    handJoints(a, s, own && a.liveOk[s], trigger, squeeze, avatar::grappleGauntlet(k), J);
+    handJoints(a, s, own && a.liveOk[s], trigger, squeeze, avatar::grappleGauntlet(k), J, bare ? bareOpen(squeeze) : 0.f);
     const Mat4 ctlAt = gm * ctlInHand(a, h), at = man ? ctlAt * manHandOf(J) : ctlAt;   // (the controller: its own size)
     DrawParams sp = dp;   // (skinned on the hand's joints: none of a body's bending; the side's own model, unmirrored)
     sp.mirrored = h == 0 ? !dp.mirrored : dp.mirrored;
@@ -9394,8 +11009,8 @@ static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& d
         }
         a.gfx.draw(a.liveArmour[k][s][part], at, sp, pass);
     }
-    drawControllerAt(a, ctlAt, dp, pass, h, trigger, squeeze);
-    if (a.grapple[k].ok)   // (from the old fist's emitter for now)
+    if (!bare) drawControllerAt(a, ctlAt, dp, pass, h, trigger, squeeze);   // (BARE HANDS: none in the hand)
+    if (tether && a.grapple[k].ok)   // (from the old fist's emitter for now)
         drawGrappleTether(a, gm, avatar::fistPose().transform(a.grapple[k].emit), dp, pass, trigger, h == 0);
 }
 
@@ -9403,14 +11018,14 @@ static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& d
 // controller when they can be (drawRoundGauntlet), else as the fist and the cuff, the cuff in its tuned pose against
 // the fist (avatar::cuffPose; identity unless the TUNING tool moved it); the grapple gauntlets open with that hand's
 // trigger; the CONTROLLER's glove's fingers bend with its trigger and grip (squeeze), and the controller's own trigger
-// and grip button move with them
+// and grip button move with them. tether: the grapple gauntlets' tether may show (that hand holds its ball; the mirror)
 static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const DrawParams& dp, int pass, float trigger = 0.f,
-                         int h = 1, float squeeze = 1.f, bool own = false) {
+                         int h = 1, float squeeze = 1.f, bool own = false, bool bare = false, bool tether = false) {
     const int k = avatar::gauntletOf(d);
     const bool man = avatar::bodyType(d) == 0;   // (A MAN'S HAND)
     const Mat4 manGrip = manGripOf(man);
-    if (roundGauntlet(a, k, h)) {
-        drawRoundGauntlet(a, k, gm, dp, pass, trigger, h, squeeze, own, man);
+    if (roundGauntlet(a, k, h, bare)) {   // (BARE HANDS: round the hand, no controller in it)
+        drawRoundGauntlet(a, k, gm, dp, pass, trigger, h, squeeze, own, man, bare, tether);
         return;
     }
     if (avatar::plateGauntlet(k) && a.gauntletHand[k].valid() && a.gauntletCuff[k].valid()) {
@@ -9422,10 +11037,10 @@ static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const Draw
         const Mat4 fist = man ? gm * Mat4::fromPose(avatar::fistPose()) * manFist() : gm * Mat4::fromPose(avatar::fistPose());
         a.gfx.draw(a.gauntletHand[k], fist * g_lancerLocal, dp, pass);
         a.gfx.draw(a.gauntletCuff[k], gm * manGrip * Mat4::fromPose(avatar::cuffPose(false)) * g_lancerLocal, dp, pass);
-        if (a.grapple[k].ok) drawGrapple(a, k, gm, fist, dp, pass, trigger, h == 0);
+        if (a.grapple[k].ok) drawGrapple(a, k, gm, fist, dp, pass, trigger, h == 0, tether);
         return;
     }
-    if (k == 3 && a.ctlModel[h & 1].valid() && a.ctlHand.valid()) {
+    if (k == 3 && (a.ctlModel[h & 1].valid() || bare) && a.ctlHand.valid()) {   // (BARE HANDS: the hand, no controller)
         // THE CONTROLLER IN YOUR HAND: the controller where the headset says it is (ctlInHand) in a hand: your own as
         // the headset poses it (THE LIVE HAND), else the owner's round it (hand_quest3's pose, its fingers moved with the
         // trigger and grip: handJoints), else our glove and the lancer's armour round it as they were fitted (ctlGloveIn)
@@ -9435,7 +11050,7 @@ static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const Draw
         const Mat4 glove = gm * ctlGloveIn(a, h);
         const Mat4 at = gm * ctlInHand(a, h);   // (the controller's grip frame: the left one in the left hand's own)
         Pose J[livehand::kJoints];
-        if (!live) handJoints(a, h & 1, false, trigger, squeeze, false, J);
+        if (!live) handJoints(a, h & 1, false, trigger, squeeze, false, J, bare ? bareOpen(squeeze) : 0.f);
         // (A MAN'S HAND on every hand drawn here, about the posed hand's own joint: the glove's and the old posed
         // hand's too, when THE LIVE HAND's model can't be posed; review, 2026-12-03)
         const Mat4 manAt = man && !live ? at * manHandOf(J) * avatar::affineInverse(at) : Mat4::identity();
@@ -9476,10 +11091,20 @@ static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const Draw
             dh.mirrored = h == 0 ? !dp.mirrored : dp.mirrored;
             a.gfx.draw(a.liveHand[h & 1], man ? at * manHandOf(a.liveJoint[h & 1]) : at, dh, pass);
         }
-        drawControllerAt(a, at, dp, pass, h, trigger, squeeze);
+        if (!bare) drawControllerAt(a, at, dp, pass, h, trigger, squeeze);
         return;
     }
     a.gfx.draw(gauntletOf(a, d), gm * manGrip * g_lancerLocal, dp, pass);
+}
+
+// BARE HANDS: how closed a bare hand is drawn for its knuckle glass (1 a fist, 0 open): your own from its fingers as the
+// headset gives them (tips: kGlassFist and under, a fist; kGlassOpen and over, open), anyone else's (and yours in a
+// replay) from its grip, closed or open
+static constexpr float kGlassFist = 0.62f, kGlassOpen = 0.78f;   // (pictures: the fingers reach the glass from 0.65)
+static bool g_glassFull = false;   // (--glassfull, pictures: the glass on an open hand as before)
+static float bareShut(const App& a, bool own, int h, float squeeze) {
+    if (own && a.liveOk[h & 1]) return clampf((kGlassOpen - a.ht[h & 1].tips) / (kGlassOpen - kGlassFist), 0.f, 1.f);
+    return clampf(squeeze, 0.f, 1.f);
 }
 
 // HANDS APART (owner, 2026-11-16, her video: with the controllers held together, the gauntlets crossed into each
@@ -9539,13 +11164,14 @@ static PlayerInput handsApart(const App& a, const PlayerInput& in, const AvatarD
 }
 
 static void drawLancerAt(App& a, const Mat4& grip, int h, const AvatarLook& L, int pass, const Mat4& pre, bool preMirror,
-                         const AvatarDesc& d, float trigger = 0.f, float squeeze = 1.f, bool own = false) {
+                         const AvatarDesc& d, float trigger = 0.f, float squeeze = 1.f, bool own = false,
+                         bool bare = false, bool tether = false) {
     Mat4 mirror = Mat4::identity();
     if (h == 0) mirror.m[0] = -1;
     DrawParams dp;
     applyLook(dp, L);
     dp.mirrored = (h == 0) != preMirror;
-    drawGauntlet(a, d, pre * grip * mirror, dp, pass, trigger, h, squeeze, own);
+    drawGauntlet(a, d, pre * grip * mirror, dp, pass, trigger, h, squeeze, own, bare, tether);
 }
 
 // THE TITLE'S FIGURE'S LOWER BODY IN ITS LIGHTER TRIANGLES (the GPU PROFILE on MOJO, 2026-12-03, the lobby with the
@@ -9637,7 +11263,7 @@ static AvatarLook drawMirror(App& a, int pass) {
     for (int h = 0; h < 2; ++h)
         if (in.hand[h].tracked)
             drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, R, !back, in.avatar, in.hand[h].trigger,
-                         in.hand[h].squeeze, true);
+                         in.hand[h].squeeze, true, in.hand[h].bare, true);
     if (pass != 1) return look;
     // the mirror: a faint glass pane with a glowing frame, a light ring where the reflection stands
     const Vec3 n = a.mirrorNormal;
@@ -11375,7 +13001,7 @@ static void scoreCardStep(App& a) {
         c.advanced = g.tun.advanced && roomOf(g.tun) <= 1;
         c.winner = e.player;
         c.room = roomName(g.tun);
-        if (!sameRules(g.tun, plainRules(g.tun))) c.rules = "THIS ROOM: " + rulesLine(g.tun);
+        if (!sameRules(g.tun, plainRules(g.tun))) c.rules = "THIS ROOM: " + rulesLine(g.tun, a.usUnits);
         c.by = a.net.name();
         const int me = a.spectating || a.viewing ? -1 : a.net.inRoom() ? a.net.localSlot() : 0;
         for (int p = 0; p < c.np; ++p) {
@@ -11446,7 +13072,7 @@ static void drawScoreCard(App& a, const App::ScoreCard& c) {
         std::snprintf(v[3], 24, "%d", st.strikes);
         std::snprintf(v[4], 24, "%d", st.blocks);
         std::snprintf(v[5], 24, "%d", st.catches);
-        std::snprintf(v[6], 24, "%d KM/H", (int)std::lround(st.topSpeed * 3.6f));
+        std::snprintf(v[6], 24, "%s", units::speed(st.topSpeed, a.usUnits).c_str());
         std::snprintf(v[7], 24, "%d", c.fouls[p]);
         for (int k = 0; k < 8; ++k) text(v[k], kCol[k + 1], y, hv, white, 0.11f);
     }
@@ -12125,7 +13751,7 @@ static void drawOwnAvatar(App& a, int pass) {   // the spectator's avatar as the
         hp.mirrored = (h == 0);
         if (!a.avModels.empty()) applyLook(hp, lk);
         drawGauntlet(a, in.avatar, Mat4::fromPose(in.hand[h].grip) * mirror, hp, pass, in.hand[h].trigger, h,
-                     in.hand[h].squeeze, true);
+                     in.hand[h].squeeze, true, in.hand[h].bare);
     }
 }
 static void headSelfieRender(App& a) {
@@ -12458,7 +14084,7 @@ static void lobbyAction(App& a, int which, const PlayerInput& in) {   // the cou
     if (which != kLobbyCourt) return;
     LOGI("lobby: the court");
     openMenu(a, in);
-    a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.helpOpen = a.xpOpen = a.rulesOpen = a.bugOpen = a.reportOpen = a.movePlayersOpen = false;
+    a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.handsPage = a.helpOpen = a.xpOpen = a.rulesOpen = a.bugOpen = a.reportOpen = a.movePlayersOpen = false;
     a.rulesOpen = true;
     a.rulesForHost = false;
 }
@@ -12493,7 +14119,7 @@ static void drawLobby(App& a, int pass) {
     for (int h = 0; h < 2; ++h)
         if (mine.hand[h].tracked)
             drawLancerAt(a, Mat4::fromPose(mine.hand[h].grip), h, look, pass, Mat4::identity(), false, a.myAvatar,
-                         mine.hand[h].trigger, mine.hand[h].squeeze, true);
+                         mine.hand[h].trigger, mine.hand[h].squeeze, true, mine.hand[h].bare);
     // the balcony: a dark deck with glowing edges and a front rail. The deck and the rail sign's backing solid, drawn
     // with the opaque things (2026-11-21, the start screen at 11.6 ms a frame of its 11.1: 92% opaque, they were blended
     // over the court below, which the graphics chip drew in full underneath them)
@@ -12741,7 +14367,7 @@ static void drawRoomPeople(App& a, int pass) {
             for (int h = 0; h < 2; ++h)
                 if (shown.hand[h].tracked && !insideTank(m.in.hand[h].grip.p))
                     drawLancerAt(a, Mat4::fromPose(shown.hand[h].grip), h, look, pass, Mat4::identity(), false, m.in.avatar,
-                                 shown.hand[h].trigger, 1.f);   // (their grip isn't sent with a waiting player's pose: held)
+                                 shown.hand[h].trigger, 1.f, false, shown.hand[h].bare);   // (their grip isn't sent with a waiting player's pose: held)
             if (pass == 1 && m.queuePos >= 0) {
                 Vec3 f = normalize(Vec3{a.viewHead.p.x - m.in.head.p.x, 0, a.viewHead.p.z - m.in.head.p.z});
                 static const char* kPlace[4] = {"NEXT", "2ND", "3RD", "4TH"};
@@ -12770,7 +14396,7 @@ static void drawRoomPeople(App& a, int pass) {
         for (int h = 0; h < 2; ++h)
             if (mine.hand[h].tracked)
                 drawLancerAt(a, Mat4::fromPose(mine.hand[h].grip), h, look, pass, Mat4::identity(), false, a.myAvatar,
-                             mine.hand[h].trigger, mine.hand[h].squeeze, true);
+                             mine.hand[h].trigger, mine.hand[h].squeeze, true, mine.hand[h].bare);
     }
     if (pass == 1 && a.showNames && !a.rpPass) {   // PLAYERS' NAMES: the players in the match, not yourself
         const int L = a.watchIp != 0 ? -1 : a.net.localSlot();
@@ -12861,9 +14487,6 @@ static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q,
         DrawParams cp;
         if (hover) for (int k = 0; k < 3; ++k) cp.tintMul[k] = 1.6f;
         drawCourtModel(a, a.courtFx, M(Mat4::identity()), cp, 1);
-        DrawParams pp;
-        pp.uvOff[1] = wrapUV(-(nowSeconds() - a.startTime) * 0.9);
-        drawCourtModel(a, a.courtPulse, M(Mat4::identity()), pp, 1);   // (with the court they run along)
     }
     if (pass == 1 && rmini) {   // the people in that arena's room: red = waiting / queued, blue = spectators there
         const uint32_t me = a.net.session();
@@ -12898,7 +14521,8 @@ static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q,
             if (!a.avModels.empty()) { hp2 = DrawParams(); applyLook(hp2, look); }
             hp2.mirrored = (h == 0);
             drawGauntlet(a, ps.in.avatar, M(Mat4::fromPose(pin.hand[h].grip) * mirror), hp2, pass, pin.hand[h].trigger, h,
-                         ps.isBot ? 1.f : pin.hand[h].squeeze);   // (a bot holds on: botsHoldOn)
+                         ps.isBot ? 1.f : pin.hand[h].squeeze, false, pin.hand[h].bare,
+                         ps.ball.state == BallState::Held && ps.ball.heldHand == h);   // (a bot holds on: botsHoldOn)
         }
         const Ball& b = ps.ball;
         if (pass == 1 && b.state != BallState::Dead && b.pos.y > 0.f && (rmini == nullptr || rmini->slot[p] || rmini->isBot(p))) {
@@ -13126,12 +14750,14 @@ static void updateVoice(App& a) {
     }
     if (t - a.voiceLogAt > 10.0) {   // what voice actually did, for testing
         if (a.voiceSent || a.voiceRecv || a.pttHeldFrames)
-            LOGI("voice: sent %d frames, received %d (mic gain %.1fx, %s; mic %s, %s peak %.2f, held %d frames)", a.voiceSent,
-                 a.voiceRecv, a.micGain, a.voiceMode == 0 ? "push to talk" : a.voiceMode == 1 ? "open mic" : "off",
-                 a.audio.capturing() ? "on" : "off", jobButtons(a, controls::J_TALK, false).c_str(), a.pttGripMax, a.pttHeldFrames);
+            LOGI("voice: sent %d frames, received %d (mic gain %.1fx, %s; mic %s, %s peak %.2f, held %d frames, %d of them "
+                 "pointed)", a.voiceSent, a.voiceRecv, a.micGain, a.voiceMode == 0 ? "push to talk" : a.voiceMode == 1 ? "open mic" : "off",
+                 a.audio.capturing() ? "on" : "off", jobButtons(a, controls::J_TALK, false).c_str(), a.pttGripMax, a.pttHeldFrames,
+                 a.pointFrames);
         a.voiceSent = a.voiceRecv = 0;
         a.pttGripMax = 0;
         a.pttHeldFrames = 0;
+        a.pointFrames = 0;
         a.voiceLogAt = t;
     }
     a.net.voiceInbox().clear();
@@ -13195,6 +14821,13 @@ static void drawVoiceHud(App& a) {
         to.y = 0;
         to = normalize(to);
         a.gfx.drawText(t, {Quat::axisAngle({0, 1, 0}, std::atan2(to.x, to.z)), at}, 0.022f, a.talking ? red : grey);
+    } else if (a.talking && a.pointTalk && !in.hand[hh].tracked && !a.menuOpen) {
+        // (POINT TO TALK with the hand out of view, the phone at your ear: TALKING in front of you, low, so you know)
+        Vec3 f = a.viewHead.q.rotate({0, 0, -1});
+        f.y = 0;
+        f = length(f) > 1e-3f ? normalize(f) : Vec3{0, 0, -1};
+        const Vec3 at = a.viewHead.p + f * 0.6f + Vec3{0, -0.28f, 0};
+        a.gfx.drawText("TALKING", {Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z)), at}, 0.022f, red);
     }
     for (const auto& kv : a.spokeAt) {
         if (now - kv.second > 0.3) continue;
@@ -13805,7 +15438,7 @@ static void drawTraining(App& a, int pass) {
         if (T.attempts > 0) { std::snprintf(buf, sizeof buf, "ACCURACY %d%%", T.successes * 100 / T.attempts); txt(buf, 0.8f, 0.0f, 0.05f, grey); }
         if (ph == Phase::Done) txt(readyName(a) + (T.result.passed && nextInTrack(T.lesson) >= 0 ? ": NEXT LESSON  -  MENU BUTTON: MORE" : ": TRY AGAIN  -  MENU BUTTON: MORE"),
                                    0, -0.2f, 0.045f, gold);
-        else txt(!T.line.empty() ? T.line : std::string(L.tip1), 0, -0.2f, 0.04f, T.line.empty() ? grey : gold);
+        else txt(!T.line.empty() ? T.line : units::text(L.tip1, a.usUnits), 0, -0.2f, 0.04f, T.line.empty() ? grey : gold);
     }
     for (const App::TrainPop& p : a.trainPops) {   // what just happened, where it happened
         if (a.rttPass) break;
@@ -13838,13 +15471,13 @@ static void drawTrainVideo(App& a, int pass) {
     text(std::string("SHOW ME HOW - ") + L.name + " - SLOW MOTION", 0, 0.30f, 0.026f, gold);
     if (!a.film.have || !a.rttTex[0]) {
         text("NO VIDEO FOR THIS LESSON YET", 0, 0.02f, 0.03f, white);
-        text(L.tip1, 0, -0.05f, 0.02f, grey);
-        text(L.tip2, 0, -0.09f, 0.02f, grey);
+        text(units::text(L.tip1, a.usUnits), 0, -0.05f, 0.02f, grey);
+        text(units::text(L.tip2, a.usUnits), 0, -0.09f, 0.02f, grey);
         return;
     }
     a.gfx.drawTexturedPanel(Mat4::fromPose({q, center + q.rotate({0, 0.02f, 0.002f})}, {0.88f, 0.495f, 1}), a.rttTex[0], img);
     const bool fresh = a.film.t - a.film.captionT < 1.8f;
-    text(fresh ? a.film.caption : std::string(L.tip1), 0, -0.29f, 0.024f, fresh ? white : grey);
+    text(fresh ? a.film.caption : units::text(L.tip1, a.usUnits), 0, -0.29f, 0.024f, fresh ? white : grey);
 }
 
 // the REPLAYS page's screen: to the right of the menu, turned to you (TRAINING's video screen's place), the replay on it
@@ -14218,7 +15851,7 @@ static void drawDeck(App& a, int pass) {
 
 // THE CUTAWAY (astrobleem, 2026-11-19: "the lines closest to the camera should be occluded or invisible in the
 // pre-set-camera angles"): from a preset camera outside the glass, the room's walls between it and the court are left
-// out (their lines, glass, hexagons and pulses, within 14 cm of the wall), the lines along the floor kept, and nothing
+// out (their lines, glass and hexagons, within 14 cm of the wall), the lines along the floor kept, and nothing
 // past the wall (the stands, the waiting rows). The walls the camera is outside of, up to four (FIREBALL BLITZ: the
 // ones facing it most); y0: what is above it is left out. From above, the roof too (the owner, 2026-11-19, CORNER:
 // "still needs the roof removed for a clean shot"): inside the walls' top edges, which stay (roof: Renderer::setCut's)
@@ -14372,20 +16005,34 @@ static void drawWorld(App& a, int pass) {
                 hp.mirrored = h != 0;   // (the floor's mirror flips each hand's own)
                 hp.distant = true;
                 drawGauntlet(a, look, R * Mat4::fromPose(vin.hand[h].grip) * mirror, hp, pass, vin.hand[h].trigger, h,
-                             vin.hand[h].squeeze);
+                             vin.hand[h].squeeze, false, vin.hand[h].bare,
+                             g.pl[p].ball.state == BallState::Held && g.pl[p].ball.heldHand == h);
             }
         }
         a.gfx.reflFadeAll[0] = a.gfx.reflFadeAll[1] = 0.f;
     }
     if (pass == 1 && a.floor.valid() && !exp && !(a.mrView && a.ptFloor <= 0.01f) && !keyBg) {
         // glossy floor: mirrored light sources (and the balls) seen through the semi-transparent floor
-        DrawParams rp;
-        if (cutOn) a.gfx.setCut(cutN, cutPl, -cutY0, -1.f, 0.14f, cutRoofMirror);   // (the near walls' mirror image too)
-        for (int k = 0; k < 3; ++k) rp.tintMul[k] = g_fx.reflBright;
-        rp.reflFade[0] = g_fx.reflDepth; rp.reflFade[1] = g_fx.reflDown;
-        if (reflect && !minimal) drawCourtModel(a, a.floorReflect, Mat4::identity(), rp, 1);   // (MINIMAL: no stadium in the floor either)
-        if (cutOn) a.gfx.setCut(0, nullptr, 0, 0, 0);
-        if (reflect && !a.mrView && !minimal && a.floorReflectEnv.valid() && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.floorReflectEnv, Mat4::identity(), rp, 1);
+        if (reflect && !minimal) {
+            // The bake is the full, regulation-square open arena with its default ends.
+            // Live mirrors retain cutaways, changed court markings and country/team colours.
+            const bool baked = a.gfx.canReflectArenaFloor() && g.arenaKind == ARENA_CLASSIC &&
+                               a.floorReflect.valid() && a.floorReflectEnv.valid() && a.environment.valid() &&
+                               !a.mrView && !noWalls && !cutOn && (!a.rpPass || a.rpStadium) &&
+                               (g.np != 2 || g.tun.foulMove() == 0.f) && !drop(PROF_FLOORLIVE);
+            if (baked) {
+                a.gfx.drawArenaFloorReflection(g_fx.reflBright, g_fx.reflDepth, g_fx.reflDown);
+            } else {
+                DrawParams rp;
+                for (int k = 0; k < 3; ++k) rp.tintMul[k] = g_fx.reflBright;
+                rp.reflFade[0] = g_fx.reflDepth; rp.reflFade[1] = g_fx.reflDown;
+                if (cutOn) a.gfx.setCut(cutN, cutPl, -cutY0, -1.f, 0.14f, cutRoofMirror);
+                drawCourtModel(a, a.floorReflect, Mat4::identity(), rp, 1);
+                if (cutOn) a.gfx.setCut(0, nullptr, 0, 0, 0);
+                if (!a.mrView && a.floorReflectEnv.valid() && (!a.rpPass || a.rpStadium))
+                    a.gfx.draw(a.floorReflectEnv, Mat4::identity(), rp, 1);
+            }
+        }
         const Vec3 eye = a.viewHead.p;
         const float (*tcol)[3] = pcol;
         for (int p = 0; p < g.np; ++p) {
@@ -14504,11 +16151,8 @@ static void drawWorld(App& a, int pass) {
         if (!outline && !minimal && !exp) drawCourtModel(a, a.courtFx, Mat4::identity(), cg, 1);
         if (cutOn) a.gfx.setCut(0, nullptr, 0, 0, 0);
         if (!a.mrView && !minimal && a.stadiumFx.valid() && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.stadiumFx, outside, cp, 1);
-        DrawParams pp;   // energy pulses racing along the neon outline, moved with it (FOUL LINE moved: drawn where the
-        pp.uvOff[1] = wrapUV(-now * 0.9);   // line had been, they ran down empty air beside it: the owner's "streamers", 2026-11-18)
-        if (cutOn) a.gfx.setCut(cutN, cutPl, cutY0, 1.f, 0.14f, cutRoof);
-        if (!keyBg && !exp) drawCourtModel(a, a.courtPulse, Mat4::identity(), pp, 1);
-        if (cutOn) a.gfx.setCut(0, nullptr, 0, 0, 0);
+        // (no energy pulses along the neon any more: hidden inside the old thick tubes, they showed as streamers along the
+        // soft lines; the owner, 2026-12-05: "how about we remove them instead of hiding them")
     }
     float teamCol[kMaxPlayers][4];   // (each player's colour, for its ball, spawner, ring and trail)
     for (int p = 0; p < kMaxPlayers; ++p) { for (int k = 0; k < 3; ++k) teamCol[p][k] = pcol[p][k]; teamCol[p][3] = 1; }
@@ -14536,18 +16180,26 @@ static void drawWorld(App& a, int pass) {
         // then their strike); nothing while the clock is full
         const float clock = g.pl[p].shotClock, full = std::max(0.1f, g.tun.shotClockSeconds);
         if (pass == 1 && g.np == 2 && g.tun.useShotClock && g.match == MatchState::InProgress && clock < full - 0.05f) {
-            const int kSeg = 48, lit = clock <= 0.f ? kSeg : (int)std::ceil(kSeg * (1.f - clock / full));
+            // one soft band of light along the arc (0.3.29; the owner, 2026-12-05, of its flicker: "why are we leaving
+            // the edge of your own pad ring"): it had been 48 lit boxes with hard edges and 4 mm gaps between them, a
+            // pixel or two wide from the pad, that sparkled as the head moved. Fading to nothing at both sides as the
+            // other soft lines do, as much light across it as the 2.2 cm boxes gave, it grows smoothly rather than a
+            // box at a time and closes without a seam once full. Its colours are twice the boxes' own: a lit box drew
+            // its top and its bottom over each other (additive, both faces), so the ring has always shown that bright.
+            const float frac = clock <= 0.f ? 1.f : std::min(1.f, 1.f - clock / full);
             const float R = 0.42f, pulse = clock <= 0.f ? 0.75f + 0.25f * std::sin((float)now * 8.f) : 1.f;
-            const float red[4] = {1.0f * pulse, 0.18f * pulse, 0.12f * pulse, 1};
-            const float col[4] = {teamCol[p][0] * 0.9f, teamCol[p][1] * 0.9f, teamCol[p][2] * 0.9f, 1};
+            const float red[4] = {2.0f * pulse, 0.36f * pulse, 0.24f * pulse, 1};
+            const float col[4] = {teamCol[p][0] * 1.8f, teamCol[p][1] * 1.8f, teamCol[p][2] * 1.8f, 1};
             const Vec3 c = g.tun.spawner[p] + Vec3{0, 0.03f, 0};
             const float start = std::atan2(g.facing(p).z, g.facing(p).x);   // (it starts toward the court and goes round)
-            for (int k = 0; k < lit; ++k) {
-                const float ang = start + 2.f * kPi * (k + 0.5f) / kSeg;
-                const Vec3 at = c + Vec3{R * std::cos(ang), 0, R * std::sin(ang)};
-                const Quat q = Quat::axisAngle({0, 1, 0}, -ang);   // (each piece along the circle)
-                a.gfx.drawBox(Mat4::fromPose({q, at}, {0.011f, 0.003f, kPi * R / kSeg * 0.92f}), clock <= 0.f ? red : col, true);
+            const int n = std::max(2, (int)std::ceil(96.f * frac) + 1);   // (a point every 3.75 degrees at most)
+            Vec3 arc[97];
+            for (int k = 0; k < n; ++k) {
+                const float ang = start + 2.f * kPi * frac * k / (n - 1);
+                arc[k] = c + Vec3{R * std::cos(ang), 0, R * std::sin(ang)};
             }
+            if (clock <= 0.f) arc[n - 1] = arc[0];   // (full: a closed loop, render.cpp drawRibbon)
+            a.gfx.drawRibbon(arc, n, 0.0165f, clock <= 0.f ? red : col, false);
         }
     }
     bool anyoneWatched = a.watchRoom.botMask != 0 || !a.watchRoom.members.empty();
@@ -14592,8 +16244,10 @@ static void drawWorld(App& a, int pass) {
             else { hp.tintMul[0] = 0.6f + 0.4f * teamCol[p][0]; hp.tintMul[1] = 0.6f + 0.4f * teamCol[p][1]; hp.tintMul[2] = 0.6f + 0.4f * teamCol[p][2]; }
             // (your own hand as the headset poses it, live only: a replay of you is drawn as it was, never with your
             // fingers of now, and so is a clip made from it; review 2026-12-03)
-            drawGauntlet(a, look, grip * mirror, hp, pass, vin.hand[h].trigger, h, vin.hand[h].squeeze,
-                         p == L && !a.viewing && !a.rpPass);
+            const bool ownHand = p == L && ((!a.viewing && !a.rpPass) || a.shotBare);
+            drawGauntlet(a, look, grip * mirror, hp, pass, vin.hand[h].trigger, h, vin.hand[h].squeeze, ownHand,
+                         vin.hand[h].bare,   // (BARE HANDS: no controller in a bare hand, anyone's)
+                         ps.ball.state == BallState::Held && ps.ball.heldHand == h);   // (the tether: its ball held)
             if (ps.hands[h].shieldUp) {
                 DrawParams sp;
                 sp.tintMul[0] = teamCol[p][0]; sp.tintMul[1] = teamCol[p][1]; sp.tintMul[2] = teamCol[p][2];
@@ -14601,23 +16255,27 @@ static void drawWorld(App& a, int pass) {
                 sp.alphaMul = 0.7f;
                 a.gfx.draw(a.shield, grip * Mat4::fromPose(g.shieldLocal(h)) * shieldSizeM(g) * g_plateLocal, sp, pass);
             }
-            if (ps.hands[h].knuckleUp || a.shotKnuckles) {   // (pictures, --knuckles: the glass on, outside a match too)
+            // (BARE HANDS: the glass fits a fist, so it fades as a bare hand opens: the owner, 2026-12-05, on MOJO: "the
+            // fingers go through the knuckle guards when they open, just a little weird looking". Drawn only: the guard
+            // blocks as ever)
+            const float shut = vin.hand[h].bare && !g_glassFull ? bareShut(a, ownHand, h, vin.hand[h].squeeze) : 1.f;
+            if ((ps.hands[h].knuckleUp || a.shotKnuckles) && shut > 0.01f) {   // (pictures, --knuckles: the glass on, outside a match too)
                 // clear glass shell over the front of the fist (KnuckleShield_01 / Glass_SingleSided2), faint team tint
                 DrawParams kp;
                 kp.mirrored = (h == 0);
                 kp.forceShader = SH_TRANSLUCENT;
                 kp.tintMul[0] = 0.75f + 0.25f * teamCol[p][0]; kp.tintMul[1] = 0.75f + 0.25f * teamCol[p][1]; kp.tintMul[2] = 0.75f + 0.25f * teamCol[p][2];
                 kp.emissiveAdd[0] = teamCol[p][0] * 0.06f; kp.emissiveAdd[1] = teamCol[p][1] * 0.06f; kp.emissiveAdd[2] = teamCol[p][2] * 0.06f;
-                kp.alphaMul = 0.35f;
+                kp.alphaMul = 0.35f * shut;
                 // (THE KNUCKLE SHIELD: round the front of whichever fist drawGauntlet draws; the left mirrored)
                 const int gk = avatar::gauntletOf(look);
                 Mat4 mx = Mat4::identity();
                 if (h == 0) mx.m[0] = -1;
-                const bool round = roundGauntlet(a, gk, h);   // (a plate round the controller: as the CONTROLLER's)
+                const bool round = roundGauntlet(a, gk, h, vin.hand[h].bare);   // (a plate round the controller: as the CONTROLLER's)
                 if (!round && avatar::plateGauntlet(gk) && a.gauntletHand[gk].valid() && a.gauntletCuff[gk].valid() &&
                     a.plateShield.valid()) {
                     a.gfx.draw(a.plateShield, grip * mirror, kp, pass);
-                } else if ((round || (gk == 3 && a.ctlModel[h].valid() && a.ctlHand.valid())) && a.ctlShield.valid()) {
+                } else if ((round || (gk == 3 && (a.ctlModel[h].valid() || vin.hand[h].bare) && a.ctlHand.valid())) && a.ctlShield.valid()) {
                     a.gfx.draw(a.ctlShield, grip * mirror * ctlInHand(a, h) * mx, kp, pass);
                 } else if (&gauntletOf(a, look) == &a.lancer && a.ctlShield.valid()) {   // (THE LANCER: a little back)
                     a.gfx.draw(a.ctlShield, grip * mirror * ctlInHand(a, h) * mx *
@@ -14706,7 +16364,12 @@ static void drawWorld(App& a, int pass) {
         }
         // projectile
         const Ball& b = ps.ball;
-        if (only < 0 && !drop(PROF_BALLS) && b.state != BallState::Dead && (b.state != BallState::Spawning || b.pos.y > 0.f)) {
+        // AIR GUITAR (the owner, 2026-12-03: "spawns the ball with a shield on the strumming hand ... that shouldn't be
+        // happening at all"): a bot's ball waiting on its spawner sits by its right hip, where each stroke ends, so the
+        // pick hand swept through the ball and its shell every bar. While its guitar is out the waiting ball isn't
+        // drawn (botProp: sent to guests and kept in replays, so everyone sees the same); it can't be taken then anyway
+        const bool guitarOut = ps.botProp > 0.f && (b.state == BallState::Idle || b.state == BallState::Spawning);
+        if (only < 0 && !drop(PROF_BALLS) && !guitarOut && b.state != BallState::Dead && (b.state != BallState::Spawning || b.pos.y > 0.f)) {
             DrawParams bp;
             // on its way home after a foul, a short throw or getting stuck: harmless, so faded (owner, 2026-10-28)
             const bool harmless = b.state == BallState::Returning && b.scored;
@@ -14855,6 +16518,7 @@ static void drawWorld(App& a, int pass) {
     if (!minimal && !drop(PROF_REST) && !a.rpPass) drawTraining(a, pass);
     if (pass == 1 && !a.rttPass) drawVoiceHud(a);
     if (pass == 1 && !a.rttPass) drawReadyUp(a);
+    if (pass == 1 && !a.rttPass) drawHandButton(a);   // (BARE HANDS: where A is asked for)
     if (pass == 1 && !a.rttPass && a.headSelfie && a.spectating && !isDesktop(a) && a.hsTex) {   // SELFIE: in the lower right
         const Pose& h = a.viewHead;
         const Vec3 c = h.transform({0.19f, -0.15f, -0.55f});
@@ -14960,7 +16624,7 @@ static void drawWorld(App& a, int pass) {
             txt(buf, -0.80f, -0.24f, 0.045f, grey);
         }
         txt(g.pl[L].ball.charged ? "BALL CHARGED" : "NO CHARGE", 0, -0.24f, 0.045f, g.pl[L].ball.charged ? myC : grey);
-        snprintf(buf, sizeof buf, "%s  -  %s", a.net.status(), rulesLine(g.tun).c_str());
+        snprintf(buf, sizeof buf, "%s  -  %s", a.net.status(), rulesLine(g.tun, a.usUnits).c_str());
         txt(buf, 0, -0.42f, 0.045f, grey);
         }
         const char* banner = nullptr;
@@ -15219,7 +16883,7 @@ static void discordUpdate(App& a) {
         const SpecMatch* w = nullptr;
         for (const SpecMatch& sm : a.net.matches()) if (sm.ip == a.watchIp) w = &sm;
         d.details = w ? std::string("Watching ") + (w->name[0] ? w->name : "a live match") : "In the spectator hub";
-        d.state = w ? rulesLine(w->game.tun) : "Choosing a match";
+        d.state = w ? rulesLine(w->game.tun, a.usUnits) : "Choosing a match";
     } else if (a.trainer.active()) {
         d.details = "Training";
         d.state = "Lessons and leaderboards";
@@ -15227,7 +16891,7 @@ static void discordUpdate(App& a) {
         d.details = "In the lobby";
     } else if (m == Net::Mode::Host || m == Net::Mode::Client) {
         d.details = m == Net::Mode::Host ? "Hosting an arena" : "In an online arena";
-        d.state = rulesLine(g.tun);
+        d.state = rulesLine(g.tun, a.usUnits);
         const RoomInfo& r = a.net.room();
         int n = (int)r.members.size();
         for (int p = 0; p < kMaxPlayers; ++p) n += r.slot[p] != 0;
@@ -15235,7 +16899,7 @@ static void discordUpdate(App& a) {
         d.partyMax = (g.np == 4 ? 4 : 2) + Net::kMaxWaiting;
     } else {
         d.details = std::string("Practice vs ") + (g.tun.botAdapt ? "MATCH MY LEVEL" : botSkill(g.tun.botLevel).name);
-        d.state = rulesLine(g.tun);
+        d.state = rulesLine(g.tun, a.usUnits);
     }
     const std::string key = std::string(d.spectator ? "s" : "p") + d.details;
     if (key != a.discordKey) { a.discordKey = key; a.discordSince = (int64_t)time(nullptr); }   // (the time: since this began)
@@ -15311,6 +16975,96 @@ static void motionLog(App& a, double t) {
         std::fflush(f);
         sinceFlush = 0;
         if (std::ftell(f) > 64L * 1024 * 1024) { full = true; LOGI("motion log: full (64 MB), no more takes"); }
+    }
+}
+
+// EFFORT (0.3.29): the local player's own head and hands, a frame at a time, while they play: a match in progress
+// they're in (not watching, waiting or knocked out), or a lesson's play; not with a menu or the builder up. In the
+// room's own space (tracking), so the court's moves aren't theirs. LAST MATCH starts afresh the first time they play
+// in a new match or lesson; saved at its end, a minute apart while playing, and when the app pauses
+static void effortStep(App& a, float dt) {
+    const Game& g = a.game;
+    const int L = a.net.localIndex();
+    const double now = nowSeconds();
+    if (now > a.effortDayAt) { a.effortDayAt = now + 30.0; a.effort.setDay(localDate()); }
+    const bool lesson = a.trainer.active();
+    const int ph = lesson ? (int)a.trainer.phase : -1, prevPh = a.effortPrevPhase;
+    const MatchState m = g.match, was = a.effortPrevMatch;
+    bool ended = false, aMatch = false;   // (a match's end counts in MATCHES; a lesson's doesn't)
+    if (lesson) {
+        if (ph != prevPh && ph == (int)training::Phase::Countdown) a.effortNewMatch = true;
+        ended = ph != prevPh && ph == (int)training::Phase::Done;
+    } else {
+        ended = prevPh >= 0;   // (a lesson left part way)
+        // (straight from play to the countdown: a match started again, a guest missing the waiting between, or the
+        // match going on after the host left, net.cpp, with its score and round kept: only the first starts LAST
+        // MATCH afresh; the code review, 2026-12-05)
+        bool fresh = g.round <= 1;
+        for (int p = 0; p < g.np; ++p) fresh = fresh && g.pl[p].score == 0 && g.pl[p].roundWins == 0;
+        if ((m == MatchState::Meet || m == MatchState::Countdown) &&
+            (was == MatchState::WaitingForPlayers || (was == MatchState::InProgress && fresh) || was == MatchState::MatchSummary))
+            a.effortNewMatch = true;
+        if (m == MatchState::MatchSummary && was != MatchState::MatchSummary) ended = aMatch = true;
+    }
+    a.effortPrevMatch = m;
+    a.effortPrevPhase = ph;
+    if (ended && a.effortInMatch) {
+        a.effort.endMatch(aMatch);
+        a.effortInMatch = false;
+        saveEffort(a);
+    }
+    const bool live = lesson ? ph == (int)training::Phase::Play : m == MatchState::InProgress;
+    const bool playing = live && !a.viewing && !a.spectating && g.alive(L) && ((g.startMask >> L) & 1) && !a.menuOpen &&
+                         !a.builderOpen && !a.tuneOpen && a.localIn.headTracked;
+    if (!playing) {
+        if (a.effortPlaying) a.effort.pause();
+        a.effortPlaying = false;
+        return;
+    }
+    if (a.effortNewMatch) {
+        a.effort.beginMatch();
+        a.effortNewMatch = false;
+        a.effortInMatch = true;
+        a.effortSaveAt = now + 60.0;
+    }
+    a.effortPlaying = true;
+    // the head and hands in the room's own space: the tracking origin's moves taken off; the floor guard's fix kept (the
+    // height is the real floor's)
+    const Pose& T = a.trackToWorld;
+    const Quat qi = T.q.conj();
+    auto room = [&](const Pose& w) {
+        Pose r{qi * w.q, qi.rotate(w.p - T.p)};
+        r.p.y += a.floorFix;
+        return r;
+    };
+    effort::Frame f;
+    f.head = room(a.localIn.head);
+    f.headOk = a.localIn.headTracked;
+    for (int h = 0; h < 2; ++h) {
+        f.hand[h] = room(a.localIn.hand[h].grip);
+        f.handOk[h] = a.localIn.hand[h].tracked;
+    }
+    // (each hand as this headset reads it: the room's FAIR MATCHES flag is only kept while that rule is on, and is one
+    // for both hands; the code review, 2026-12-05)
+    for (int h = 0; h < 2; ++h) f.controller[h] = !a.bare[h];
+    // a rival's ball coming: flying, faster than 2 m/s, passing within a metre of the head in the next 1.2 s
+    f.threat = a.fireDanger != 0;
+    const Vec3 head = a.localIn.head.p;
+    for (int o = 0; o < g.np && !f.threat; ++o) {
+        const Ball& b = g.pl[o].ball;
+        if (b.state != BallState::Flying || b.instigator == L || g.friendly(b.instigator, L)) continue;
+        const float v2 = length2(b.vel);
+        if (v2 < 4.f) continue;
+        const Vec3 rel = head - b.pos;
+        const float tc = dot(rel, b.vel) / v2;
+        if (tc > 0 && tc < 1.2f && length(rel - b.vel * tc) < 1.f) f.threat = true;
+    }
+    a.effort.step(f, dt);
+    for (const GameEvent& e : g.events)
+        if (e.type == EventType::Throw && e.player == L) a.effort.onThrow(e.hand);
+    if (now > a.effortSaveAt) {
+        a.effortSaveAt = now + 60.0;
+        saveEffort(a);
     }
 }
 
@@ -15423,6 +17177,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
             t.gutter = a.ownRules.gutter;   // (THE GUTTER, 0.3.27)
             t.wallsClassic = a.ownRules.wallsClassic; t.curveAssist = a.ownRules.curveAssist;   // (0.3.27)
             t.aimOffWalls = a.ownRules.aimOffWalls;
+            t.pickupOldWay = false;   // (THE PICKUP, 0.3.29: an older host's way stays in its room)
             a.guestRules = false;
             if (a.game.match == MatchState::WaitingForPlayers || a.net.mode() == Net::Mode::Offline) a.game.reset(a.game.pl[1].isBot);
             LOGI("rules -> %s (our own again)", rulesLine(a.game.tun).c_str());
@@ -15449,7 +17204,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
         if (a.stateKey != 0xFFFFFFFFu && key != a.stateKey) {
             if (a.dirOpen) { a.dirOpen = false; a.infoKind = -1; }
             if (a.menuOpen && !a.nameEdit && !a.bugOpen && !a.reportOpen) {
-                a.menuOpen = false; a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.helpOpen = a.xpOpen = a.rulesOpen = a.movePlayersOpen = false;
+                a.menuOpen = false; a.titleOpen = a.settingsOpen = a.voicePage = a.ptPage = a.gfxPage = a.ctlPage = a.roomBallPage = a.roomBouncePage = a.btnPage = a.handsPage = a.helpOpen = a.xpOpen = a.rulesOpen = a.movePlayersOpen = false;
                 LOGI("menu: closed (moved to %s)", a.net.status());
             }
         }
@@ -15544,6 +17299,18 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
         // as a guest: everything; a guest gets the host's rules as they play)
         a.game.tun.matchVersion = a.net.matchVersion();
         if (a.net.mode() != Net::Mode::Client && a.net.mode() != Net::Mode::Spectate) {   // (a guest: its host's)
+            a.game.tun.pickupOldWay = false;   // (THE PICKUP, 0.3.29: ours by the players' versions, also in a room taken over)
+            // BARE HANDS (0.3.29): the hands rules (Tunables::recatchDelay, handsReach, a throw measured from the hand's
+            // seen moments) for each player on bare hands, as their input says (our own, and a guest's from 0.3.29),
+            // with everyone in the match on 0.3.29 (FAIR MATCHES); kept while a bare hand is out of view, until a
+            // controller is in hand again. A guest gets them in STATE, so it looks ahead as the host plays
+            for (int p = 0; p < a.game.np; ++p) {
+                PlayerState& s = a.game.pl[p];
+                const PlayerInput& pi = p == L ? mine : s.in;
+                const bool bareNow = (pi.hand[0].tracked && pi.hand[0].bare) || (pi.hand[1].tracked && pi.hand[1].bare);
+                const bool ctlNow = (pi.hand[0].tracked && !pi.hand[0].bare) || (pi.hand[1].tracked && !pi.hand[1].bare);
+                s.onHands = !s.isBot && a.game.tun.handsRulesNow() && (bareNow || (s.onHands && !ctlNow));
+            }
             a.game.tun.palmHold = true;
             a.game.tun.blitzTeams = true;   // (FIREBALL BLITZ may play in teams: FAIR MATCHES decides, matchVersion)
             // NEW BOT: EVERY MATCH: a new bot as each match comes (the last one's summary over: before the next one's
@@ -15663,6 +17430,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
         if (e.type == EventType::Strike && e.player >= 0) a.trail[e.player].strikeFlash = 1.0f;
     reachLog(a, dt);   // (developer mode: the REACH LOG, reach_log.csv)
     motionLog(a, t);   // (developer mode, the avatar builder open: the MOTION LOG, motion_log.csv)
+    effortStep(a, dt);   // EFFORT (0.3.29): the player's own effort, on this headset only
     if (a.devMode) {   // diagnostics: when the opponent's ball passes the local player's hands, log ball vs bumper geometry
         static float prevX[2] = {0, 0};
         const int Lp = a.net.localIndex(), O = 1 - Lp;
@@ -16012,6 +17780,17 @@ static void pollXrEvents(App& a) {
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 if (XR_SUCCEEDED(xrBeginSession(a.session, &bi))) {
                     a.running = true;
+                    // (HAND + CONTROLLER, if chosen: ON, or AUTO once a hand asks; Meta has it off as a session starts.
+                    // Here, with the settings read: initSession's came before loadSettings, so a saved ON was never
+                    // put on at launch, MOJO's log 2026-12-05)
+                    a.mixedOn = false;
+                    a.mixedNeed = false;   // (AUTO looks again: a controller not in yet counts as gone from now)
+                    a.mixedSince = a.mixedFrom = a.oneSince = -1;
+                    a.ctlAt[0] = a.ctlAt[1] = -1;
+                    a.ctlKeep[0] = a.ctlKeep[1] = App::CtlKeep{};
+                    applyMixed(a);
+                    a.fastOn = false;
+                    applyFastHands(a);   // (HAND TRACKING: FAST, if chosen: a hint for this session)
                     if (a.xrRequestDisplayRefreshRateFB) {
                         // 90 Hz; Quest 2 72 Hz: its GPU is about half a Quest 3's, and FIREBALL BLITZ keeps a Quest 3's
                         // ~65-80% busy at 90 (measured 2026-11-07), too close at 90 on a Quest 2 (72: a quarter more time a frame)
@@ -16028,9 +17807,11 @@ static void pollXrEvents(App& a) {
             } else if (a.state == XR_SESSION_STATE_STOPPING) {
                 xrEndSession(a.session);
                 a.running = false;
+                saveEffort(a);   // (EFFORT: kept as it is now)
             } else if (a.state == XR_SESSION_STATE_EXITING || a.state == XR_SESSION_STATE_LOSS_PENDING) {
                 a.running = false;
                 a.quit = true;
+                saveEffort(a);
             }
             break;
         }
@@ -16048,18 +17829,33 @@ static void pollXrEvents(App& a) {
             break;
         }
         case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED: {   // the controllers in your hands (BUTTONS: which they have)
-            XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
-            char name[XR_MAX_PATH_LENGTH] = "";
-            uint32_t n = 0;
-            if (a.session != XR_NULL_HANDLE && XR_SUCCEEDED(xrGetCurrentInteractionProfile(a.session, a.handPath[0], &st)) &&
-                st.interactionProfile != XR_NULL_PATH &&
-                XR_SUCCEEDED(xrPathToString(a.instance, st.interactionProfile, sizeof name, &n, name))) {
-                const std::string p = name;
+            // (BARE HANDS: what each hand holds, a bare one as a simple controller or XR_EXT_hand_interaction's hand;
+            // the buttons are a held controller's, the left one's first, as they always were)
+            if (a.session == XR_NULL_HANDLE) break;
+            std::string held, left;
+            for (int h = 0; h < 2; ++h) {
+                XrInteractionProfileState st{XR_TYPE_INTERACTION_PROFILE_STATE};
+                char name[XR_MAX_PATH_LENGTH] = "";
+                uint32_t n = 0;
+                if (XR_FAILED(xrGetCurrentInteractionProfile(a.session, a.handPath[h], &st))) continue;
+                if (st.interactionProfile != XR_NULL_PATH) xrPathToString(a.instance, st.interactionProfile, sizeof name, &n, name);
+                if (st.interactionProfile != a.handProfile[h]) {
+                    LOGI("hands: the %s hand now holds: %s", h ? "right" : "left", name[0] ? name : "nothing");
+                    a.inputSwitchAt = nowSeconds();   // (steadyControllers)
+                }
+                a.handProfile[h] = st.interactionProfile;
+                const bool bareOne = st.interactionProfile != XR_NULL_PATH &&
+                                     (st.interactionProfile == a.simplePath || st.interactionProfile == a.handIxPath);
+                if (h == 0) left = name;
+                if (name[0] && !bareOne && held.empty()) held = name;
+            }
+            const std::string p = !held.empty() ? held : left;
+            if (!p.empty()) {
                 using namespace controls;
                 a.ctlKind = p.find("htc/vive") != std::string::npos ? K_VIVE : p.find("microsoft/motion") != std::string::npos ? K_WMR
                           : p.find("valve/index") != std::string::npos ? K_INDEX : p.find("oculus/touch") != std::string::npos ? K_TOUCH
                           : K_UNKNOWN;
-                LOGI("controllers: %s (push to talk: %s)", name, jobButtons(a, J_TALK, false).c_str());
+                LOGI("controllers: %s (push to talk: %s)", p.c_str(), jobButtons(a, J_TALK, false).c_str());
             }
             break;
         }
@@ -16078,7 +17874,7 @@ static void onAppCmd(android_app* app, int32_t cmd) {
     App& a = *(App*)app->userData;
     switch (cmd) {
     case APP_CMD_RESUME: a.resumed = true; a.audio.resume(); break;
-    case APP_CMD_PAUSE: a.resumed = false; a.audio.pause(); a.lastTime = 0; break;
+    case APP_CMD_PAUSE: a.resumed = false; a.audio.pause(); a.lastTime = 0; saveEffort(a); break;
     case APP_CMD_DESTROY: a.quit = true; break;
     default: break;
     }
@@ -16189,7 +17985,11 @@ static void saveSettings(App& a) {
     // the player's own rules: a host's while we are its guest, or TRAINING's (and SOUND STUDIO's) lesson rules while one
     // runs, were saved as theirs (owner, 2026-11-12: FIST BUMP FIRST went off after the studio; the lesson turns it off)
     const Tunables& R = a.guestRules ? a.ownRules : a.trainer.active() ? a.trainer.savedRules() : a.game.tun;
-    if (FILE* fp = fopen(f.c_str(), "w")) {
+    // (written whole beside it, settings.cfg.tmp, then put in its place in one step: a save cut off part way, the app
+    // closed or the battery out, leaves the last settings rather than half of them; as effort.cfg, the code review,
+    // 2026-12-05)
+    const std::string tmp = f + ".tmp";
+    if (FILE* fp = fopen(tmp.c_str(), "w")) {
         fprintf(fp, "cfgver=11\n");
         fprintf(fp, "devbotwin=%d\n", a.devBotWin);   // (BOT WINS: used only in developer mode)
         fprintf(fp, "advanced=%d\nshield=%d\npitch=%.1f\nfwd=%.3f\nup=%.3f\nvolume=%d\nhand=%d\nfx=%d\nhideoutside=%d\nvoice=%d\nmutespec=%d\nmuteplayers=%d\nmuteall=%d\nonline=%d\nbotfill=%d\npassthrough=%d\nptfloor=%.2f\nptglass=%.2f\nptroom=%.2f\nptmono=%d\nptedges=%d\nptreveal=%d\nptpeek=%d\nteam=%s\nserver=%s\nstatsnotice=%d\ncrowd=%d\nshields=%d\nknuckles=%d\nmatchtime=%.0f\nroundtime=%.0f\nturn=%d\nbotlevel=%d\nbotadapt=%d\nbotmatch=%.2f\nrecord=%d\nbotmeet=%d\nroomfeel=%d\nexperimental=%d\nexproom=%d\nteams=%d\noneturns=%d\nhealth=%d\nfireballs=%d\noctplayers=%d\ndiscord=%d\nprivatetalk=%d\nheadselfie=%d\nselfie=%d\nselfiecorner=%d\nselfiesize=%d\nselfieround=%d\nselfiecam=%d\n",
@@ -16221,6 +18021,8 @@ static void saveSettings(App& a) {
         fprintf(fp, "wallsclassic=%d\ncurveassist=%d\n", R.wallsClassic ? 1 : 0, R.curveAssist ? 1 : 0);   // (CLASSIC, CURVE ASSIST, 0.3.27)
         fprintf(fp, "aimoffwalls=%d\n", R.aimOffWalls ? 1 : 0);   // (AIM OFF WALLS, 0.3.27)
         fprintf(fp, "ctltilt=%d\nctltwist=%d\nctlturn=%d\n", a.ctlTilt, a.ctlTwist, a.ctlTurn);   // (CONTROLLER ANGLE)
+        fprintf(fp, "barehands=%d\nhandmixed=%d\nfasthands=%d\nbarerelease=%d\n", a.bareHands, a.bareMixed, a.fastHands,
+                a.bareRelease);   // (BARE HANDS)
         fprintf(fp, "ctlup=%d\nctlfwd=%d\nctlout=%d\n", a.ctlUp, a.ctlFwd, a.ctlOut);             // (HAND POSITION, cm)
         fprintf(fp, "ballsound=%d\n", a.ballSound ? 1 : 0);   // (BALL IN FLIGHT, 0.3.24)
         fprintf(fp, "musicmenu=%d\nmusicgame=%d\nmusicvol=%d\n", a.musicMenu ? 1 : 0, a.musicGame ? 1 : 0, a.musicVolume);   // (MUSIC)
@@ -16237,6 +18039,7 @@ static void saveSettings(App& a) {
                 a.dcGrade ? 1 : 0, a.dcBloom ? 1 : 0, a.dcAo ? 1 : 0, a.dcVignette ? 1 : 0);   // (the PC spectator's GRAPHICS)
         fprintf(fp, "dcreflect=%d\n", a.dcReflect ? 1 : 0);
         fprintf(fp, "customsetup=%d\n", a.customSetup ? 1 : 0);   // (SIMPLE SETUP, 0.3.26)
+        fprintf(fp, "units=%d\n", a.usUnits ? 1 : 0);   // (UNITS, 0.3.29: 1 STANDARD)
         for (int r = 0; r < 4; ++r)   // (MY SAVES: room, slot, then the options in saveOfRules' order)
             for (int k = 0; k < 3; ++k) {
                 if (a.roomSaves[r][k].size() < kSaveFields) continue;
@@ -16244,7 +18047,19 @@ static void saveSettings(App& a) {
                 for (int x : a.roomSaves[r][k]) fprintf(fp, ",%d", x);
                 fprintf(fp, "\n");
             }
-        fclose(fp);
+        bool ok = fflush(fp) == 0 && !ferror(fp);
+#ifdef __ANDROID__
+        ok = fsync(fileno(fp)) == 0 && ok;
+#else
+        ok = _commit(_fileno(fp)) == 0 && ok;
+#endif
+        ok = fclose(fp) == 0 && ok;
+#ifdef __ANDROID__
+        if (ok) ok = rename(tmp.c_str(), f.c_str()) == 0;
+#else
+        if (ok) ok = MoveFileExA(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;   // (rename won't replace one)
+#endif
+        if (!ok) { remove(tmp.c_str()); LOGE("settings: not saved"); }
     }
 }
 
@@ -16321,6 +18136,7 @@ static void loadSettings(App& a) {
         else if (k == "fireballs") a.game.tun.fireBalls = std::max(1, std::min(4, (int)v));
         else if (k == "octplayers") a.game.tun.octPlayers = std::max(2, std::min(4, (int)v));
         else if (k == "discord") a.discordOn = v != 0;
+        else if (k == "units") a.usUnits = v != 0;   // (UNITS, 0.3.29)
         else if (k == "dcglass") a.dcGlass = clampf(v, 0.1f, 1.f);
         else if (k == "dcscore") a.dcScore = std::max(0, std::min(2, (int)v));
         else if (k == "dcpip") a.dcPip = std::max(0, std::min(2, (int)v));
@@ -16392,6 +18208,10 @@ static void loadSettings(App& a) {
                                                                               // own keys left behind: the owner's pick for all)
         else if (k == "ctltwist") a.ctlTwist = std::max(-kCtlMax, std::min(kCtlMax, (int)v));
         else if (k == "ctlturn") a.ctlTurn = std::max(-kCtlMax, std::min(kCtlMax, (int)v));
+        else if (k == "barehands") a.bareHands = std::max(0, std::min(2, (int)v));   // (BARE HANDS)
+        else if (k == "handmixed") a.bareMixed = std::max(0, std::min(2, (int)v));   // (2 AUTO: 0.3.29's second build)
+        else if (k == "fasthands") a.fastHands = v != 0 ? 1 : 0;
+        else if (k == "barerelease") a.bareRelease = v != 0 ? 1 : 0;   // (RELEASE: SWING)
         else if (k == "ctlup") a.ctlUp = std::max(-kCtlPosMax, std::min(kCtlPosMax, (int)v));
         else if (k == "ctlfwd") a.ctlFwd = std::max(-kCtlPosMax, std::min(kCtlPosMax, (int)v));
         else if (k == "ctlout") a.ctlOut = std::max(-kCtlPosMax, std::min(kCtlPosMax, (int)v));
@@ -16489,7 +18309,9 @@ static void startUp(App& a) {
     loadAvatar(a);
     loadStatsKey(a);
     a.game.tun.advanced = true;   // the default rules (owner: Advanced is the most played); settings.cfg advanced= wins
+    a.usUnits = defaultUsUnits(a);   // (UNITS: by the region until chosen; settings.cfg units= wins)
     loadSettings(a);
+    loadEffort(a);   // (EFFORT, 0.3.29: MY STATS > EFFORT)
     if (!a.gfxMsaaChosen) a.gfxMsaa = defaultMsaa();   // (SMOOTH EDGES: the headset's default until set)
     // (SIMPLE SETUP, 0.3.26: a settings.cfg from before it, with rules that are none of their room's presets: someone
     // who plays their own settings, so their room's page opens CUSTOM, as they know it)
@@ -16566,8 +18388,10 @@ static void startUp(App& a) {
 static void shutDown(App& a) {
     a.net.shutdown();
     a.audio.shutdown();
-    for (int h = 0; h < 2; ++h)   // (THE LIVE HAND)
+    for (int h = 0; h < 2; ++h) {   // (THE LIVE HAND, BARE HANDS)
         if (a.handTracker[h] != XR_NULL_HANDLE) { a.xrDestroyHandTrackerEXT_(a.handTracker[h]); a.handTracker[h] = XR_NULL_HANDLE; }
+        if (a.bareTracker[h] != XR_NULL_HANDLE) { a.xrDestroyHandTrackerEXT_(a.bareTracker[h]); a.bareTracker[h] = XR_NULL_HANDLE; }
+    }
     if (a.session) xrDestroySession(a.session);
     if (a.instance) xrDestroyInstance(a.instance);
 }
@@ -16633,6 +18457,7 @@ struct ShotView {
     std::string hover;  // --hover LABEL: the option whose label starts so under the pointer, its HOVER TEXT shown
     std::vector<std::string> press;   // --press LABEL (any number): those buttons pressed, in order, before the picture
     std::string buttons;   // --buttons DIGITS: BUTTONS as settings.cfg has them (controls::save)
+    int unitsPick = -1;  // --units standard / metric: UNITS in the picture (-1: as the region starts it)
     int ctlKind = 0;       // --ctlkind K: the controllers in the hands (controls::K_*: 2 Index, 3 Vive, 4 WMR)
     float filmSeconds = 8.f;   // --film S: the tutorial video that far in (--menu traincard)
     std::string scene;  // --scene action: two players mid-rally (store art)
@@ -16687,6 +18512,9 @@ struct ShotView {
                                 // behindFrom, behindAt, clearInCost)
     bool hitboxes = false;   // --hitboxes: the knuckle guards' and shields' hit boxes over them (green, red)
     bool knuckles = false;   // --knuckles: the knuckle glass on every hand, outside a match too
+    int heldBall = -1;       // --heldball H: blue's ball held in hand H (0 left, 1 right)
+    float bareOpen = -1.f;   // --barehands O: blue's hands bare, as the headset gives them, O of the way open (0 as round
+                             // a controller, 1 straight); orange's bare too, its grip open from 0.5 (others' view of one)
     float punchT = -1.f;     // --punch T: blue's ball as punched T s ago (THE PUNCH LANDS: its flash and squash)
     std::string ballFeel;    // --ballfeel ctsw: BALL FEEL (TEST): c CORE SOLID, t GLOW TRUE SIZE, s SPIN VISIBLE, w WEIGHT HEAVY
     float swish[3] = {0, 0, 0};   // --swish X Z TWIST: every skirt swung this much (m, m, rad; a picture has no motion)
@@ -17175,6 +19003,23 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             }
             if (p == 0 && v.trigger >= 0.f)
                 for (int h = 0; h < 2; ++h) in.hand[h].trigger = clampf(v.trigger, 0.f, 1.f);
+            if (v.bareOpen >= 0.f) {   // (--barehands: BARE HANDS)
+                const float o = clampf(v.bareOpen, 0.f, 1.f);
+                for (int h = 0; h < 2; ++h) {
+                    in.hand[h].bare = true;
+                    if (p == 0) {   // (blue's: the owner's hand round the controller, opened o of the way)
+                        Pose J[livehand::kJoints];
+                        for (int j = 0; j < livehand::kJoints; ++j) J[j] = refJoint(h, j);
+                        openHand(J, o);
+                        std::memcpy(a.liveJoint[h], J, sizeof J);
+                        a.liveOk[h] = true;
+                        a.ht[h].tips = handTips(J);
+                        a.shotBare = true;
+                    }
+                    in.hand[h].trigger = in.hand[h].squeeze = (p == 0 ? a.ht[h].tips < kGrabTips : o < 0.5f) ? 1.f : 0.f;
+                }
+                if (p == 0) LOGI("barehands picture: %.2f open: tips %.3f right, %.3f left", o, a.ht[1].tips, a.ht[0].tips);
+            }
             a.viewIn[p] = in;
             a.viewInValid[p] = true;
             g.pl[p].in = in;
@@ -17194,6 +19039,12 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         b1.scale = 1.f;
         b1.pos = g.launcherPoint(1, 1);
         g.pl[1].hands[1].shieldUp = true;
+        if (v.heldBall >= 0) {   // (--heldball: blue holds its ball)
+            b0.state = BallState::Held;
+            b0.heldHand = v.heldBall & 1;
+            b0.scale = 1.f;
+            b0.pos = g.pl[0].in.hand[v.heldBall & 1].grip.transform(g.holdLocal(v.heldBall & 1));   // (in the palm, as held)
+        }
         if (v.scene == "exp") { g.tun.experimental = true; g.tun.expRoom = 0; g.useArena(ARENA_DIAMOND, a.classicCol); }   // the EXPERIMENTAL rooms
         if (v.scene == "expcorners") { g.tun.experimental = true; g.tun.expRoom = 1; g.useArena(ARENA_CORNERS, a.classicCol); }
         if (v.gutter >= 0) { g.tun.gutter = v.gutter; g.useArena(g.arenaKind, a.classicCol); }   // (--gutter: THE GUTTER, 0.3.27)
@@ -17353,15 +19204,16 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             }
     }
     if (v.mockDark >= 0.f) {   // --mockdark K (a mock-up for the owner; not a game setting): the grey parts darker.
-        // Material order as tools/build_open_assets.py writes them (sorted names): environment 1 dais, 14 structure;
-        // floor 2 runway, 3 seam, 4 tile; environment 4 screen, 13 stand edges
+        // Material order as tools/build_open_assets.py writes them (sorted names, after the soft lines and the glow
+        // layers are taken out): environment 2 dais, 6 screen, 14 stand edges, 15 structure (16 in all, 2026-12-06: the
+        // code review found 5, 11, 21, 22, numbers from before the soft lines); floor 2 runway, 3 seam, 4 tile
         auto dim = [&](Model& m, std::initializer_list<int> ids) {   // the colour, and the reflections (metal, gloss)
             for (int i : ids) if (i < (int)m.mats.size()) {
                 for (int k = 0; k < 3; ++k) { m.mats[i].tint[k] *= v.mockDark; m.mats[i].emissive[k] *= v.mockDark; }
                 m.mats[i].emissive[3] *= v.mockDark;
             }
         };
-        dim(a.environment, {1, 4, 13, 14});   // dais, screen block, stand edges, structure
+        dim(a.environment, {2, 6, 14, 15});   // dais, screen, stand edges, structure
         dim(a.floor, {2, 3, 4});              // runway, seams, tiles
     }
     if (!v.opts.empty()) {   // --opts: MATCH OPTIONS
@@ -17687,7 +19539,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         a.xpOpen = v.menu == "xp";
         a.settingsOpen = v.menu == "settings" || v.menu == "voice" || v.menu == "graphics" || v.menu == "controllers" ||
                          v.menu == "muted";
-        if (v.menu == "controllers") { a.ctlPage = true; a.ctlTilt = 10; a.ctlTwist = -5; a.ctlUp = -3; a.ctlOut = 8; }
+        if (v.menu == "controllers") { a.ctlPage = true; a.ctlTilt = 10; a.ctlTwist = -5; a.ctlUp = -3; a.ctlOut = 8;
+                                       a.hasHandTracking = a.hasMixed = true; a.bareHands = 1; }   // (BARE HANDS: as on a Quest 3)
         a.voicePage = v.menu == "voice" || v.menu == "muted";
         if (v.menu == "muted") {   // MUTED PLAYERS with made-up names (eight: two pages)
             a.mutedPage = true;
@@ -17697,7 +19550,15 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         }
         if (!v.buttons.empty() && !controls::load(a.btnMap, v.buttons)) LOGW("--buttons %s not read", v.buttons.c_str());
         a.ctlKind = v.ctlKind;
+        if (v.unitsPick >= 0) a.usUnits = v.unitsPick == 1;
         if (v.menu == "buttons") a.settingsOpen = a.ctlPage = a.btnPage = true;
+        if (v.menu == "hands") {   // (HAND SETTINGS as on a Quest 3, AUTO, FAST and SWING chosen)
+            a.settingsOpen = a.ctlPage = a.handsPage = true;
+            a.hasHandTracking = a.hasMixed = a.hasFastHint = true;
+            a.bareMixed = 2;
+            a.fastHands = 1;
+            a.bareRelease = 1;
+        }
         a.gfxPage = v.menu == "graphics";
         if (a.gfxPage) a.roomFeel = 2;
         if (v.menu == "passthrough") { a.settingsOpen = true; a.ptPage = true; a.hasPassthrough = true; a.ptMode = PT_WINDOW; a.ptFloor = 1.f; }
@@ -17956,6 +19817,25 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             Net::CareerStats& c = a.myCareer;
             c.known = true; c.matches = 24; c.wins = 15; c.throws = 410; c.onTarget = 262; c.hits = 120; c.blocks = 88;
             c.faced = 160; c.catches = 31; c.returnHits = 14; c.topSpeed = 24.8f;
+        }
+        if (v.menu == "effort" || v.menu == "efforttoday" || v.menu == "effortempty") {   // MY STATS > EFFORT, made up: an
+            a.statsOpen = true; a.effortView = true; a.effortSpan = v.menu == "efforttoday" ? 1 : 0;   // 8-minute match
+            a.effort.clearAll();                                                                       // (effortempty:
+            if (v.menu != "effortempty") {                                                             //  nothing yet)
+                effort::Totals& s = a.effort.last;
+                const float M = a.effort.massKg();
+                s.seconds = 480; s.kgHours = M * 480.0 / 3600.0; s.kcal = s.kgHours * 4.4; s.activeKcal = s.kcal - s.kgHours;
+                s.armPath[0] = 95; s.armPath[1] = 160; s.armWork = 4200; s.moved = 64;
+                const double reg[effort::kRegions] = {4000, 9500, 9000, 6000, 5000, 6500, 30000};
+                for (int r = 0; r < effort::kRegions; ++r) s.region[r] = reg[r];
+                s.fastestHand = 11.2f; s.bestThrowW = 640; s.bestThrowJ = 72; s.deepestDuck = 0.46f;
+                s.throws = 38; s.ducks = 14; s.dodges = 21; s.matches = 1;
+                a.effort.today = s;
+                a.effort.today.add(s);
+                a.effort.today.add(s);
+                a.effort.today.matches = 3;
+                a.effort.all = a.effort.today;
+            }
         }
         if (v.menu == "bug") { a.bugOpen = true; a.bugCat = 1; a.bugNote = "BALL WENT THROUGH THE WALL"; }
         if (v.menu == "update") a.updateOpen = true;   // UPDATE NOW's page (as this copy would update)
@@ -18617,7 +20497,7 @@ static void desktopFullscreen(App& a, bool on) {
 enum { DC_VIEW = 100, DC_AUTO = 110, DC_FREE, DC_NEXT, DC_HUB, DC_FULL, DC_HELP, DC_PANEL, DC_LAYER, DC_LAYERBACK, DC_KEYCOL, DC_WINSTYLE, DC_MATCHUP,
        DC_MYSAVE, DC_MYHOLD, DC_MYTRANS, DC_MYTRIG, DC_MYCLEAR, DC_DISCORD, DC_SELFIE, DC_SELFIECORNER, DC_SELFIESIZE,
        DC_SELFIESHAPE, DC_SELFIECAM, DC_UPDATE, DC_GLASS, DC_AUTOLIST, DC_AUTOHOLD, DC_AUTOUP, DC_AUTODOWN, DC_SCORE, DC_MYGO = 140, DC_MYSET = 150,
-       DC_GFX = 170, DC_VIEWX = 200, DC_PIP = 240 };   // (DC_MYGO / DC_MYSET + n: camera n; DC_GFX + n: GRAPHICS' switch n;
+       DC_GFX = 170, DC_VIEWX = 200, DC_PIP = 240, DC_UNITS = 250 };   // (DC_MYGO / DC_MYSET + n: camera n; DC_GFX + n: GRAPHICS' switch n;
                                           //  DC_VIEWX + n: follow view 10 + n)
 static int dcViewCmd(int v) { return v <= 9 ? DC_VIEW + v : DC_VIEWX + v - kDcFollow0; }
 static int dcCmdView(int cmd) {   // the view a command shows (-1: not a view)
@@ -18671,6 +20551,7 @@ static LRESULT CALLBACK dcPanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // a small window beside the spectator, never part of the captured picture (owner, 2026-11-02: one long list was too busy;
 // what a streamer needs mid-stream always in view): LIVE at the top, then the tabs (SETUP, AUTO, HELP), then what is on screen
+static void keepCrashFilter();   // (before main: the crash filter put back once everything has loaded)
 static void desktopPanel(App& a) {
     INITCOMMONCONTROLSEX icc{sizeof icc, ICC_TAB_CLASSES};
     InitCommonControlsEx(&icc);
@@ -18754,7 +20635,10 @@ static void desktopPanel(App& a) {
     button(L"R  Win screen", 0, 2, y, DC_WINSTYLE); button(L"M  VS screen", 1, 2, y, DC_MATCHUP); y += B + 6;
     button(L"F2  Help in picture", 0, 2, y, DC_HELP); button(L"Discord status on / off", 1, 2, y, DC_DISCORD); y += B + 6;
     button(L"Arena glass: normal / faint / fainter", 0, 1, y, DC_GLASS); y += B + 6;
-    button(L"O  Scoreboard: banner / corner / jumbotron", 0, 1, y, DC_SCORE); y += B + 10;
+    button(L"O  Scoreboard: banner / corner / jumbotron", 0, 1, y, DC_SCORE); y += B + 6;
+    // (UNITS for the picture's speeds, distances and rules: MY STATS has it in the headset, the spectator had none,
+    // only the Windows region's choice: the code review, 2026-12-06)
+    button(L"Units: metric / standard (MPH, feet, inches)", 0, 1, y, DC_UNITS); y += B + 10;
     heading(L"Updates", y); y += 22;
     button(L"Update now / restart to update", 0, 1, y, DC_UPDATE); y += B + 6;
     int pageEnd = y;
@@ -19060,6 +20944,12 @@ static Pose desktopControls(App& a, double t, float dt) {
         a.net.noticeLocal((std::string("PLAYER CAMS: ") + kDcPipName[a.dcPip]).c_str());
         LOGI("desktop: player cams %s", kDcPipName[a.dcPip]);
     }
+    if (cmd == DC_UNITS) {   // UNITS: METRIC or STANDARD, as MY STATS sets it; saved on this PC
+        a.usUnits = !a.usUnits;
+        saveSettings(a);
+        a.net.noticeLocal(a.usUnits ? "UNITS: STANDARD" : "UNITS: METRIC");
+        LOGI("units: %s (the spectator's controls)", a.usUnits ? "standard" : "metric");
+    }
     if (cmd == DC_SCORE) {   // SCOREBOARD: BANNER, CORNER, JUMBOTRON, round again; saved on this PC
         a.dcScore = (a.dcScore + 1) % 3;
         saveSettings(a);
@@ -19333,7 +21223,7 @@ static void desktopHud(App& a, const Pose& eye, float ty, float tx) {
                 snprintf(buf, sizeof buf, "%d  -  %d", g.teamScore(0), g.teamScore(1));
                 stxt(buf, 0, 0.90f, 0.08f, white);
             }
-            stxt(rulesLine(g.tun) + "  -  " + clockLine(g), 0, 0.765f, 0.03f, grey);
+            stxt(rulesLine(g.tun, a.usUnits) + "  -  " + clockLine(g), 0, 0.765f, 0.03f, grey);
             }
             if (g.match == MatchState::MatchSummary && g.matchWinner >= 0) {   // the winner (FREE-FOR-ALL) or the winning team
                 const int wt = g.matchWinner;
@@ -19353,7 +21243,7 @@ static void desktopHud(App& a, const Pose& eye, float ty, float tx) {
         stxt(who(1), 0.30f, 0.90f, 0.06f, orange);
         snprintf(buf, sizeof buf, "%d  -  %d", g.pl[0].score, g.pl[1].score);
         stxt(buf, 0, 0.90f, 0.08f, white);
-        const std::string clk = clockLine(g), rl = rulesLine(g.tun);
+        const std::string clk = clockLine(g), rl = rulesLine(g.tun, a.usUnits);
         if (g.tun.advanced) snprintf(buf, sizeof buf, "%s  -  ROUND %d  (%d - %d)%s%s", rl.c_str(), std::max(1, g.round), g.pl[0].roundWins,
                                      g.pl[1].roundWins, clk.empty() ? "" : "  -  ", clk.c_str());
         else snprintf(buf, sizeof buf, "%s  -  %s", rl.c_str(), clk.c_str());
@@ -19846,6 +21736,7 @@ static int desktopMain(App& a, bool asked) {
     desktopPanel(a);
     a.dcHintUntil = nowSeconds() + 8.0;
     if (a.selfieOn) { webcam::setRound(a.selfieRound); webcam::start(a.selfieCam); }   // (left on last time)
+    keepCrashFilter();
     while (!a.quit) {
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
@@ -19871,7 +21762,562 @@ static int desktopMain(App& a, bool asked) {
     return 0;
 }
 
+// (--barecheck: BARE HANDS' grip against the controller frame the drawing puts round it (ctlInHand), both hands, both
+// tool frames, the standard angle: prints the worst difference and fails over a tenth of a millimetre)
+static int bareCheck(App& a) {
+    float worst = 0;
+    for (int tf = 0; tf < 2; ++tf) {
+        a.toolFrame = tf;
+        for (int h = 0; h < 2; ++h)
+            for (int k = 0; k < 24; ++k) {
+                const Vec3 ax = normalize(Vec3{std::sin(1.3f * k), std::cos(2.1f * k), 0.5f});
+                const Pose G{Quat::axisAngle(ax, 0.7f * k), {0.1f * k, 1.2f, -0.3f}};
+                Mat4 mirror = Mat4::identity();
+                if (h == 0) mirror.m[0] = -1;
+                const Mat4 at = Mat4::fromPose(bareGrip(a, h, G)) * mirror * ctlInHand(a, h), want = Mat4::fromPose(G);
+                for (int i = 0; i < 16; ++i) worst = std::max(worst, std::fabs(at.m[i] - want.m[i]));
+            }
+    }
+    a.toolFrame = 1;
+    std::printf("bare hands: the grip against the controller frame drawn round it: worst %.7f\n", worst);
+    return worst < 1e-4f ? 0 : 1;
+}
+
+// (--releasecheck: RELEASE, FINGERS against SWING, on made-up throws at 90 Hz shaped like MOJO's (THE THROW LOG,
+// 2026-12-05: an 8 m/s swing, the fist 0.30 open, the fingers 0.58 open at the swing's fastest and past 0.90 about 55 ms
+// on), with a little shake (2 mm, 0.04 open) on every frame: when each lets go against the swing's fastest, the hand's
+// speed then, and what the game measures (the hand's speed averaged over the 0.15 s before: Game::handVelocity). Fails
+// if SWING lets go later than FINGERS or measures less, a fist's swing isn't let go near its fastest, a hand still or
+// pushing slowly lets go, or the turning read from the hand's grip misses a steady turn)
+static int releaseCheck(App& a) {
+    struct Case { const char* name; float vmax, tipsHold, tipsOpenAt; };   // (tipsOpenAt: s from the fastest; 9 none)
+    const Case cases[] = {{"a throw, the fingers opening", 8.f, 0.30f, -0.03f}, {"a throw, the fist never read open", 8.f, 0.30f, 9.f},
+                          {"a loose hold opening", 8.f, 0.70f, -0.03f}, {"a hand still, opening", 0.f, 0.30f, 0.f},
+                          {"a slow push with the fist", 2.f, 0.30f, 9.f}};
+    // (two swings: a quick one even either side of its fastest, and a throw's: a longer build-up, a sharper stop)
+    struct Shape { const char* name; float up, down; };
+    const Shape shapes[] = {{"a quick even swing", 0.07f, 0.07f}, {"a throw's swing", 0.12f, 0.04f}};
+    const double dt = 1.0 / 90, t0 = 10.0, tp = t0 + 0.85;   // (closed from t0, the swing's fastest at tp)
+    const Vec3 fwd{0, 0, -1};
+    int fails = 0;
+    struct Out { bool let = false; double at = 0; float vRel = 0, measure = 0; std::string why; };
+    for (const Shape& sh : shapes)
+    for (const Case& c : cases) {
+        Out out[2];
+        for (int mode = 0; mode < 2; ++mode) {
+            a.bareRelease = mode;
+            a.ht[1] = App::HandTrack{};
+            uint32_t rng = 12345u;
+            auto noise = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (float)(rng % 2001) / 1000.f - 1.f; };
+            std::vector<double> ts;
+            std::vector<Vec3> ps;
+            Vec3 p{0.2f, 1.1f, -0.3f};
+            float last = 0;
+            for (double t = t0; t < t0 + 1.6; t += dt) {
+                const double u = (t - tp) / (t < tp ? sh.up : sh.down);
+                p.z -= c.vmax * (float)(std::exp(-u * u) * dt);   // (forward: the swing's speed a bell round tp)
+                const float open = c.tipsOpenAt > 5.f ? 0.f : clampf((float)((t - (tp + c.tipsOpenAt)) / 0.10), 0.f, 1.f);
+                const float tips = c.tipsHold + (1.05f - c.tipsHold) * open + 0.04f * noise();
+                HandInput hi{};
+                hi.tracked = true;
+                hi.grip = Pose{Quat{}, p + Vec3{0.002f * noise(), 0.002f * noise(), 0.002f * noise()}};
+                const float closed = bareGripStep(a.ht[1], tips, t);
+                hi.trigger = hi.squeeze = closed;
+                const HandInput o = handTracked(a, 1, hi, fwd, t, true);
+                ts.push_back(t);
+                ps.push_back(hi.grip.p);
+                const int n = (int)ps.size();
+                if (!out[mode].let && n > 1 && o.trigger < 0.35f && last >= 0.35f) {
+                    Out& r = out[mode];
+                    r.let = true;
+                    r.at = t - tp;
+                    r.why = a.ht[1].why[0] ? a.ht[1].why : "opened";
+                    r.vRel = length(ps[n - 1] - ps[std::max(0, n - 4)]) / (float)(ts[n - 1] - ts[std::max(0, n - 4)]);
+                    // (the game's measure, as Game::handVelocity takes it: SWING's hand over swingThrowWindow)
+                    const double win = mode ? a.game.tun.swingThrowWindow : a.game.tun.throwVelocityWindow;
+                    int k = n - 1;
+                    while (k > 0 && ts[n - 1] - ts[k] < win) --k;
+                    r.measure = length(ps[n - 1] - ps[k]) / (float)(ts[n - 1] - ts[k]);
+                }
+                last = o.trigger;
+            }
+            const Out& r = out[mode];
+            if (r.let)
+                std::printf("release check: %s, %s, %s: let go %+.0f ms from the swing's fastest (%s), the hand at %.1f m/s, "
+                            "the game's measure %.1f m/s\n", sh.name, c.name, mode ? "SWING" : "FINGERS", r.at * 1000.0,
+                            r.why.c_str(), r.vRel, r.measure);
+            else
+                std::printf("release check: %s, %s, %s: never let go\n", sh.name, c.name, mode ? "SWING" : "FINGERS");
+        }
+        const Out &F = out[0], &S = out[1];
+        bool ok = true;
+        if (c.vmax < 4.f) {   // (still: the fingers opening let go, the same in both; a slow push: neither)
+            ok = c.vmax == 0.f ? F.let && S.let && std::fabs(F.at - S.at) < 1e-6 : !F.let && !S.let;
+        } else {   // (a swing: SWING no later, and measured no slower, its window being its own)
+            ok = F.let && S.let && S.at <= F.at + 1e-6 && S.measure >= F.measure && S.at > -0.03;
+            if (c.tipsOpenAt > 5.f) ok = ok && S.at < F.at - 0.02 && S.at < 0.08;   // (a fist: as it slows)
+            else if (c.tipsHold < 0.5f) ok = ok && S.at < 0.04;   // (the fingers opening: as they start to; a loose
+                                                                  // hold opens as ever, at kOpenTips)
+        }
+        if (!ok) { std::printf("release check: %s, %s: FAILED\n", sh.name, c.name); ++fails; }
+    }
+    // the turning read from the grip, on either RELEASE: a steady turn round an axis, against what it is
+    for (int mode = 0; mode < 2; ++mode)
+    for (const Vec3 ax : {Vec3{0, 1, 0}, normalize(Vec3{1, 1, 0}), normalize(Vec3{-0.3f, 0.2f, 0.9f})}) {
+        a.bareRelease = mode;
+        a.ht[1] = App::HandTrack{};
+        const float w = 20.f;
+        HandInput o{};
+        for (double t = t0; t < t0 + 0.2; t += dt) {
+            HandInput hi{};
+            hi.tracked = true;
+            hi.grip = Pose{Quat::axisAngle(ax, w * (float)(t - t0)) * Quat::axisAngle({1, 0, 0}, 0.4f), {0.2f, 1.1f, -0.3f}};
+            hi.angVel = Vec3{300.f, 0, 0};   // (the palm's own turning as the cameras read it: replaced on either)
+            bareGripStep(a.ht[1], 0.3f, t);
+            hi.trigger = 1.f;
+            o = handTracked(a, 1, hi, fwd, t, true);
+        }
+        const float miss = length(o.angVel - ax * w);
+        std::printf("release check: %s, a steady turn of %.0f rad/s: read %.2f rad/s, %.3f off\n", mode ? "SWING" : "FINGERS", w,
+                    length(o.angVel), miss);
+        if (miss > 0.5f) { std::printf("release check: the turning: FAILED\n"); ++fails; }
+    }
+    // a hand lost in the wind-up with the ball (behind the head), back in view 40 cm on, swinging forward at 6 m/s with
+    // its fingers already opening: held two frames as ever (the game measures its own motion, not the jump), then SWING
+    // goes once it has a speed of its own; FINGERS once the fingers read open
+    for (int mode = 0; mode < 2; ++mode) {
+        a.bareRelease = mode;
+        a.ht[1] = App::HandTrack{};
+        Vec3 p{0.2f, 1.1f, -0.3f};
+        float last = 0;
+        int back = -1, letAt = -1;
+        for (double t = t0; t < t0 + 1.2 && letAt < 0; t += dt) {
+            const double since = t - t0;
+            HandInput o{};
+            if (since > 0.5 && since < 0.65) {   // (out of view, drifting back)
+                o = handLost(a, 1, fwd, t);
+            } else {
+                const bool returned = since >= 0.65;
+                if (returned && back < 0) { back = 0; p.z -= 0.4f; }
+                if (returned) p.z -= (float)(6.0 * dt);
+                const float tips = returned ? std::min(1.05f, 0.75f + 0.02f * (float)back) : 0.30f;
+                HandInput hi{};
+                hi.tracked = true;
+                hi.grip = Pose{Quat{}, p};
+                hi.trigger = hi.squeeze = bareGripStep(a.ht[1], tips, t);
+                o = handTracked(a, 1, hi, fwd, t, true);
+                if (returned && o.trigger < 0.35f && last >= 0.35f) letAt = back;
+                if (returned) ++back;
+            }
+            last = o.trigger;
+        }
+        std::printf("release check: back in view mid-swing, %s: let go %d frames after it came back (%s)\n",
+                    mode ? "SWING" : "FINGERS", letAt, a.ht[1].why[0] ? a.ht[1].why : "opened");
+        if (letAt < 2) { std::printf("release check: back in view: FAILED\n"); ++fails; }
+    }
+    a.bareRelease = 0;
+    a.ht[1] = App::HandTrack{};
+    // POINT TO TALK: her own left hand round MOJO's controller (refJoint), fingers opened straight out along their
+    // metacarpals as openHand opens them, or the whole hand opened part of the way; which finger reads out
+    {
+        auto openChain = [](Pose J[], int first, int last) {   // (as openHand all the way: each joint turned as the one before)
+            Pose src[livehand::kJoints];
+            std::memcpy(src, J, sizeof src);
+            for (int j = first; j <= last; ++j)
+                J[j] = {J[j - 1].q, J[j - 1].p + J[j - 1].q.rotate(src[j - 1].q.conj().rotate(src[j].p - src[j - 1].p))};
+        };
+        struct PoseCase { const char* name; std::vector<int> fingers; bool thumb; float open; int expect; };
+        const PoseCase poses[] = {
+            {"her hand round the controller", {}, false, 0.f, -1}, {"the index finger out", {0}, false, 0.f, 0},
+            {"the middle finger out", {1}, false, 0.f, 1}, {"the little finger out", {3}, false, 0.f, 3},
+            {"a phone: the thumb and the little finger out", {3}, true, 0.f, 3}, {"the thumb out alone", {}, true, 0.f, -1},
+            {"two fingers out (index and middle)", {0, 1}, false, 0.f, -1}, {"the index and the little finger out", {0, 3}, false, 0.f, -1},
+            {"an open hand", {0, 1, 2, 3}, true, 0.f, -1}, {"the hand half open", {}, false, 0.5f, -1},
+        };
+        for (const PoseCase& c : poses) {
+            Pose J[livehand::kJoints];
+            for (int j = 0; j < livehand::kJoints; ++j) J[j] = refJoint(0, j);
+            if (c.open > 0.f) openHand(J, c.open);
+            for (int f : c.fingers) openChain(J, XR_HAND_JOINT_INDEX_PROXIMAL_EXT + 5 * f, XR_HAND_JOINT_INDEX_TIP_EXT + 5 * f);
+            if (c.thumb) openChain(J, XR_HAND_JOINT_THUMB_PROXIMAL_EXT, XR_HAND_JOINT_THUMB_TIP_EXT);
+            const TalkPose p = talkPose(J, false);
+            std::printf("release check: point to talk, %s: %s (the %s finger %.2f straight, the other three %.2f at most)\n", c.name,
+                        p.finger >= 0 ? kFingerName[p.finger] : "none", kFingerName[p.best], p.straight, p.others);
+            if (p.finger != c.expect) { std::printf("release check: point to talk: FAILED\n"); ++fails; }
+        }
+        // the mic: a finger out from 0 (opens at 0.4 s); a frame or two missed in the wait; closed after 1 s (still open
+        // 0.3 s on); the phone to the ear, gone from view at 0.2 s (open at 0.4 s, until 10 s unseen); gone from view
+        // away from the head; VOICE not PUSH TO TALK
+        struct Run { const char* name; bool allowed, byHead; double gapFrom, gapTo, outUntil, seenUntil; double onAt[2], offAt[2]; };
+        const Run runs[] = {
+            {"a finger out", true, false, -1, -1, 1e9, 1e9, {0.39, 0.42}, {-1, -1}},
+            {"a finger out, two frames missed in the wait", true, false, 0.2, 0.222, 1e9, 1e9, {0.39, 0.42}, {-1, -1}},
+            {"a finger out 1 s", true, false, -1, -1, 1.0, 1e9, {0.39, 0.42}, {1.29, 1.33}},
+            {"the phone to the ear, out of view at 0.2 s", true, true, -1, -1, 1e9, 0.2, {0.39, 0.42}, {10.46, 10.52}},
+            {"a finger out, out of view at 0.2 s away from the head", true, false, -1, -1, 1e9, 0.2, {-1, -1}, {-1, -1}},
+            {"a finger out, VOICE not PUSH TO TALK", false, false, -1, -1, 1e9, 1e9, {-1, -1}, {-1, -1}},
+        };
+        TalkPose outP;
+        outP.finger = 0; outP.straight = 0.97f; outP.others = 0.45f;
+        for (const Run& r : runs) {
+            a.pointTalk = false; a.pointSince = -1; a.pointLast = -1e9; a.pointSeenAt = -1e9; a.pointSeenOut = false;
+            double onAt = -1, offAt = -1;
+            for (double s = 0; s < 12.0; s += dt) {
+                const bool seen = s < r.seenUntil;
+                const bool fingerOut = s < r.outUntil && !(s >= r.gapFrom && s < r.gapTo);
+                pointToTalk(a, r.allowed, seen, fingerOut ? outP : TalkPose{}, r.byHead, false, t0 + s);
+                if (a.pointTalk && onAt < 0) onAt = s;
+                if (!a.pointTalk && onAt >= 0 && offAt < 0) offAt = s;
+            }
+            std::printf("release check: point to talk, %s: on %s, off %s\n", r.name,
+                        onAt < 0 ? "never" : (std::to_string((int)std::lround(onAt * 1000)) + " ms").c_str(),
+                        offAt < 0 ? "never" : (std::to_string((int)std::lround(offAt * 1000)) + " ms").c_str());
+            const bool onOk = r.onAt[0] < 0 ? onAt < 0 : onAt >= r.onAt[0] && onAt <= r.onAt[1];
+            const bool offOk = r.offAt[0] < 0 ? offAt < 0 : offAt >= r.offAt[0] && offAt <= r.offAt[1];
+            if (!onOk || !offOk) { std::printf("release check: point to talk's timing: FAILED\n"); ++fails; }
+        }
+        a.pointTalk = false; a.pointSince = -1; a.pointLast = -1e9; a.pointSeenAt = -1e9; a.pointSeenOut = false;
+    }
+    // THE CONTROLLER IN YOUR HAND through the headset's switching (steadyControllers): MOJO's 18:19:40 frames (a still
+    // right controller holding the ball, HAND + CONTROLLER switched: 4 m away with its trigger let go, then unseen and
+    // 7 m away, then back), against a quick real let-go, a fast swing, a recenter and a let-go during a switch
+    {
+        const Vec3 P{0.3f, 1.2f, -0.2f};
+        auto still = [&](float trig) { HandInput h; h.tracked = true; h.grip = Pose{Quat{}, P}; h.trigger = trig; return h; };
+        // (drop: the readings after frame drop come two display periods late, two frames dropped there)
+        auto run = [&](auto frameAt, double switchAt, std::vector<HandInput>& out, int drop = 1 << 30) {
+            a.steady[0] = a.steady[1] = App::Steady{};
+            a.inputSwitchAt = switchAt;
+            out.clear();
+            for (int k = 0; k < 180; ++k) {
+                PlayerInput in{};
+                in.hand[1] = frameAt(k);
+                steadyControllers(a, in, t0 + k * dt, t0 + k * dt + (k > drop ? 2 * dt : 0.0));
+                out.push_back(in.hand[1]);
+            }
+        };
+        std::vector<HandInput> o;
+        auto report = [&](const char* name, bool ok) {
+            std::printf("release check: steady controllers, %s: %s\n", name, ok ? "as expected" : "FAILED");
+            if (!ok) ++fails;
+        };
+        run([&](int k) {   // (the switch as frame 90 comes)
+            HandInput h = still(k == 90 || k == 91 ? 0.f : 0.72f);
+            if (k == 90) h.grip.p = P + Vec3{-2.34f, 2.64f, 1.46f};
+            if (k == 91) { h.tracked = false; h.grip.p = P + Vec3{4.38f, 1.22f, 1.53f}; }
+            return h;
+        }, t0 + 90 * dt - 1e-4, o);
+        float minTrig = 1, moved = 0;
+        for (const HandInput& h : o) { minTrig = std::min(minTrig, h.trigger); moved = std::max(moved, length(h.grip.p - P)); }
+        report("MOJO's frames as HAND + CONTROLLER switched (the ball kept, the hand where it was)", minTrig > 0.7f && moved < 1e-4f);
+        run([&](int k) { return still(k < 90 ? 0.72f : 0.f); }, -100, o);
+        report("a quick real let-go, all at once (let go)", o[90].trigger == 0.f);
+        run([&](int k) { HandInput h = still(0.72f); h.grip.p = P + Vec3{0, 0, -15.f * (float)(k * dt)}; return h; }, -100, o);
+        bool same = true;
+        for (int k = 0; k < 180; ++k) same = same && length(o[k].grip.p - (P + Vec3{0, 0, -15.f * (float)(k * dt)})) < 1e-4f;
+        report("a 15 m/s swing (never held)", same);
+        run([&](int k) { HandInput h = still(0.72f); if (k >= 90) h.grip.p = P + Vec3{1.f, 0, 0}; return h; }, -100, o);
+        report("a recenter, the hand 1 m on (held a moment, then taken)",
+               length(o[95].grip.p - P) < 1e-4f && length(o[120].grip.p - (P + Vec3{1.f, 0, 0})) < 1e-4f);
+        run([&](int k) { return still(k < 90 ? 0.72f : k == 90 ? 0.30f : 0.05f); }, t0 + 89 * dt, o);
+        report("a let-go over two frames as HAND + CONTROLLER switches (let go)", o[90].trigger == 0.30f && o[91].trigger == 0.05f);
+        // (the code review, 2026-12-05: a finger flicked off the trigger as AUTO switches, the controller steady: let go
+        // at once; and two frames dropped at a hard throw's fastest, 16 m/s: 0.53 m between two readings, never held)
+        run([&](int k) { return still(k < 90 ? 0.72f : 0.f); }, t0 + 89 * dt, o);
+        report("a let-go all at once as HAND + CONTROLLER switches, the controller steady (let go)", o[90].trigger == 0.f);
+        auto swingAt = [&](int k) { return P + Vec3{0, 0, -16.f * (float)((k + (k > 90 ? 2 : 0)) * dt)}; };
+        run([&](int k) { HandInput h = still(k < 96 ? 0.72f : 0.f); h.grip.p = swingAt(k); return h; }, -100, o, 90);
+        bool onTime = o[96].trigger == 0.f;
+        for (int k = 0; k < 180; ++k) onTime = onTime && length(o[k].grip.p - swingAt(k)) < 1e-4f;
+        report("a 16 m/s throw over two dropped frames (never held, let go on time)", onTime);
+        a.steady[0] = a.steady[1] = App::Steady{};
+        a.inputSwitchAt = -10;
+    }
+    // HAND + CONTROLLER: AUTO (autoMixed) and KEEP THE CONTROLLER (keepController), against MOJO's evening of 12-06 (the
+    // left controller missing a second or two again and again; in 2 s late at a start) and astrobleem's match of 12-05
+    // (a held right controller called a bare hand for a second round a throw)
+    {
+        const bool hadMixed = a.hasMixed, hadOn = a.mixedOn;
+        const int hadSetting = a.bareMixed;
+        const XrSessionState hadState = a.state;
+        const XrPath hadSimple = a.simplePath, hadIx = a.handIxPath, hadProf0 = a.handProfile[0], hadProf1 = a.handProfile[1];
+        a.hasMixed = true;
+        a.bareMixed = 2;
+        a.simplePath = 9001;
+        a.handIxPath = 9002;
+        const XrPath touch = 9003;
+        auto report = [&](const char* name, bool ok) {
+            std::printf("release check: hand + controller, %s: %s\n", name, ok ? "as expected" : "FAILED");
+            if (!ok) ++fails;
+        };
+        // (prof(hand, s, on): what the headset says the hand holds s seconds into the session, AUTO on or not: 0
+        // nothing, 1 its controller, 2 a bare hand; when AUTO turned on and off, -1 never)
+        double menuFrom = -1, menuTo = -1;   // (the headset's own menu has the game's focus meanwhile)
+        auto autoRun = [&](auto prof, double len, double& onAt, double& offAt) {
+            a.mixedNeed = false;
+            a.mixedSince = a.mixedFrom = a.oneSince = -1;
+            a.ctlAt[0] = a.ctlAt[1] = -1;
+            a.ctlKeep[0] = a.ctlKeep[1] = App::CtlKeep{};
+            onAt = offAt = -1;
+            for (int k = 0; k * dt < len; ++k) {
+                const double s = k * dt;
+                a.state = s >= menuFrom && s < menuTo ? XR_SESSION_STATE_VISIBLE : XR_SESSION_STATE_FOCUSED;
+                for (int h = 0; h < 2; ++h) {
+                    const int p = prof(h, s, a.mixedNeed);
+                    a.handProfile[h] = p == 1 ? touch : p == 2 ? a.handIxPath : XR_NULL_PATH;
+                }
+                const bool was = a.mixedNeed;
+                autoMixed(a, t0 + s);
+                if (!was && a.mixedNeed && onAt < 0) onAt = s;
+                if (was && !a.mixedNeed && offAt < 0) offAt = s;
+            }
+        };
+        double on, off;
+        autoRun([](int h, double s, bool) { return h == 1 || std::fmod(s, 5.0) >= 2.0 ? 1 : 0; }, 60, on, off);
+        report("auto: the left controller missing 2 s in every 5 for a minute (never on)", on < 0);
+        autoRun([](int h, double s, bool) { return h == 1 || s >= 2.5 ? 1 : 0; }, 30, on, off);
+        report("auto: the left controller in 2.5 s after the start (never on)", on < 0);
+        autoRun([](int h, double s, bool) { return h == 1 || s < 10 || s >= 13 ? 1 : 0; }, 30, on, off);
+        report("auto: the left controller missing 3 s in play, MOJO's longest (never on)", on < 0);
+        autoRun([](int h, double s, bool m) { return h == 1 || s < 10 ? 1 : m ? 2 : 0; }, 30, on, off);
+        report("auto: the left controller gone for good at 10 s (on 4 s after)", on > 13.9 && on < 14.1 && off < 0);
+        autoRun([](int h, double s, bool m) { return h == 1 || s < 10 || s >= 20 ? 1 : m ? 2 : 0; }, 60, on, off);
+        report("auto: on, then the left controller back at 20 s (stays on)", on > 13.9 && on < 14.1 && off < 0);
+        autoRun([](int h, double s, bool m) { return (h == 1 ? s < 25 : s < 10) ? 1 : m ? 2 : 0; }, 40, on, off);
+        report("auto: on, then the right controller put down too at 25 s (off 5 s after)",
+               on > 13.9 && on < 14.1 && off > 29.9 && off < 30.1);
+        // (from BARE HANDS: both hands bare till the controllers are picked up; a controller lying still reads nothing)
+        autoRun([](int h, double s, bool m) { return s >= (h == 1 ? 10 : 11) ? 1 : s < 10 || m ? 2 : 0; }, 30, on, off);
+        report("auto: bare hands, then the right controller picked up at 10 s and the left at 11 s (never on: the review)",
+               on < 0);
+        autoRun([](int h, double s, bool m) { return h == 1 && s >= 10 ? 1 : s < 10 || m ? 2 : 0; }, 30, on, off);
+        report("auto: bare hands, then only the right controller picked up at 10 s (on 4 s after)",
+               on > 13.9 && on < 14.1 && off < 0);
+        menuFrom = 20;
+        menuTo = 48;
+        autoRun([](int h, double s, bool m) {
+            return h == 1 ? (s >= 20 && s < 48 ? (m ? 2 : 0) : 1) : s < 10 ? 1 : m ? 2 : 0; }, 70, on, off);
+        report("auto: on, then the headset's menu 28 s, both hands called bare in it (stays on: MOJO 12-07 01:27:06)",
+               on > 13.9 && on < 14.1 && off < 0);
+        menuFrom = 10;
+        menuTo = 30;
+        autoRun([](int h, double s, bool m) { return h == 1 || s < 12 ? 1 : m ? 2 : 0; }, 50, on, off);
+        report("auto: the left controller put down in the headset's menu (on 4 s after the game's back)",
+               on > 33.9 && on < 34.1 && off < 0);
+        menuFrom = menuTo = -1;
+        // KEEP THE CONTROLLER: the right controller moving 0.5 m/s and turning 30 deg/s, the hand's grip on it 3 cm off
+        // and 20 degrees round (the headset's view of the hand), its pointer 6 cm ahead and tipped down
+        auto ctlAt = [](double s) {
+            return Pose{Quat::axisAngle({0, 1, 0}, deg2rad(30.f * (float)s)), Vec3{0.2f + 0.5f * (float)s, 1.1f, -0.3f}};
+        };
+        const Pose handOff{Quat::axisAngle({1, 0, 0}, deg2rad(20.f)), Vec3{0.01f, -0.03f, 0.02f}};
+        const Pose aimOff{Quat::axisAngle({1, 0, 0}, deg2rad(-35.f)), Vec3{0, 0.01f, -0.06f}};
+        auto on2 = [](const Pose& p, const Pose& o) { return Pose{p.q * o.q, p.p + p.q.rotate(o.p)}; };
+        auto degApart = [](const Quat& p, const Quat& q) {
+            const Quat d = p * q.conj();
+            return rad2deg(2 * std::acos(std::min(1.f, std::fabs(d.w))));
+        };
+        struct Frame { double s; bool bare; HandInput hi; Pose aim; bool keeping; };   // (keeping: after noteControllers)
+        // (the headset calls the hand bare from bareFrom to bareTo; stillFrom: the controller put down there, left still
+        // and its trigger let go)
+        auto keepRun = [&](double bareFrom, double bareTo, double stillFrom, std::vector<Frame>& out) {
+            a.ctlKeep[1] = App::CtlKeep{};
+            out.clear();
+            for (int k = 0; k < 900; ++k) {
+                const double s = k * dt;
+                const bool bareNow = s >= bareFrom && s < bareTo;
+                const Pose c = ctlAt(std::min(s, stillFrom));
+                a.handProfile[1] = bareNow ? a.handIxPath : touch;
+                PlayerInput in{};
+                HandInput& hi = in.hand[1];
+                hi.tracked = true;
+                hi.grip = bareNow ? on2(ctlAt(s), handOff) : c;
+                hi.trigger = bareNow || s >= stillFrom ? 0.f : 0.8f;   // (a bare hand's: its pinch)
+                a.headGrip[1] = hi.grip;
+                a.headGripOk[1] = true;
+                a.aim[1] = bareNow ? Pose{Quat{}, hi.grip.p} : on2(c, aimOff);
+                a.aimValid[1] = true;
+                const bool bare = bareNow && !keepController(a, 1, hi, t0 + s);
+                noteControllers(a, in, t0 + s);
+                out.push_back({s, bare, hi, a.aim[1], a.ctlKeep[1].keeping});
+            }
+        };
+        auto firstBare = [](const std::vector<Frame>& o) { for (const Frame& f : o) if (f.bare) return f.s; return -1.0; };
+        std::vector<Frame> o;
+        a.mixedOn = true;
+        a.mixedAt = -10;
+        keepRun(5.0, 6.0, 1e9, o);
+        bool kept = firstBare(o) < 0, follows = true, trig = true, back = false;
+        for (const Frame& f : o) {
+            if (f.s < 5.0 || f.s >= 6.0) continue;
+            const Pose c = ctlAt(f.s), aimC = on2(c, aimOff);
+            follows = follows && length(f.hi.grip.p - c.p) < 0.01f && degApart(f.hi.grip.q, c.q) < 1.f &&
+                      length(f.aim.p - aimC.p) < 0.01f && degApart(f.aim.q, aimC.q) < 1.f;
+            trig = trig && f.hi.trigger == 0.8f;
+        }
+        for (const Frame& f : o)   // (the hand on its controller again, and kept no more: the review, 12-07)
+            if (f.s >= 6.0 && f.s < 6.0 + dt) back = length(f.hi.grip.p - ctlAt(f.s).p) < 1e-5f && !f.keeping;
+        report("kept: the right controller in use, called bare 1 s round a throw (never bare)", kept);
+        report("kept: ... carried by the hand's moves meanwhile (grip and pointer within 1 cm and 1 degree)", follows);
+        report("kept: ... its trigger as it was (the ball kept)", trig);
+        report("kept: ... its own reading again as it comes back", back);
+        keepRun(5.0, 10.0, 1e9, o);
+        report("kept: called bare 5 s (bare after 3 s)", firstBare(o) > 7.98 && firstBare(o) < 8.03);
+        keepRun(5.0, 10.0, 1.0, o);
+        report("kept: a controller put down and left still at 1 s, the hand called bare at 5 s (bare at once)",
+               firstBare(o) > 4.99 && firstBare(o) < 5.0 + dt);
+        // (the headset: the right hand on its controller, then nothing from goneFrom, its controller again from backAt
+        // (backOff from the controller), bare from bareAt to bareTo; the controller in use, moving and its trigger
+        // pressed, till stillFrom or goneFrom)
+        auto gapRun = [&](double stillFrom, double goneFrom, double backAt, double bareAt, double bareTo, Vec3 backOff,
+                          std::vector<Frame>& out) {
+            a.ctlKeep[1] = App::CtlKeep{};
+            out.clear();
+            for (int k = 0; k < 900; ++k) {
+                const double s = k * dt;
+                const int p = s < goneFrom ? 1 : s < backAt ? 0 : s < bareAt ? 1 : s < bareTo ? 2 : 1;
+                a.handProfile[1] = p == 1 ? touch : p == 2 ? a.handIxPath : XR_NULL_PATH;
+                PlayerInput in{};
+                HandInput& hi = in.hand[1];
+                hi.tracked = p != 0;
+                hi.grip = p == 2 ? on2(ctlAt(s), handOff) : ctlAt(std::min(s, stillFrom));
+                if (p == 1 && s >= backAt) hi.grip.p = hi.grip.p + backOff;
+                hi.trigger = p == 1 && s < std::min(stillFrom, goneFrom) ? 0.8f : 0.f;
+                a.headGrip[1] = hi.grip;
+                a.headGripOk[1] = p != 0;
+                a.aim[1] = on2(hi.grip, aimOff);
+                a.aimValid[1] = p != 0;
+                const bool bare = p == 2 && !keepController(a, 1, hi, t0 + s);
+                noteControllers(a, in, t0 + s);
+                out.push_back({s, bare, hi, a.aim[1], a.ctlKeep[1].keeping});
+            }
+        };
+        gapRun(1.0, 3.0, 9.0, 9.0 + 3 * dt, 1e9, Vec3{0, 0, 1.f}, o);
+        report("kept: put down at 1 s, gone at 3 s, a moment back 1 m off at 9 s as AUTO turns on, then bare (bare at "
+               "once: MOJO 12-07 01:27:03)", firstBare(o) > 9.0 + 2.5 * dt && firstBare(o) < 9.0 + 3.5 * dt);
+        gapRun(1e9, 5.0, 5.5, 5.5 + dt, 6.5, Vec3{}, o);
+        report("kept: in use, gone half a second, back a frame, its trigger let go, then called bare 1 s (never bare)",
+               firstBare(o) < 0);
+        a.mixedOn = false;
+        keepRun(5.0, 10.0, 1e9, o);
+        report("kept: HAND + CONTROLLER off (both put down, the headset on hands: bare at once)",
+               firstBare(o) > 4.99 && firstBare(o) < 5.0 + dt);
+        a.hasMixed = hadMixed;
+        a.mixedOn = hadOn;
+        a.bareMixed = hadSetting;
+        a.state = hadState;
+        a.simplePath = hadSimple;
+        a.handIxPath = hadIx;
+        a.handProfile[0] = hadProf0;
+        a.handProfile[1] = hadProf1;
+        a.mixedNeed = false;
+        a.mixedSince = a.mixedFrom = -1;
+        a.ctlAt[0] = a.ctlAt[1] = -1;
+        a.ctlKeep[0] = a.ctlKeep[1] = App::CtlKeep{};
+        a.aimValid[1] = false;
+        a.headGripOk[1] = false;
+    }
+    // THE START HOLDS STILL (holdHeadThere): the headset's start-up re-centre as on MOJO 12-06 23:41:24 (its new space
+    // turned 26 degrees and 0.24 m on from the old), either way round: the head where it was in the arena (across the
+    // floor and its facing), the floor's height as before
+    {
+        const Pose savedT = a.trackToWorld, savedHold = a.holdPose;
+        auto inv = [](const Pose& p) { return Pose{p.q.conj(), p.q.conj().rotate(-p.p)}; };
+        auto yawOf = [](const Pose& p) { const Vec3 f = p.q.rotate({0, 0, -1}); return std::atan2(-f.x, -f.z); };
+        for (int way = 0; way < 2; ++way) {
+            a.trackToWorld = {Quat::axisAngle({0, 1, 0}, deg2rad(40.f)), Vec3{1.f, 0.02f, -2.f}};
+            const Pose headOld{Quat::axisAngle({0, 1, 0}, deg2rad(-10.f)) * Quat::axisAngle({1, 0, 0}, deg2rad(-8.f)),
+                               Vec3{0.3f, 1.6f, 0.1f}};
+            const Pose before = a.trackToWorld * headOld;
+            const Pose newInOld{Quat::axisAngle({0, 1, 0}, deg2rad(way ? -26.f : 26.f)), Vec3{0.2f, 0, -0.13f}};
+            const Pose headNew = inv(newInOld) * headOld;   // (the same head, in the new space)
+            a.holdPose = before;
+            holdHeadThere(a, headNew);
+            const Pose after = a.trackToWorld * headNew;
+            const float dYaw = rad2deg(std::fabs(std::remainder(yawOf(after) - yawOf(before), 2 * kPi)));
+            const bool ok = std::fabs(after.p.x - before.p.x) < 1e-4f && std::fabs(after.p.z - before.p.z) < 1e-4f &&
+                            std::fabs(after.p.y - before.p.y) < 1e-4f && dYaw < 0.01f && a.trackToWorld.p.y == 0.02f;
+            std::printf("release check: the start holds still, the re-centre turned %s: %s\n", way ? "left" : "right",
+                        ok ? "as expected" : "FAILED");
+            if (!ok) ++fails;
+        }
+        a.trackToWorld = savedT;
+        a.holdPose = savedHold;
+        // (which change is the headset's own start-up re-centre: MOJO 2026-12-07 00:44, the headset's 1.3 s in, then
+        // the owner's Meta button 5.4 s in; and one 1.3 s in after another was already held)
+        const double savedPlaced = a.placedAt;
+        const bool savedHeld = a.startHeld;
+        a.placedAt = 100;
+        a.startHeld = false;
+        const bool own = startUpRecentre(a, 101.3), metaLate = startUpRecentre(a, 105.4);
+        a.startHeld = true;
+        const bool second = startUpRecentre(a, 101.3);
+        const bool okWhich = own && !metaLate && !second;
+        std::printf("release check: the start holds still for the headset's own re-centre only (1.3 s in held; a Meta "
+                    "button recenter 5.4 s in, or after it, re-places you): %s\n", okWhich ? "as expected" : "FAILED");
+        if (!okWhich) ++fails;
+        a.placedAt = savedPlaced;
+        a.startHeld = savedHeld;
+    }
+    {   // THE BUZZES: a GRAB buzz (0.85, 120 ms) isn't cut by the HEAVY hum in the frames after it; the hum, slowing,
+        // follows the swing frame by frame (each weaker one replaces the last: the review, 12-07)
+        const double savedUntil = a.buzzUntil[1];
+        const float savedAmp = a.buzzAmp[1];
+        const bool savedHum = a.buzzHum[1];
+        a.buzzUntil[1] = 100.12; a.buzzAmp[1] = 0.85f; a.buzzHum[1] = false;   // (a GRAB buzz from 100.0 s)
+        const bool grabKept = !buzzTakes(a, 1, 0.3f, true, 100.011) && buzzTakes(a, 1, 0.3f, true, 100.121);
+        a.buzzUntil[1] = 100.025; a.buzzAmp[1] = 0.5f; a.buzzHum[1] = true;    // (a hum from 100.0 s, the swing slowing)
+        const bool humFollows = buzzTakes(a, 1, 0.45f, true, 100.011) && !buzzTakes(a, 1, 0.3f, false, 100.011);
+        const bool okBuzz = grabKept && humFollows;
+        std::printf("release check: the buzzes, a GRAB buzz kept through the HEAVY hum (%s), the hum following a slowing "
+                    "swing frame by frame (%s): %s\n", grabKept ? "yes" : "no", humFollows ? "yes" : "no",
+                    okBuzz ? "as expected" : "FAILED");
+        if (!okBuzz) ++fails;
+        a.buzzUntil[1] = savedUntil;
+        a.buzzAmp[1] = savedAmp;
+        a.buzzHum[1] = savedHum;
+    }
+    std::printf("release check: %s\n", fails ? "FAILED" : "all as expected");
+    return fails ? 1 : 0;
+}
+
+// (the PC spectator vanished twice on 2026-12-05 with no crash report and nothing in the log: a crash now leaves a line
+// in the log first, then Windows reports it as before, and a normal exit says so. Not every crash can: a stack-cookie
+// or fast-fail one (0xC0000409) goes straight to Windows, so a log with no closing line was stopped from outside, or
+// one of those (Windows' own report tells them apart). The lines never wait for the log's lock: the code review,
+// 2026-12-06)
+static LONG WINAPI logCrash(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD* r = e ? e->ExceptionRecord : nullptr;
+    char mod[MAX_PATH] = "?";
+    HMODULE hm = nullptr;
+    uintptr_t off = r ? (uintptr_t)r->ExceptionAddress : 0;
+    if (r && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCSTR)r->ExceptionAddress, &hm) && hm) {
+        GetModuleFileNameA(hm, mod, sizeof mod);
+        off -= (uintptr_t)hm;
+    }
+    const char* base = strrchr(mod, '\\');
+    char line[MAX_PATH + 96];
+    snprintf(line, sizeof line, "crash: exception 0x%08lX at %s+0x%llX", r ? (unsigned long)r->ExceptionCode : 0ul,
+             base ? base + 1 : mod, (unsigned long long)off);
+    logCrashLine(line);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void logBadParam(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    logCrashLine("crash: a C runtime call with an invalid argument");
+    __fastfail(FAST_FAIL_INVALID_ARG);   // (what the runtime does without a handler)
+}
+static void logAbort(int) { logCrashLine("crash: abort"); }
+static void logExit() { LOGI("---- the game closed ----"); }
+// (the OpenXR runtime, Discord or a driver may put their own filter in place as they load: put ours back after them)
+static void keepCrashFilter() { SetUnhandledExceptionFilter(logCrash); }
+
 int main(int argc, char** argv) {
+    SetUnhandledExceptionFilter(logCrash);
+    _set_invalid_parameter_handler(logBadParam);
+    signal(SIGABRT, logAbort);
+    std::set_terminate([] { logCrashLine("crash: an uncaught C++ exception (std::terminate)"); std::abort(); });
+    std::atexit(logExit);
     App a;
     const char* selftestOut = nullptr;
     const char* probeAddr = nullptr;
@@ -19887,6 +22333,8 @@ int main(int argc, char** argv) {
     ShotView view;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--selftest") && i + 1 < argc) selftestOut = argv[++i];
+        else if (!strcmp(argv[i], "--barecheck")) return bareCheck(a);   // (BARE HANDS: the grip's arithmetic)
+        else if (!strcmp(argv[i], "--releasecheck")) return releaseCheck(a);   // (RELEASE: FINGERS against SWING)
         else if (!strcmp(argv[i], "--view") && i + 8 < argc) {   // --view W H x y z yawDeg pitchDeg fovYDeg (store art)
             view.custom = true;
             view.w = atoi(argv[i + 1]); view.h = atoi(argv[i + 2]);
@@ -19907,6 +22355,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--press") && i + 1 < argc) view.press.push_back(argv[++i]);   // (a button by its label)
         else if (!strcmp(argv[i], "--buttons") && i + 1 < argc) view.buttons = argv[++i];
         else if (!strcmp(argv[i], "--ctlkind") && i + 1 < argc) view.ctlKind = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--units") && i + 1 < argc) view.unitsPick = !strcmp(argv[++i], "standard") ? 1 : 0;   // (UNITS)
         else if (!strcmp(argv[i], "--scene") && i + 1 < argc) view.scene = argv[++i];
         else if (!strcmp(argv[i], "--film") && i + 1 < argc) view.filmSeconds = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--lobby")) view.lobby = true;
@@ -19931,6 +22380,9 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--notwist")) view.noTwist = true;
         else if (!strcmp(argv[i], "--hitboxes")) view.hitboxes = true;
         else if (!strcmp(argv[i], "--knuckles")) view.knuckles = true;
+        else if (!strcmp(argv[i], "--barehands") && i + 1 < argc) view.bareOpen = (float)atof(argv[++i]);   // (BARE HANDS)
+        else if (!strcmp(argv[i], "--heldball") && i + 1 < argc) view.heldBall = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--glassfull")) g_glassFull = true;   // (... the knuckle glass not faded, as before)
         else if (!strcmp(argv[i], "--ballfeel") && i + 1 < argc) view.ballFeel = argv[++i];
         else if (!strcmp(argv[i], "--punch") && i + 1 < argc) view.punchT = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--swish") && i + 3 < argc) {
@@ -20105,6 +22557,7 @@ int main(int argc, char** argv) {
     startUp(a);
     setPriority(priorityArg.empty() ? "above" : priorityArg);   // (PC VR play: ABOVE NORMAL)
     bool exitRequested = false;
+    keepCrashFilter();   // (after the OpenXR runtime and Discord have loaded)
     while (!(a.quit && !a.running)) {
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }

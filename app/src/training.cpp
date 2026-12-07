@@ -458,7 +458,7 @@ PlayerInput Thrower::step(const Game& g, int p, const Lesson& L, const std::vect
         if (t > 0.6f && b.state == BallState::Idle) go(1);
         break;
     case 1: {
-        const Vec3 at = b.pos - restQ.rotate(g.tun.launcherOffset);
+        const Vec3 at = b.pos - restQ.rotate(g.holdLocal(1));   // (the palm on it: THE PICKUP, 0.3.29)
         pos = lerp(restR, at, ease(t / 0.6f));
         trig = t >= 0.6f ? 1.f : 0.f;
         caption = t < 0.6f ? "1  REACH FOR YOUR BALL" : "2  PULL THE TRIGGER TO TAKE IT";
