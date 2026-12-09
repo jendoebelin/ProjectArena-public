@@ -1384,8 +1384,7 @@ bool Renderer::init() {
     uCutY_ = glGetUniformLocation(prog_, "uCutY");
     uRoof_ = glGetUniformLocation(prog_, "uRoof");
     for (GLuint& p : postProg_) p = 0;   // (a new context: the passes and their pictures made again when first used)
-    for (int i = 0; i < kBloomLevels; ++i) bloomTex_[i] = bloomFbo_[i] = 0;
-    bloomW_ = bloomH_ = 0;
+    for (auto& b : bloomTargets_) b = BloomTargets{};
     aoTex_[0] = aoTex_[1] = aoFbo_[0] = aoFbo_[1] = 0;
     aoW_ = aoH_ = 0;
     linear_ = nearest_ = 0;
@@ -2660,16 +2659,20 @@ static void postState() {
     glDisable(GL_BLEND);
 }
 
-void Renderer::bloom(GLuint src, int w, int h, GLuint dst, float threshold, float strength, bool overAlpha) {
+void Renderer::bloom(GLuint src, int w, int h, GLuint dst, float threshold, float strength, bool overAlpha, unsigned viewIndex) {
     if (!src || w < 64 || h < 64 || strength <= 0) return;
     const float kScatter = 0.85f;   // (each wider glow's share: the review's sizes were near even)
-    if (w != bloomW_ || h != bloomH_) {
+    // Equal-size views share one pyramid. Different recommended outer/inset sizes keep their targets between frames.
+    unsigned target = 0;
+    while (target < std::min(viewIndex, 3u) && (bloomTargets_[target].w != w || bloomTargets_[target].h != h)) ++target;
+    BloomTargets& b = bloomTargets_[target];
+    if (w != b.w || h != b.h) {
         for (int i = 0; i < kBloomLevels; ++i) {
-            bloomLW_[i] = std::max(1, w >> (2 + i));
-            bloomLH_[i] = std::max(1, h >> (2 + i));
-            makeTarget(bloomTex_[i], bloomFbo_[i], GL_SRGB8_ALPHA8, bloomLW_[i], bloomLH_[i]);
+            b.levelW[i] = std::max(1, w >> (2 + i));
+            b.levelH[i] = std::max(1, h >> (2 + i));
+            makeTarget(b.tex[i], b.fbo[i], GL_SRGB8_ALPHA8, b.levelW[i], b.levelH[i]);
         }
-        bloomW_ = w; bloomH_ = h;
+        b.w = w; b.h = h;
     }
     samplers();
     postState();
@@ -2679,8 +2682,8 @@ void Renderer::bloom(GLuint src, int w, int h, GLuint dst, float threshold, floa
     glUniform1i(glGetUniformLocation(p, "uTex"), 0);
     glUniform2f(glGetUniformLocation(p, "uTexel"), 1.f / w, 1.f / h);
     glUniform1f(glGetUniformLocation(p, "uThreshold"), threshold);
-    glBindFramebuffer(GL_FRAMEBUFFER, bloomFbo_[0]);
-    glViewport(0, 0, bloomLW_[0], bloomLH_[0]);
+    glBindFramebuffer(GL_FRAMEBUFFER, b.fbo[0]);
+    glViewport(0, 0, b.levelW[0], b.levelH[0]);
     glBindTexture(GL_TEXTURE_2D, src);
     glBindSampler(0, linear_);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -2689,10 +2692,10 @@ void Renderer::bloom(GLuint src, int w, int h, GLuint dst, float threshold, floa
     glUniform1i(glGetUniformLocation(p, "uTex"), 0);
     GLint u = glGetUniformLocation(p, "uTexel");
     for (int i = 1; i < kBloomLevels; ++i) {
-        glBindFramebuffer(GL_FRAMEBUFFER, bloomFbo_[i]);
-        glViewport(0, 0, bloomLW_[i], bloomLH_[i]);
-        glUniform2f(u, 1.f / bloomLW_[i - 1], 1.f / bloomLH_[i - 1]);
-        glBindTexture(GL_TEXTURE_2D, bloomTex_[i - 1]);
+        glBindFramebuffer(GL_FRAMEBUFFER, b.fbo[i]);
+        glViewport(0, 0, b.levelW[i], b.levelH[i]);
+        glUniform2f(u, 1.f / b.levelW[i - 1], 1.f / b.levelH[i - 1]);
+        glBindTexture(GL_TEXTURE_2D, b.tex[i - 1]);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     p = postProgram(PP_BLOOM_UP);
@@ -2702,10 +2705,10 @@ void Renderer::bloom(GLuint src, int w, int h, GLuint dst, float threshold, floa
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE);
     for (int i = kBloomLevels - 2; i >= 0; --i) {
-        glBindFramebuffer(GL_FRAMEBUFFER, bloomFbo_[i]);
-        glViewport(0, 0, bloomLW_[i], bloomLH_[i]);
-        glUniform2f(u, 0.5f / bloomLW_[i], 0.5f / bloomLH_[i]);
-        glBindTexture(GL_TEXTURE_2D, bloomTex_[i + 1]);
+        glBindFramebuffer(GL_FRAMEBUFFER, b.fbo[i]);
+        glViewport(0, 0, b.levelW[i], b.levelH[i]);
+        glUniform2f(u, 0.5f / b.levelW[i], 0.5f / b.levelH[i]);
+        glBindTexture(GL_TEXTURE_2D, b.tex[i + 1]);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     float norm = 0, wk = 1;
@@ -2717,7 +2720,7 @@ void Renderer::bloom(GLuint src, int w, int h, GLuint dst, float threshold, floa
     glViewport(0, 0, w, h);
     // (light added, the coverage kept: over passthrough's room or a keyed background only over what is drawn)
     glBlendFuncSeparate(overAlpha ? GL_DST_ALPHA : GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
-    glBindTexture(GL_TEXTURE_2D, bloomTex_[0]);
+    glBindTexture(GL_TEXTURE_2D, b.tex[0]);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);
     glUseProgram(prog_);

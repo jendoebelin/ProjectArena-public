@@ -18,6 +18,18 @@ The release page has a step-by-step `README-Quest.txt` for both ways.
    install-APK icon and pick `ProjectArena-<version>.apk`), or with adb: `adb install -r ProjectArena-<version>.apk`.
 3. In the headset: **Library** → **Unknown Sources** → **Project Arena**.
 
+### Trying quad views on Quest
+
+Open **Settings → Graphics and View → Quad Views (QVFR)**. The default is **Off**, which uses the existing stereo renderer
+and your saved foveation level. Select the button once, then **Quit Game** and relaunch. The button shows **On** when
+the headset is displaying quad views. Select it again and relaunch to return to stereo.
+
+Quad views give each eye a wide view and a sharper central inset that the headset blends into it. If the headset cannot
+start this mode, the game uses stereo and shows **Unavailable**. You can clear a saved request from that same button.
+
+To compare the modes, keep the headset refresh rate and graphics settings the same. Play the same practice drill with
+each mode, watching a ball cross the edge of your view. Compare app GPU frame time and dropped frames during play.
+
 ## PICO (PICO 4, 4 Pro, 4 Ultra)
 
 The PICO version is on the GitHub release and SideQuest as `ProjectArena-<version>-pico.apk`, with a step-by-step

@@ -204,7 +204,7 @@ public:
     // BLOOM: the bright parts of a finished frame (`src`, an sRGB texture w x h) blurred and their light added to
     // `dst` (a framebuffer holding that frame); `overAlpha`: only over what is drawn (passthrough's room, a keyed
     // background). Leaves `dst` bound, the viewport the frame's
-    void bloom(GLuint src, int w, int h, GLuint dst, float threshold, float strength, bool overAlpha);
+    void bloom(GLuint src, int w, int h, GLuint dst, float threshold, float strength, bool overAlpha, unsigned viewIndex = 0);
     // AMBIENT OCCLUSION and VIGNETTE (the PC spectator): `dst` (holding the frame `col`, its depth `depth`) darkened
     // where the depth says it is enclosed (ao: how much, 0 none; px, py the projection's x and y scale) and toward the
     // edges (vignette: how much at the corners). Leaves `dst` bound, the viewport the frame's
@@ -250,9 +250,12 @@ private:
     GLuint postProgram(int k);
     void samplers();
     GLuint postProg_[kPostProgs] = {};
-    GLuint bloomTex_[kBloomLevels] = {}, bloomFbo_[kBloomLevels] = {};
-    int bloomLW_[kBloomLevels] = {}, bloomLH_[kBloomLevels] = {};
-    int bloomW_ = 0, bloomH_ = 0;
+    struct BloomTargets {
+        GLuint tex[kBloomLevels] = {}, fbo[kBloomLevels] = {};
+        int levelW[kBloomLevels] = {}, levelH[kBloomLevels] = {};
+        int w = 0, h = 0;
+    };
+    BloomTargets bloomTargets_[4];
     GLuint aoTex_[2] = {}, aoFbo_[2] = {};
     int aoW_ = 0, aoH_ = 0;
     GLuint linear_ = 0, nearest_ = 0;

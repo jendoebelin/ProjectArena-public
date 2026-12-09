@@ -112,6 +112,7 @@ struct Swap {
     int32_t w = 0, h = 0;
     std::vector<SwapImage> images;
     GLuint depth = 0, fbo = 0;
+    GLuint capTex = 0, capFbo = 0;  // this view of a captured warp transition
     MsBuffers ms;
 };
 
@@ -383,9 +384,10 @@ struct App {
     XrSpace appSpace = XR_NULL_HANDLE;
     XrReferenceSpaceType spaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     XrSpace headSpace = XR_NULL_HANDLE;
-    std::vector<XrViewConfigurationView> viewCfg;
+    XrViewConfigurationType viewType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    bool quadViewsAvailable = false;
     std::vector<XrView> views;
-    Swap swaps[2];
+    Swap swaps[4];  // OpenXR order: outer left/right, then inset left/right when present
     bool hasLocalFloor = false, hasRefreshRate = false;
     // floor guard: the headset can lose its floor (more often with a stationary boundary) and put it at eye height,
     // which left the view down in the court's floor (owner, 2026-10-18). Your usual head height is tracked; a head
@@ -1078,6 +1080,9 @@ struct App {
     // 0 OFF, 1 SPECTATING (only while you watch), 2 ON. Players start with them off but foveation, spectators on
     // (CONTACT SHADOWS, then CONTACT RINGS, taken out 2026-11-26: the owner, "Take contact rings out")
     bool gfxMsaaChosen = false;   // (SMOOTH EDGES set in the menu: kept; never set: the headset's default, defaultMsaa)
+#ifdef __ANDROID__
+    bool quadViewsRequested = false;   // saved preference for the next OpenXR session at game startup
+#endif
     int gfxFoveation = 3, gfxMsaa = 0, gfxGrade = 1, gfxBloom = 1;   // (FOVEATION HIGH: measured 11-19, 1.2 ms back; the owner saw no blur)
     // FLOOR REFLECTIONS (the owner, 2026-11-19, after the GPU PROFILE: the glossy floor's mirrored court about 1.1 ms
     // a frame, the see-through floor over it 1.7: "do we need the mirrored reflection court?"): OFF / SPECTATING / ON
@@ -1337,7 +1342,6 @@ struct App {
     bool fadeCapture = false, fadePending = false;      // capture this frame, then move and fade it out
     Pose fadeTarget;
     float fadeT = 0;               // > 0 while the captured view fades out over the new one
-    GLuint capTex[2] = {}, capFbo[2] = {};
     bool fadeDark = false;         // the move pending is a blink through dark (startBlink), not a cross-fade
     float darkOut = 0, darkIn = 0; // the blink: darkening before the move, lightening after it
     double placedAt = 0;           // when the game first placed the player (nowSeconds): THE START HOLDS STILL
@@ -1711,6 +1715,8 @@ static void autoMixed(App& a, double now) {
     applyMixed(a);
 }
 
+#include "headset_views.inc"
+
 static bool initInstance(App& a) {
 #ifdef __ANDROID__
     PFN_xrInitializeLoaderKHR initLoader = nullptr;
@@ -1814,7 +1820,18 @@ static bool initInstance(App& a) {
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 34);
     ci.enabledExtensionCount = (uint32_t)enable.size();
     ci.enabledExtensionNames = enable.data();
+#ifdef __ANDROID__
+    // The foveated-inset configuration is core OpenXR 1.1. Older Quest runtimes still run the stereo path.
+    ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 1, 0);
+    XrResult created = xrCreateInstance(&ci, &a.instance);
+    if (created == XR_ERROR_API_VERSION_UNSUPPORTED) {
+        ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 34);
+        created = xrCreateInstance(&ci, &a.instance);
+    }
+    XR_CHECK(created);
+#else
     XR_CHECK(xrCreateInstance(&ci, &a.instance));
+#endif
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
     xrGetInstanceProperties(a.instance, &ip);
     LOGI("OpenXR runtime: %s %u.%u.%u (local_floor=%d refresh=%d)", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion),
@@ -1824,6 +1841,11 @@ static bool initInstance(App& a) {
     XrResult sr = xrGetSystem(a.instance, &sg, &a.system);
     if (sr == XR_ERROR_FORM_FACTOR_UNAVAILABLE) { LOGE("no headset found: connect it and start SteamVR / Link"); return false; }
     XR_CHECK(sr);
+#ifdef __ANDROID__
+    a.quadViewsAvailable = ci.applicationInfo.apiVersion >= XR_MAKE_VERSION(1, 1, 0) &&
+                           headsetOffersQuadViews(a.instance, a.system);
+    LOGI("quad views: %s", a.quadViewsAvailable ? "advertised by headset" : "unavailable");
+#endif
     if (a.hasRefreshRate)
         xrGetInstanceProcAddr(a.instance, "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction*)&a.xrRequestDisplayRefreshRateFB);
     if (a.hasHandTracking) {   // (THE LIVE HAND: the headset says whether it can, and the three functions)
@@ -2263,54 +2285,13 @@ static bool initSession(App& a) {
     at.actionSets = &a.actionSet;
     XR_CHECK(xrAttachSessionActionSets(a.session, &at));
 
-    // swapchains
-    xrEnumerateViewConfigurationViews(a.instance, a.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &n, nullptr);
-    a.viewCfg.assign(n, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
-    xrEnumerateViewConfigurationViews(a.instance, a.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, n, &n, a.viewCfg.data());
-    a.views.assign(n, {XR_TYPE_VIEW});
-    uint32_t nf = 0;
-    xrEnumerateSwapchainFormats(a.session, 0, &nf, nullptr);
-    std::vector<int64_t> formats(nf);
-    xrEnumerateSwapchainFormats(a.session, nf, &nf, formats.data());
-    int64_t fmt = formats.empty() ? GL_RGBA8 : formats[0];
-    for (auto f : formats) if (f == GL_SRGB8_ALPHA8) fmt = f;
-    for (uint32_t i = 0; i < n && i < 2; ++i) {
-        Swap& s = a.swaps[i];
-        s.w = a.viewCfg[i].recommendedImageRectWidth;
-        s.h = a.viewCfg[i].recommendedImageRectHeight;
-        XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-        ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-        ci.format = fmt;
-        ci.sampleCount = 1;
-        ci.width = s.w;
-        ci.height = s.h;
-        ci.faceCount = 1;
-        ci.arraySize = 1;
-        ci.mipCount = 1;
-        XrSwapchainCreateInfoFoveationFB fov{XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB};   // (FOVEATION: its level set after)
-        if (a.hasFoveation) ci.next = &fov;
-        XrResult made = xrCreateSwapchain(a.session, &ci, &s.handle);
-        if (XR_FAILED(made) && a.hasFoveation) {   // (refused with foveation: the game without it)
-            LOGE("foveation: the swapchain refused it (%d); made without", (int)made);
-            a.hasFoveation = false;
-            ci.next = nullptr;
-            made = xrCreateSwapchain(a.session, &ci, &s.handle);
-        }
-        XR_CHECK(made);
-        uint32_t ni = 0;
-        xrEnumerateSwapchainImages(s.handle, 0, &ni, nullptr);
-        s.images.assign(ni, {kSwapImageType});
-        xrEnumerateSwapchainImages(s.handle, ni, &ni, (XrSwapchainImageBaseHeader*)s.images.data());
-        glGenRenderbuffers(1, &s.depth);
-        glBindRenderbuffer(GL_RENDERBUFFER, s.depth);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, s.w, s.h);
-        glGenFramebuffers(1, &s.fbo);
-        s.ms = MsBuffers{};   // (SMOOTH EDGES: its buffers made when first drawn with)
-        s.ms.fmt = (GLenum)fmt;
-        LOGI("eye %u swapchain %dx%d fmt 0x%llx images %u", i, s.w, s.h, (long long)fmt, ni);
-    }
-    a.foveationSet = -1;   // (new swapchains: FOVEATION's level set on them at the first frame)
-    return true;
+#ifdef __ANDROID__
+    return true;  // choose view swapchains on READY, after startUp has read the graphics setting
+#else
+    if (createViewSwapchains(a, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO)) return true;
+    destroyViewSwapchains(a);
+    return false;
+#endif
 }
 
 // ------------------------------------------------------------------ assets
@@ -3035,7 +3016,8 @@ static float useVignette(const App& a) {
 static void logGraphics(const App& a) {
     static const char* kFov[4] = {"off", "low", "medium", "high"}, *kMs[3] = {"off", "2x", "4x"}, *kOn[3] = {"off", "spectating", "on"};
     LOGI("graphics: foveation %s, smooth edges %s, color grading %s, bloom %s, floor reflections %s",
-         kFov[a.gfxFoveation & 3], kMs[a.gfxMsaa % 3], kOn[a.gfxGrade % 3], kOn[a.gfxBloom % 3], kOn[a.gfxReflect % 3]);
+         quadViewsActive(a) ? "off (quad views active)" : kFov[a.gfxFoveation & 3],
+         kMs[a.gfxMsaa % 3], kOn[a.gfxGrade % 3], kOn[a.gfxBloom % 3], kOn[a.gfxReflect % 3]);
 }
 
 // GPU PROFILE (developer, 2026-11-19; the owner: "find what's heavy"): a tiled GPU can't time a part of a frame without
@@ -3202,7 +3184,7 @@ static void graphicsGuard(App& a, double t, float hz) {
 // everywhere else)
 static int foveationNow(const App& a) { return (a.menuOpen || a.builderOpen || a.tuneOpen) ? 0 : a.gfxFoveation; }
 static void applyFoveation(App& a) {
-    if (!a.hasFoveation || a.foveationSet == foveationNow(a) || a.session == XR_NULL_HANDLE) return;
+    if (quadViewsActive(a) || !a.hasFoveation || a.foveationSet == foveationNow(a) || a.session == XR_NULL_HANDLE) return;
     static const XrFoveationLevelFB kLevel[4] = {XR_FOVEATION_LEVEL_NONE_FB, XR_FOVEATION_LEVEL_LOW_FB, XR_FOVEATION_LEVEL_MEDIUM_FB,
                                                  XR_FOVEATION_LEVEL_HIGH_FB};
     static const char* kName[4] = {"off", "low", "medium", "high"};
@@ -5280,6 +5262,9 @@ enum class MenuAct { None, MainMenu, Nav, Quit, Bug, BugCat, BugNote, BugSend, B
                      BouncePage, BounceWalls, BounceGrip, BounceAssist, BounceBack, FeelThrow, FeelPunch, BounceGutter, BounceCurve, BounceAimWalls,
                      SimpleMatch, SimplePower, SimpleStandard, SetupCustom, SetupSimple, SavesPage, SaveLoad, SaveStore, SavesBack,
                      TrainMode, TrainOpts, TrainOptsDone, TrainOptMaiden, GfxFoveation, GfxMsaa, GfxGrade, GfxBloom, GfxReflect,
+#ifdef __ANDROID__
+                     GfxQuadViews,
+#endif
                      MutedPage, Unmute, MutedPrev, MutedNext, MusicDown, MusicUp, MusicMenu, MusicGame, SoundsDown, SoundsUp,
                      StatsTab, EffortSpan, EffortErase, Units, BareHands, BareMixed, HandsPage, FastHands, BareRelease };
 // HOW TO PLAY > CREDITS: one page, film-credit style (small grey headings, the names under them)
@@ -5390,6 +5375,9 @@ static void applyDefaults(App& a, int page) {
     }
     case DEF_GRAPHICS:
         a.roomFeel = 0;
+#ifdef __ANDROID__
+        a.quadViewsRequested = false;
+#endif
         a.fxLevel = 0;
         a.gfxFoveation = 3; a.gfxMsaa = defaultMsaa(); a.gfxMsaaChosen = false; a.gfxGrade = a.gfxBloom = a.gfxReflect = 1;   // (GRAPHICS: the defaults)
         a.net.setLookAhead(true);   // (BALL LOOK-AHEAD: on, from 0.3.21)
@@ -6462,8 +6450,10 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         // (0.3.22) the effects, two columns over the field of view: each this headset's picture only
         static const char* kFov[4] = {"OFF", "LOW", "MEDIUM", "HIGH"}, *kMs[3] = {"OFF", "2X", "4X"}, *kOn[3] = {"OFF", "OFF", "ON"};   // (0.3.27: OFF or ON; OFF is on while you watch)
         const float cx = 0.205f, cw = 0.39f, rh = 0.062f;
-        v.push_back({a.hasFoveation ? std::string("FOVEATION: ") + kFov[a.gfxFoveation & 3] : std::string("FOVEATION: NOT ON THIS HEADSET"),
-                     -cx, 0.205f, cw, rh, MenuAct::GfxFoveation, 0, a.hasFoveation});
+        const bool quad = quadViewsActive(a);
+        const char* fixedLevel = quad ? "OFF (QVFR)" : a.hasFoveation ? kFov[a.gfxFoveation & 3] : "NOT ON THIS HEADSET";
+        v.push_back({std::string("FOVEATION: ") + fixedLevel, -cx, 0.205f, cw, rh, MenuAct::GfxFoveation, 0,
+                     a.hasFoveation && !quad});
         v.push_back({std::string("SMOOTH EDGES: ") + kMs[a.gfxMsaa % 3], cx, 0.205f, cw, rh, MenuAct::GfxMsaa, 0, true});
         v.push_back({std::string("BLOOM: ") + kOn[a.gfxBloom % 3], -cx, 0.137f, cw, rh, MenuAct::GfxBloom, 0, true});
         v.push_back({std::string("FLOOR REFLECTIONS: ") + kOn[a.gfxReflect % 3], cx, 0.137f, cw, rh, MenuAct::GfxReflect, 0, true});
@@ -6487,6 +6477,15 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({fx[a.fxLevel % 3], -cx, -0.275f, cw, 0.06f, MenuAct::Fx, 0, true});
         v.push_back({a.net.lookAhead() ? "BALL LOOK-AHEAD (ONLINE): ON" : "BALL LOOK-AHEAD (ONLINE): OFF", cx, -0.275f, cw, 0.06f,
                      MenuAct::LookAhead, 0, true});
+#endif
+#ifdef __ANDROID__
+        const char* label = quad ? "QUAD VIEWS (QVFR): ON" : "QUAD VIEWS (QVFR): OFF";
+        if (!a.quadViewsAvailable)
+            label = a.quadViewsRequested ? "QVFR UNAVAILABLE - CLEAR SAVED REQUEST" : "QUAD VIEWS (QVFR): UNAVAILABLE";
+        else if (quad != a.quadViewsRequested)
+            label = quad ? "QVFR ON - RESTART GAME TO TURN OFF" : "QVFR OFF - RESTART GAME TO TURN ON";
+        v.push_back({label, 0, -0.334f, 0.80f, 0.050f, MenuAct::GfxQuadViews, 0,
+                     a.quadViewsAvailable || a.quadViewsRequested});
 #endif
         saveBackRow(v, a, DEF_GRAPHICS, -0.39f, 0.055f);
         return v;
@@ -7471,6 +7470,13 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::Fx: a.fxLevel = (a.fxLevel + 1) % 3; saveSettings(a); break;
     // GRAPHICS (0.3.22): each round its values (OFF, SPECTATING, ON for the three), saved at once
     case MenuAct::GfxFoveation: a.gfxFoveation = (a.gfxFoveation + 1) % 4; saveSettings(a); logGraphics(a); break;
+#ifdef __ANDROID__
+    case MenuAct::GfxQuadViews:
+        a.quadViewsRequested = !a.quadViewsRequested;
+        saveSettings(a);
+        LOGI("quad views: requested %s for next game launch", a.quadViewsRequested ? "on" : "off");
+        break;
+#endif
     case MenuAct::GfxMsaa: a.gfxMsaa = (a.gfxMsaa + 1) % 3; a.gfxMsaaChosen = true; saveSettings(a); logGraphics(a); break;
     case MenuAct::GfxGrade: a.gfxGrade = a.gfxGrade >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::Units: a.usUnits = !a.usUnits; saveSettings(a); LOGI("units: %s", a.usUnits ? "standard" : "metric"); break;
@@ -7857,6 +7863,9 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     switch (it.act) {
     // GRAPHICS AND VIEW
     case MenuAct::GfxFoveation: return "FOVEATION: THE EDGES OF YOUR VIEW DRAWN IN LESS DETAIL,|SO THE MIDDLE STAYS SMOOTH - HIGH SAVES THE MOST";
+#ifdef __ANDROID__
+    case MenuAct::GfxQuadViews: return "A WIDE VIEW AND A SHARP CENTRAL INSET FOR EACH EYE|QUIT AND RELAUNCH THE GAME TO SWITCH";
+#endif
     case MenuAct::GfxMsaa: return "SMOOTH EDGES: NO JAGGED EDGES OR SHIMMER ON THE LINES|IT COSTS FRAMES: IF THEY DROP IN A MATCH, 4X GOES TO 2X, NEVER OFF";
     case MenuAct::GfxGrade: return "COLOR GRADING: RICHER, BRIGHTER COLOURS EVERYWHERE|OFF: STILL ON WHILE YOU WATCH A MATCH";
     case MenuAct::GfxBloom: return "BLOOM: A SOFT GLOW ROUND THE NEON AND BRIGHT LIGHTS|OFF: STILL ON WHILE YOU WATCH - OFF BY ITSELF IF FRAMES DROP";
@@ -17548,15 +17557,9 @@ static bool renderFrame(App& a) {
     if (fs.shouldRender) replayRender(a);
     if (fs.shouldRender) clipStep(a);   // (CLIPS: one being made)
     if (fs.shouldRender) headSelfieRender(a);
-    if (fs.shouldRender) {
-        XrViewLocateInfo vl{XR_TYPE_VIEW_LOCATE_INFO};
-        vl.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-        vl.displayTime = predicted;
-        vl.space = a.appSpace;
-        XrViewState vs{XR_TYPE_VIEW_STATE};
-        uint32_t nv = 0;
-        XR_CHECK(xrLocateViews(a.session, &vl, &vs, (uint32_t)a.views.size(), &nv, a.views.data()));
-        for (uint32_t i = 0; i < nv && i < 2; ++i) {
+    auto renderViews = [&]() -> bool {
+        if (!locateProjectionViews(a, predicted)) return false;
+        for (uint32_t i = 0; i < a.views.size(); ++i) {
             Swap& s = a.swaps[i];
             uint32_t idx = 0;
             XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -17579,12 +17582,12 @@ static bool renderFrame(App& a) {
             else glClearColor(0.01f, 0.012f, 0.02f, 1);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             Pose eye = a.trackToWorld * fromXr(a.views[i].pose);
-            if (a.roomFeel != 0 && nv >= 2) {   // FIELD OF VIEW: eye separation x 1/(1 + 10% a step); the headset gets the real poses
+            if (a.roomFeel != 0) {   // FIELD OF VIEW: eye separation x 1/(1 + 10% a step); the headset gets the real poses
                 const Vec3 mid = (a.trackToWorld * fromXr(a.views[0].pose)).p * 0.5f + (a.trackToWorld * fromXr(a.views[1].pose)).p * 0.5f;
                 eye.p = mid + (eye.p - mid) * (1.f / (1.f + 0.10f * a.roomFeel));
             }
             a.ptFadeNow = ptOn ? a.ptReveal : 0.f;   // ROOM AT EDGES / PEEK (drawWorld fades the world under the menus)
-            a.curEye = (int)i;
+            a.curEye = (int)(i % 2);  // outer and inset share the same physical eye and depth camera
             const XrFovf& f = a.views[i].fov;
             Mat4 proj = Mat4::projection(f.angleLeft, f.angleRight, f.angleUp, f.angleDown, 0.05f, 2000.f);
             a.gfx.beginEye(Mat4::viewFromPose(eye), proj, eye.p);
@@ -17596,10 +17599,10 @@ static bool renderFrame(App& a) {
             if (bloomNow) {   // BLOOM over the world as drawn (under the fades and blinks below)
                 if (s.ms.samples < 2) dropDepth();
                 msResolve(s.ms, s.fbo, s.w, s.h, false);
-                a.gfx.bloom(img, s.w, s.h, s.fbo, g_fx.bloomThr, g_fx.bloomStr, a.mrView);
+                a.gfx.bloom(img, s.w, s.h, s.fbo, g_fx.bloomThr, g_fx.bloomStr, a.mrView, i);
                 g_framePost += nowSeconds() - postFrom;
             }
-            if (a.fadeT > 0 && a.capTex[i]) a.gfx.drawScreenTexture(a.capTex[i], std::min(1.f, a.fadeT / 0.5f));
+            if (a.fadeT > 0 && s.capTex) a.gfx.drawScreenTexture(s.capTex, std::min(1.f, a.fadeT / 0.5f));
             {   // a blink (startBlink): plain dark over the whole view, nothing in it to follow the head
                 const float dark = a.darkOut > 0 ? 1.f - a.darkOut / kBlinkOut : (a.fadeDark && a.fadePending) ? 1.f : a.darkIn / kBlinkIn;
                 if (dark > 0) {
@@ -17617,18 +17620,18 @@ static bool renderFrame(App& a) {
             if (!bloomNow) msResolve(s.ms, s.fbo, s.w, s.h, false);
             dropDepth();   // (s.fbo bound: its depth isn't needed again, so a tiled GPU doesn't write it out)
             if (a.fadeCapture) {   // keep this view to cross-fade from after the warp
-                if (!a.capTex[i]) {
-                    glGenTextures(1, &a.capTex[i]);
-                    glBindTexture(GL_TEXTURE_2D, a.capTex[i]);
+                if (!s.capTex) {
+                    glGenTextures(1, &s.capTex);
+                    glBindTexture(GL_TEXTURE_2D, s.capTex);
                     glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, s.w, s.h);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                    glGenFramebuffers(1, &a.capFbo[i]);
-                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, a.capFbo[i]);
-                    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.capTex[i], 0);
+                    glGenFramebuffers(1, &s.capFbo);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.capFbo);
+                    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.capTex, 0);
                 }
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, a.capFbo[i]);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.capFbo);
                 glBlitFramebuffer(0, 0, s.w, s.h, 0, 0, s.w, s.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             }
 #ifndef __ANDROID__
@@ -17642,6 +17645,9 @@ static bool renderFrame(App& a) {
             projViews[i].subImage.swapchain = s.handle;
             projViews[i].subImage.imageRect = {{0, 0}, {s.w, s.h}};
         }
+        return true;
+    };
+    if (fs.shouldRender && renderViews()) {
         if (a.fadeCapture) { a.fadeCapture = false; a.fadePending = true; }
         layer.space = a.appSpace;
         layer.viewCount = (uint32_t)projViews.size();
@@ -17776,9 +17782,7 @@ static void pollXrEvents(App& a) {
             a.state = sc->state;
             LOGI("session state -> %d", (int)a.state);
             if (a.state == XR_SESSION_STATE_READY) {
-                XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
-                bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-                if (XR_SUCCEEDED(xrBeginSession(a.session, &bi))) {
+                if (beginViewSession(a)) {
                     a.running = true;
                     // (HAND + CONTROLLER, if chosen: ON, or AUTO once a hand asks; Meta has it off as a session starts.
                     // Here, with the settings read: initSession's came before loadSettings, so a saved ON was never
@@ -17803,6 +17807,9 @@ static void pollXrEvents(App& a) {
                         LOGI("display: %.0f Hz asked", hz);
                         a.xrRequestDisplayRefreshRateFB(a.session, hz);
                     }
+                } else {
+                    LOGE("could not start the headset view session");
+                    a.quit = true;
                 }
             } else if (a.state == XR_SESSION_STATE_STOPPING) {
                 xrEndSession(a.session);
@@ -18035,6 +18042,9 @@ static void saveSettings(App& a) {
         fprintf(fp, "foveation=%d\nmsaa=%d\ngrade=%d\nbloom=%d\nreflect=%d\n", a.gfxFoveation, a.gfxMsaa,
                 a.gfxGrade, a.gfxBloom, a.gfxReflect);   // (GRAPHICS: older versions skip these lines)
         fprintf(fp, "msaachosen=%d\n", a.gfxMsaaChosen ? 1 : 0);   // (SMOOTH EDGES set by the player)
+#ifdef __ANDROID__
+        fprintf(fp, "quadviews=%d\n", a.quadViewsRequested ? 1 : 0);
+#endif
         fprintf(fp, "dcmsaa=%d\ndcgrade=%d\ndcbloom=%d\ndcao=%d\ndcvignette=%d\n", a.dcMsaa,
                 a.dcGrade ? 1 : 0, a.dcBloom ? 1 : 0, a.dcAo ? 1 : 0, a.dcVignette ? 1 : 0);   // (the PC spectator's GRAPHICS)
         fprintf(fp, "dcreflect=%d\n", a.dcReflect ? 1 : 0);
@@ -18141,6 +18151,9 @@ static void loadSettings(App& a) {
         else if (k == "dcscore") a.dcScore = std::max(0, std::min(2, (int)v));
         else if (k == "dcpip") a.dcPip = std::max(0, std::min(2, (int)v));
         else if (k == "foveation") a.gfxFoveation = std::max(0, std::min(3, (int)v));
+#ifdef __ANDROID__
+        else if (k == "quadviews") a.quadViewsRequested = v == 1.f;
+#endif
         else if (k == "msaa") a.gfxMsaa = std::max(0, std::min(2, (int)v));
         else if (k == "msaachosen") a.gfxMsaaChosen = v != 0;
         else if (k == "grade") a.gfxGrade = std::max(1, std::min(2, (int)v));   // (0.3.27: an older OFF is OFF, on while watching)
@@ -18392,6 +18405,7 @@ static void shutDown(App& a) {
         if (a.handTracker[h] != XR_NULL_HANDLE) { a.xrDestroyHandTrackerEXT_(a.handTracker[h]); a.handTracker[h] = XR_NULL_HANDLE; }
         if (a.bareTracker[h] != XR_NULL_HANDLE) { a.xrDestroyHandTrackerEXT_(a.bareTracker[h]); a.bareTracker[h] = XR_NULL_HANDLE; }
     }
+    destroyViewSwapchains(a);
     if (a.session) xrDestroySession(a.session);
     if (a.instance) xrDestroyInstance(a.instance);
 }
