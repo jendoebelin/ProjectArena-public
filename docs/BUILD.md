@@ -34,6 +34,14 @@ Without it, players type a server address in SETTINGS > SERVER. Running one: `do
 statistics through a local relay), `python server/test_relay.py`, `python server/test_relay_stats.py`,
 `python server/test_relay_moderation.py`.
 
+With the OpenXR headers from the Quest build installed, the Windows runner also tests Quest view selection,
+swapchain allocation, tracking validity and stereo fallback. To run that test on Linux or macOS from the repo root:
+
+```sh
+c++ -std=c++17 -Ithird_party/openxr_aar/prefab/modules/headers/include app/tests/test_headset_views.cpp -o /tmp/test_headset_views
+/tmp/test_headset_views
+```
+
 ## Art
 
 `python tools/build_open_assets.py` regenerates `app/assets_open` with Blender 4.x / 5.x (the avatar bodies need the
