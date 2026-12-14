@@ -114,7 +114,7 @@ constexpr int kSuitScarab = 21, kGearScarab = 11, kSuitSentinel = 22;
 // (swishKind 3), the cloak's version its cloak too (4). The pull request asked for 21, 22 and 11, which 0.3.28's
 // machines had taken. Older versions: GRID RUNNER and no headgear
 constexpr int kSuitHoplite = 23, kSuitHopliteCloak = 24, kGearHoplite = 12;
-// LOWER BODY 7 HOPLITE SKIRT: the cuirass's leather strips as a lower body of their own, worn with any suit (the owner,
+// LOWER BODY 7 HOPLITE PTERUGES: the cuirass's leather strips as a lower body of their own, worn with any suit (the owner,
 // 2026-11-30: "The skirt of the outfit should go in the lower body items separate of the suit"); they sway (swishKind 3).
 // The HOPLITE CLOAK's cloak sways on its own (capeKind 4: a second swing, so cloak and skirt each move their own way),
 // and the helm's horsehair, av_gear_12a, swings as hair does (the brush in three sections, the tassel hanging)
@@ -136,7 +136,7 @@ inline bool hiddenUnder(const AvatarDesc& d) { return d.hair == kHairDreadlocks 
 // SUIT 17 PELURU TUXEDO: its coat skirt goes right round the hips (the tails at the back), so every LOWER BODY under it
 // is its own, kept inside the coat and out from under its hem (av_sbottom_17_<1-6>_*, tools/tuck_under_tuxedo.py, the
 // TENNIS SKIRT's tools/build_tennis_skirt.py; the owner, 2026-11-28: "this tuxedo overlaps some lower body outfits and
-// clips into the jacket"). With the HOPLITE SKIRT the coat has no skirt (av_top_17s_*, the jacket to the waist) and
+// clips into the jacket"). With the HOPLITE PTERUGES the coat has no skirt (av_top_17s_*, the jacket to the waist) and
 // the skirt is as ever (the owner, 2026-11-30: "The tuxedo outer part just looks odd when we add other lower bottoms,
 // can we maybe remove it with the hoplite skirt?")
 constexpr int kSuitTuxedo = 17;
@@ -233,6 +233,7 @@ struct Rig {
     Bone upper[2], fore[2];        // 0 = left, 1 = right
     Mat4 skin[BONE_COUNT];         // bind -> world for the skinned parts
     float reachGap[2] = {0, 0};    // THE REACH: how far each forearm ends short of its gauntlet (m; the arm never stretches)
+    Vec3 wrist[2];                 // THE WRIST BENDS: where each forearm is meant to end, in its gauntlet (fore.b, short by reachGap)
     // THE REACH: the torso leans at the waist: below it the hips stay upright (pelvis: bone 0 there, bind -> world; the
     // shader blends it into skin[BONE_TORSO] over the waist, render.cpp); bent: it differs from the torso
     Mat4 pelvis;
@@ -317,6 +318,16 @@ struct RigState {
     // flipping to the other side (kept by solveRig itself: the drawn rig is the one that knows it)
     mutable float upperRoll[2] = {0, 0};
     mutable bool upperKnown[2] = {false, false};
+    // AT REST (0.3.30): each hand as last seen tracked (its grip in the head's place and heading then), and when (the
+    // caller's clock): a hand that has just lost tracking is held there a moment, then eased down to its side
+    HandInput seen[2];
+    double seenAt[2] = {-1.0, -1.0};
+    // THE WRIST BENDS (0.3.30): each arm as its body was last drawn (main.cpp drawAvatarBody), in its hand's grip frame
+    // (the left's own, unmirrored): the forearm's line from the wrist toward the elbow, and where the forearm is meant to
+    // end (Rig::wrist); known: that arm reached for its hand. The cuff on that hand turns with it (cuffTurn)
+    Vec3 foreDir[2] = {{0, 0, 1}, {0, 0, 1}};
+    Vec3 foreEnd[2];
+    bool foreKnown[2] = {false, false};
 };
 
 // Skeleton and arm-attachment values the rig uses, adjustable live in developer mode (MENU > SETTINGS > TUNING; the
@@ -417,6 +428,30 @@ Mat4 ueLocalToGrip(Vec3 locCm, Vec3 pyrDeg, Vec3 scale);
 Vec3 elbowIK(const Vec3& s, const Vec3& w, float l1, float l2, const Vec3& pole);
 // the rig: with st, as it stands this frame (stepRig); without, the posture the moment asks for, arms unsized
 Rig solveRig(const PlayerInput& in, const AvatarDesc& d, const RigState* st = nullptr);
+// AT REST (0.3.30; the owner, 2026-12-08, of MOJO up close in the PICO trailer: "there is graphic glitching happening
+// in the video"): drawing only. Each untracked hand of `in` posed at rest, the arm hanging at its side and the hand
+// turned as real players hold one there, tracked and marked resting: the body draws that arm down and the caller its
+// glove. An untracked arm had been drawn in its bind pose, held out stiff, with no glove: the sleeve's
+// empty end, up close. Its torso is the rig's (st: its lean and its arms' sizing, when it has them); a resting hand
+// never turns the torso, leans it or sizes the arms. A hand lost a moment ago (st, now: stepRig's clock) is held where
+// it was last seen, then eased down; heldHand: the hand the ball is held in, left where the game holds the ball
+PlayerInput restingHands(const PlayerInput& in, const RigState* st = nullptr, double now = 0.0, int heldHand = -1);
+// THE WRIST BENDS (0.3.30; the owner, 2026-12-08, of the 12-07 night's close-ups for the store's cover: "is there
+// something you can do to fix the hands on these?"): drawing only. A gauntlet's cuff, a bell open at both ends, was drawn
+// fixed on the hand while the forearm runs into it from the elbow, so a bent wrist swung it off the forearm and showed
+// its inside: a cup hanging off the arm. Now it turns with the forearm, about where the forearm ends in it.
+// kStraightWrist: the forearm's line as a straight wrist holds it, from the wrist toward the elbow (grip space; solveRig
+// aims the elbow along it). cuffTurn: the turn carrying `straight` onto the forearm's line `fore` (one frame), at most
+// kWristMostDeg (no real wrist bends further: past it, tracking's or the rig's slips); none at a straight wrist, so every
+// cuff looks there as it always has
+constexpr Vec3 kStraightWrist{0.f, -0.047f, 1.f};
+constexpr float kWristMostDeg = 90.f;
+Quat cuffTurn(const Vec3& straight, const Vec3& fore);
+// each arm as its body is drawn (r: solveRig's for `in`), noted in st for that hand's cuff (main.cpp drawAvatarBody)
+void noteArms(RigState& st, const Rig& r, const PlayerInput& in);
+// hand h's cuff turned with its forearm, about where the forearm is meant to end, as st last noted them: in the frame
+// the gauntlet is drawn in (the hand's grip frame, the left's mirrored across its x); none when that arm wasn't noted
+Pose cuffBend(const RigState& st, int h);
 // Cosmetic pose on a freshly solved bot rig only. sideMetres is the sideways step from its court mark,
 // positive to the bot's right. No clock: repeated draws of a pose (eyes, passes, replays) agree.
 void poseBotHips(Rig& r, const PlayerInput& in, int slot, float sideMetres);

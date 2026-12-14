@@ -102,9 +102,21 @@ struct Tunables {
     bool knuckleGuards() const { return knuckleMode < 0 ? !advanced : knuckleMode != 0; }
     bool freePlay() const { return !advanced && basicMatchTime <= 0.f; }
     bool timed() const { return advanced ? advancedRoundTime > 0.f : basicMatchTime > 0.f; }
-    // statistics are kept by mode: 0 standard (the rules as they come), 1 HOTDOG (no shields, any other options),
-    // 2 custom (other options)
+    // statistics are kept by mode: 0 STANDARD (the rules as they come, at the STANDARD effort), 1 HOTDOG (no shields,
+    // any other options), 2 custom (other options), 3 LESSER and 4 HARDER (THE EFFORT CARD, 0.3.30: the rules as they
+    // come at that effort; LESSER is the standard as it was to 0.3.29, so its records are the standard's so far)
+    enum { MODE_STANDARD = 0, MODE_HOTDOG = 1, MODE_CUSTOM = 2, MODE_LESSER = 3, MODE_HARDER = 4 };
     int statsMode() const {
+        if (!shields) return MODE_HOTDOG;
+        const bool format = knuckleGuards() == !advanced && (advanced ? advancedRoundTime <= 0.f : basicMatchTime == 180.0f) &&
+                            foulMove() == 0.f && !maidenNow() && (!advanced || roundsToWinNow() == 2) && shieldSizeNow() == 0;
+        if (!format) return MODE_CUSTOM;
+        const int e = effortNow();
+        return e == EFFORT_STANDARD ? MODE_STANDARD : e == EFFORT_LESSER ? MODE_LESSER : e == EFFORT_HARDER ? MODE_HARDER : MODE_CUSTOM;
+    }
+    // ... as games to 0.3.29 counted it (MATCH's first mode byte, read by a server that knows no other: 0 the rules as
+    // they were, now LESSER, 1 HOTDOG, 2 anything else)
+    int statsModeOld() const {
         if (!shields) return 1;
         // (knuckle guards count by what is in play: "off" chosen in Basic and then Advanced picked is Advanced's own rule)
         const bool std_ = knuckleGuards() == !advanced && (advanced ? advancedRoundTime <= 0.f : basicMatchTime == 180.0f) &&
@@ -116,6 +128,86 @@ struct Tunables {
                           feelStandard() &&                              // (THROW POWER, KNUCKLE RETURNS, 0.3.25)
                           gutterNow() == gutterStd();                    // (THE GUTTER, 0.3.27: 12 CM the standard)
         return std_ ? 0 : 2;
+    }
+    // THE EFFORT CARD (0.3.30; the owner, 2026-12-12): three effort levels, each a set of the feel options (the walls,
+    // the throw and the punch, aim assist, strike speed, ball growth, the strike zone, the gutter); knuckle guards,
+    // shields and a timer or rounds are chosen on their own, so a level never changes them. LESSER: the rules as they
+    // were to 0.3.29, standard walls; STANDARD: with LIVELY WALLS, the new standard (the owner: "let's make it the new
+    // standard"; wallsLively's default); HARDER: ADVANCED's direction, first as her A of 12-12 (FIRM THROWS, MAX EFFORT
+    // returns for when the guards are on, CLASSIC walls with CURVE ASSIST, FAST STRIKES, BALL GROWTH QUARTER, AIM
+    // ASSIST LOW), to be confirmed after her games. Everything stays changeable after (CUSTOM SETTINGS).
+    // STANDARD from 0.3.31 (the owner, 2026-12-13, after her games that day: "make STANDARD my new save 2"; she had
+    // set those by hand from STANDARD and saved them): LIVELY WALLS with WALL GRIP, BANK ASSIST MEDIUM and CURVE
+    // ASSIST, AIM ASSIST LOW, BALL GROWTH QUARTER, NATURAL THROWS and PUNCH RETURNS; strikes, the strike zone and the
+    // gutter at regulation. The defaults below are this STANDARD's. 0.3.30's STANDARD (LIVELY WALLS alone) is custom
+    // from then on (settings.cfg 13, effort.cfg 3, the relay's modes)
+    enum { EFFORT_LESSER = 0, EFFORT_STANDARD = 1, EFFORT_HARDER = 2, EFFORT_CUSTOM = 3 };
+    void setEffort(int level) {
+        const bool hard = level == EFFORT_HARDER, std_ = level == EFFORT_STANDARD;
+        wallsLively = std_; wallGrip = std_; bankAssist = std_ ? 2 : 0; aimOffWalls = false;
+        wallsClassic = hard; curveAssist = hard || std_;
+        throwPower = hard ? 3 : std_ ? 1 : 0; knuckleReturns = hard ? 3 : std_ ? 1 : 0;
+        strikeSpeed = hard ? 1 : 0; ballGrowth = hard || std_ ? 1 : 3; aimAssist = hard || std_ ? 1 : -1;
+        strikeZone = 1; gutter = 1;
+    }
+    // ... 0.3.30's STANDARD, as chosen (settings.cfg 13 moves rules left at it to this STANDARD, once): LIVELY WALLS
+    // alone. Aim assist by what it gives; knuckle returns only with the guards on
+    bool standard0330() const {
+        const int aim = aimAssist >= 0 ? std::min(3, aimAssist) : (advanced ? 1 : 2);
+        return wallsLively && !wallGrip && bankAssist == 0 && !aimOffWalls && !wallsClassic && !curveAssist && throwPower == 0 &&
+               (!knuckleGuards() || knuckleReturns == 0) && strikeSpeed == 0 && ballGrowth == 3 && aim == (advanced ? 1 : 2) &&
+               strikeZone == 1 && gutter == 1;
+    }
+    // settings.cfg 13 (0.3.31): rules left at 0.3.30's STANDARD move to this STANDARD, once (main.cpp, after
+    // loadSettings); a KNUCKLE RETURNS chosen while the guards were off is kept, as a level doesn't look at it then.
+    // True when it moved them
+    bool moveTo0331() {
+        if (!standard0330()) return false;
+        const int kr = knuckleReturns;
+        setEffort(EFFORT_STANDARD);
+        if (!knuckleGuards() && kr != 0) knuckleReturns = kr;
+        return true;
+    }
+    // which level the options are set at, as chosen (the card's lit level; EFFORT_CUSTOM: none). Aim assist by what
+    // it gives (-1, as the rules say, is MEDIUM in Basic); knuckle returns only with the guards on
+    int effortLevel() const {
+        for (int lv : {EFFORT_STANDARD, EFFORT_LESSER, EFFORT_HARDER}) {
+            Tunables r = *this;
+            r.setEffort(lv);
+            const auto aim = [](const Tunables& t) { return t.aimAssist >= 0 ? std::min(3, t.aimAssist) : (t.advanced ? 1 : 2); };
+            if (wallsLively == r.wallsLively && wallGrip == r.wallGrip && bankAssist == r.bankAssist && aimOffWalls == r.aimOffWalls &&
+                wallsClassic == r.wallsClassic && curveAssist == r.curveAssist && throwPower == r.throwPower &&
+                (!knuckleGuards() || knuckleReturns == r.knuckleReturns) && strikeSpeed == r.strikeSpeed &&
+                ballGrowth == r.ballGrowth && aim(*this) == aim(r) && strikeZone == r.strikeZone && gutter == r.gutter)
+                return lv;
+        }
+        return EFFORT_CUSTOM;
+    }
+    // ... as it plays (each option through FAIR MATCHES' *Now, in this room and with these players): what the
+    // statistics count. An option an older player's game can't play leaves HARDER the level the host chose (with a
+    // 0.3.26 player: FULL EFFORT for FIRM and MAX EFFORT, no CLASSIC); STANDARD only with every game 0.3.27 or later
+    // (below); anything else changed, custom. In a room without the walls'
+    // options (FIREBALL BLITZ) LESSER and STANDARD are the same, and STANDARD is asked first
+    int effortNow() const {
+        for (int lv : {EFFORT_STANDARD, EFFORT_LESSER, EFFORT_HARDER}) {
+            // (STANDARD from 0.3.31 plays whole only with every game in the match 0.3.27 or later, CURVE ASSIST's: with an
+            // older one it counts as what plays, LESSER's rules (a 0.3.20 player: no room options) or custom, so STANDARD's
+            // statistics are its own. 0.3.30's STANDARD differed from LESSER in its walls alone, so it could stay the host's
+            // level; HARDER still does: the code review, 2026-12-13)
+            if (lv == EFFORT_STANDARD && matchVersion < kVerClassic) continue;
+            Tunables r = *this;
+            r.setEffort(lv);
+            if (wallsLivelyNow() == r.wallsLivelyNow() && wallGripNow() == r.wallGripNow() && bankAssistNow() == r.bankAssistNow() &&
+                wallsClassicNow() == r.wallsClassicNow() && curveAssistNow() == r.curveAssistNow() &&
+                aimOffWallsNow() == r.aimOffWallsNow() && naturalThrowNow() == r.naturalThrowNow() &&
+                fullThrowNow() == r.fullThrowNow() && firmThrowNow() == r.firmThrowNow() &&
+                (!knuckleGuards() || (punchReturnsNow() == r.punchReturnsNow() && fullPunchNow() == r.fullPunchNow() &&
+                                      maxPunchNow() == r.maxPunchNow())) &&
+                perStrike() == r.perStrike() && aimAssistNow() == r.aimAssistNow() && strikeZoneNow() == r.strikeZoneNow() &&
+                ballGrowthNow() == r.ballGrowthNow() && gutterNow() == r.gutterNow())
+                return lv;
+        }
+        return EFFORT_CUSTOM;
     }
 
     // ---- arena / layout
@@ -218,11 +310,11 @@ struct Tunables {
     bool maiden = false;
     // AIM ASSIST (the owner: four steps): -1 as the rules say (Basic MEDIUM, Advanced LOW), 0 OFF, 1 LOW
     // (aimCorrectAdvancedDeg, 1.5 deg), 2 MEDIUM (aimCorrectBasicDeg, 3), 3 HIGH (half as much again, 4.5)
-    int aimAssist = -1;
+    int aimAssist = 1;   // (LOW: the STANDARD from 0.3.31; to 0.3.30 -1)
     // STRIKE ZONE: 0 SMALL (a ring of 50 cm radius), 1 REGULATION (strikeZoneRadius, 70 cm), 2 LARGE (90 cm)
     int strikeZone = 1;
     // BALL GROWTH with strikes (the owner: none, quarter, half, regulation): that share of the regulation growth
-    int ballGrowth = 3;
+    int ballGrowth = 1;   // (QUARTER: the STANDARD from 0.3.31; to 0.3.30 regulation, 3)
     static constexpr int kVerRoomOptions = 3021;
     bool roomOptionsNow() const { return matchVersion >= kVerRoomOptions && (!experimental || expRoom == ROOM_DIAMOND); }
     bool maidenNow() const { return shields && maiden && roomOptionsNow(); }
@@ -250,8 +342,11 @@ struct Tunables {
     //   spin, and the spin curves it after. BANK ASSIST (OFF, LOW, MEDIUM, HIGH): after a bounce, a leg about to just miss
     //   the opponent is turned toward them, bankAssistDeg() at most, bankTurnRate degrees a second, once (the players' own
     //   throws; AIM ASSIST still turns the throw itself)
-    bool wallsLively = false, wallGrip = false;
-    int bankAssist = 0;
+    // (LIVELY WALLS the standard from 0.3.30, THE EFFORT CARD's STANDARD: the owner, 2026-12-12; the standard walls
+    // are LESSER's)
+    // (WALL GRIP and BANK ASSIST MEDIUM the STANDARD from 0.3.31: the owner, 2026-12-13)
+    bool wallsLively = true, wallGrip = true;
+    int bankAssist = 2;
     static constexpr int kVerBounces = 3022;
     // THE BALL IN THE LEFT PALM (a player's report, 2026-11-19: in the right hand the ball sits "in my palm" under the shield, in
     // the left "more like" a ring): holdOffset is the right hand's point, 8 cm out of the palm along grip -X; the left
@@ -285,7 +380,7 @@ struct Tunables {
     // KNUCKLE RETURNS: 0 REGULATION (the ball bounces off the moving fist: deflectRestitution of its speed into the guard
     //   back, the fist's speed along the guard's face added), 1 PUNCH (punchRestitution of it back, and the fist's speed
     //   punchGain more on top: a still fist drops it back softly, a real punch sends it hard whatever came in)
-    int throwPower = 0, knuckleReturns = 0;
+    int throwPower = 1, knuckleReturns = 1;   // (NATURAL and PUNCH the STANDARD from 0.3.31: the owner, 2026-12-13)
     static constexpr int kVerFeel = 3025;
     // (a ball coming in at 10 m/s: a still fist sends it back at 4.5 (REGULATION 9), a 3 m/s punch at about 12 (14, the
     // most); at 5 m/s: 2.3 still (4.5), 9.6 punched (10.2). A hand at 2 m/s throws 2.1 m/s NATURAL (4.3), at 5 m/s 9.2 (10.8))
@@ -362,7 +457,7 @@ struct Tunables {
     // scaled by up to curveAssistPct (Basic 30 degrees and 35%, Advanced 5 and 10%: the reference's beginner and pro),
     // keeping the variant whose flight passes nearest the target (Game::curveAssistSpin); before AIM ASSIST, as there
     static constexpr int kVerClassic = 3027;
-    bool wallsClassic = false, curveAssist = false;
+    bool wallsClassic = false, curveAssist = true;   // (CURVE ASSIST the STANDARD from 0.3.31: the owner, 2026-12-13)
     float classicSpinBounce = 0.10f, classicMagnus = 1.5e-3f;
     float curveAssistDegBasic = 30.f, curveAssistDegAdvanced = 5.f, curveAssistPctBasic = 0.35f, curveAssistPctAdvanced = 0.10f;
     bool wallsClassicNow() const { return bouncesNow() && wallsClassic && matchVersion >= kVerClassic; }
@@ -602,6 +697,9 @@ struct HandInput {
     // RELEASE: SWING on this bare hand (its player's HAND SETTINGS): under the hands rules its throw is measured over
     // Tunables::swingThrowWindow (Game::handVelocity). Sent with tracked too; a game without it reads it as bare
     bool swing = false;
+    // AT REST (0.3.30): drawing only, never sent or recorded: an untracked hand posed hanging at its side
+    // (avatar::restingHands), its arm drawn down and its glove on
+    bool resting = false;
 };
 
 // Avatar look indices into the option tables in avatar.cpp. Travels with every input so the
@@ -792,6 +890,7 @@ struct PlayerState {
         int tuck = -1;          // a dodge with this hand (its shield up) pulled in to its side, out of the ball's way
         bool again = false;     // its plan ran out of tryouts this step: it goes on with it the next
         int hands = -1;         // its shields up when it planned (bits by hand): a change, a new plan
+        bool otherBusy = false; // (its own ball) an attack in the air meanwhile: once that's over, its plan tried again
         std::vector<std::pair<uint32_t, int8_t>> tried;   // this read's tryouts so far (which answer, how it went)
         Vec3 rel[2];            // where its hands hold still (from its head) while it watches the ball (as planned)
         Quat relQ[2];
@@ -839,6 +938,9 @@ public:
     PlayerState pl[kMaxPlayers];
     int np = 2;                 // the players in this match (tun.players, taken at reset)
     MatchState match = MatchState::WaitingForPlayers;
+    // (APPLY NOW & START NEW MATCH, 0.3.30: how many matches the host has ended for new rules, a count kept through a
+    // reset and sent in the snapshots, so its guests can say why the match started again)
+    uint8_t rulesRestarts = 0;
     float stateTimer = 0;
     bool meetBumped = false;    // host: the fist bump happened; the short pause before both go to their ends
     float roundClock = 0;       // Basic: match clock; Advanced: unused (no time limit)

@@ -38,11 +38,14 @@ static const uint8_t kVersion = 10;   // 10: 0.3.13 (FIREBALL BLITZ: health, the
 // both, so the protocol version stays.
 enum : uint8_t { MSG_BEACON = 1, MSG_JOIN = 2, MSG_INPUT = 3, MSG_STATE = 4, MSG_LEAVE = 5, MSG_SPECTATE = 6,
                  MSG_REJECT = 7, MSG_QUEUE = 8, MSG_ROOM = 9, MSG_VOICE = 10, MSG_CAMERAS = 11, MSG_PING = 12, MSG_PONG = 13,
-                 MSG_KICKVOTE = 14, MSG_CROWD = 15, MSG_HEIRS = 16, MSG_HANDOFF = 17, MSG_CLOSING = 18 };
+                 MSG_KICKVOTE = 14, MSG_CROWD = 15, MSG_HEIRS = 16, MSG_HANDOFF = 17, MSG_CLOSING = 18, MSG_SETTINGS = 19 };
 // (14: VOTE TO REMOVE, body: the target's id; older hosts ignore it)
 // (15: The Crowd, host -> room and spectators: the relay's CROWD body, 12 bytes; older builds ignore it)
 // (16-18, 0.3.13, HOST HANDOFF and IDLE ROOMS, host -> room. HEIRS: flags, the room's name, then who hosts next in
 //  order (id, address, name); HANDOFF: the new host's id and whether the old one stays; CLOSING: seconds left, 0 closed)
+// (19, 0.3.30, SEND MY SETTINGS: a guest -> its host, the host -> the one it is for; body: send_settings.h. Every
+//  build before it (0.3.26.1's and 0.3.29's read the same way) passes over a type it doesn't know, and is never sent
+//  one: only a game whose JOIN said it takes them is offered, and only by a host that lists them)
 static const double kHostQuiet = 5.0;             // a host silent this long: the next one takes over
 static const double kWakeKnock = 30.0;            // woken up: how long we keep asking a host that still announces its room
 static const double kHeirWait = 8.0;              // ... and this long for each heir to answer before the one after
@@ -487,13 +490,16 @@ uint32_t Net::roomHostVip() const {
     return 0;
 }
 
-void Net::reportMatch(int winner, const MatchStats st[2], const uint8_t score[4], int mode) {
+void Net::reportMatch(int winner, const MatchStats st[2], const uint8_t score[4], int mode, int modeOld) {
     // (a match taken over from another host: our tally only has its end, so careers don't count it)
     if (mode_ != Mode::Host || resumed_ || !online_ || !vip_ || np_ != 2 || winner < 0 || winner > 1 || !slot_[0] || !slot_[1]) return;
-    uint8_t b[38];
-    b[33] = (uint8_t)std::max(0, std::min(2, mode));   // (relays before 0.3.8 read the first 33 bytes)
+    uint8_t b[39];
+    b[33] = (uint8_t)std::max(0, std::min(2, modeOld));   // (relays before 0.3.8 read the first 33 bytes)
     std::memcpy(b + 34, &st[0].returnHits, 2);         // (0.3.9: the points from returns; older relays: 34 bytes)
     std::memcpy(b + 36, &st[1].returnHits, 2);
+    // (THE EFFORT CARD, 0.3.30; the owner, 2026-12-12: the mode with LESSER and HARDER, read by relays from 0.3.30;
+    // older relays read 38 bytes and file the match by byte 33, the mode as they know it)
+    b[38] = (uint8_t)std::max(0, std::min(4, mode));
     std::memcpy(b + 29, score, 4);
     b[0] = (uint8_t)winner;
     for (int k = 0; k < 2; ++k) {
@@ -502,7 +508,7 @@ void Net::reportMatch(int winner, const MatchStats st[2], const uint8_t score[4]
         std::memcpy(b + 1 + 14 * k, v, 14);
     }
     relaySend(R_MATCH, b, sizeof b);
-    LOGI("stats: match reported (winner slot %d, mode %d)", winner, mode);
+    LOGI("stats: match reported (winner slot %d, mode %d, as before 0.3.30 %d)", winner, mode, modeOld);
 }
 
 void Net::confirmMatch(int winner, const uint8_t score[4]) {
@@ -691,6 +697,7 @@ void Net::join(uint32_t ip, bool play) {
     for (const LanGame& lg : games_) if (lg.ip == ip) peerSession_ = lg.session;
     lastEventId_ = 0; pendingEvents_.clear(); resetStats();
     room_ = RoomInfo();
+    takers_.clear();
     joinPlay_ = play;
     sendJoin(play);
     LOGI("net: joining host %s (%s)", ipStr(ip), play ? "play" : "room");
@@ -971,6 +978,9 @@ static void writeState(Writer& w, const Game& g) {
             if (g.pl[p].onHands) on |= (uint8_t)(1u << p);
         w.put<uint8_t>(on);
     }
+    // (0.3.30, APPLY NOW & START NEW MATCH: the host's count of matches ended for new rules. After BARE HANDS' byte:
+    // older builds stop before it, and see only the match starting again)
+    w.put<uint8_t>(g.rulesRestarts);
 }
 
 // Events ride at the front of every STATE packet: the last ~0.3 s of events with consecutive ids, so a lost or
@@ -1198,6 +1208,9 @@ static bool readState(Reader& r, Game& g, int localIndex) {
         if (r.ok && r.e - r.p >= 1) o = r.get<uint8_t>();
         for (int p = 0; p < kMaxPlayers; ++p) g.pl[p].onHands = p < np && ((o >> p) & 1);
     }
+    // (APPLY NOW & START NEW MATCH, hosts from 0.3.30; an older host: none)
+    g.rulesRestarts = 0;
+    if (r.ok && r.e - r.p >= 1) g.rulesRestarts = r.get<uint8_t>();
     return r.ok;
 }
 
@@ -1206,6 +1219,9 @@ static void readEvents(Reader& r, uint32_t& lastId, std::vector<GameEvent>& out)
     for (uint8_t i = 0; i < n && r.ok; ++i, ++id) {
         GameEvent e;
         e.type = (EventType)r.get<uint8_t>(); e.player = r.get<int8_t>(); e.hand = r.get<int8_t>(); e.pos = r.get<Vec3>(); e.value = r.get<float>();
+        // (a hand is 0 or 1: anything else from a host is no hand's. A knockout carries the player who made it there
+        // (game.cpp), 0-3; the code review, 2026-12-12: clamped to a hand, a guest lost players 2 and 3's)
+        if (e.type == EventType::Knockout ? (e.hand < -1 || e.hand >= kMaxPlayers) : (e.hand < -1 || e.hand > 1)) e.hand = -1;
         if (r.ok && id > lastId) { out.push_back(e); lastId = id; }
     }
 }
@@ -1352,6 +1368,79 @@ std::vector<Net::Person> Net::peopleHere() const {
     return v;
 }
 
+// ------------------------------------------------------------------ SEND MY SETTINGS (0.3.30)
+// the others in our room (the tank and the waiting area, the host among them; not spectators) whose game takes them:
+// the host's members whose JOIN said so; a guest, those its host's HEIRS lists (an older host lists nobody: it
+// couldn't pass one on)
+std::vector<Net::Person> Net::settingsTakers() const {
+    std::vector<Person> v;
+    if (!inRoom()) return v;
+    for (const Person& p : peopleHere()) {
+        if (p.role == VOICE_SPECTATOR) continue;
+        bool takes = false;
+        if (mode_ == Mode::Host) {
+            for (const Member& m : members_) takes |= m.id == p.id && !m.local && m.takes;
+        } else {
+            takes = std::find(takers_.begin(), takers_.end(), p.id) != takers_.end();
+        }
+        if (takes) v.push_back(p);
+    }
+    return v;
+}
+
+bool Net::sendSettings(uint32_t to, int room, const std::vector<int>& fields) {
+    if (!inRoom() || migrating_ || now_ - lastOfferSent_ < 2.0 || room < 0 || room > 3 || (int)fields.size() < sendset::kMinFields)
+        return false;
+    bool ok = false;
+    for (const Person& p : settingsTakers()) ok |= p.id == to;
+    if (!ok) return false;
+    sendset::Offer o;
+    o.to = to; o.from = mode_ == Mode::Host ? session_ : 0; o.room = room; o.fields = fields;
+    const std::vector<uint8_t> body = sendset::write(o);
+    Writer w; header(w, MSG_SETTINGS, session_, 0);
+    w.b.insert(w.b.end(), body.begin(), body.end());
+    uint32_t ip = peerIp_;   // (a guest: through our host, whoever it is for)
+    if (mode_ == Mode::Host) { const Member* m = member(to); ip = m ? m->ip : 0; }
+    if (!ip) return false;
+    sendTo(w.b.data(), (int)w.b.size(), ip, kPort);
+    lastOfferSent_ = now_;
+    LOGI("net: settings (room %d, %d numbers) sent to %08x", room, (int)fields.size(), to);
+    return true;
+}
+
+bool Net::takeSettings(SettingsOffer& out) {
+    if (!offerFresh_) return false;
+    offerFresh_ = false;
+    out = offerIn_;
+    return true;
+}
+
+// an offer for us, from someone in our room (the host has checked who: a member's own, or its own): taken in if the
+// limits allow and none is waiting to be taken, with their name as the room shows it (a name the server masks, masked)
+void Net::offerCame(const sendset::Offer& o) {
+    bool here = false;
+    if (mode_ == Mode::Host) {
+        const Member* m = member(o.from);
+        here = m && !m->local;
+    } else if (mode_ == Mode::Client) {
+        here = o.from == peerSession_;
+        for (int s = 0; s < kMaxPlayers; ++s) here |= room_.slot[s] == o.from;
+        for (const RoomInfo::Member& m : room_.members) here |= m.id == o.from;
+    }
+    if (!here || !o.from || o.from == session_ || offerFresh_) return;
+    if (!offerGate_.pass(o.from, now_)) { LOGI("net: settings from %08x not taken (too soon after the last)", o.from); return; }
+    offerIn_ = SettingsOffer();
+    offerIn_.from = o.from;
+    offerIn_.room = o.room;
+    offerIn_.fields.assign(o.fields.begin(), o.fields.begin() + std::min<size_t>(o.fields.size(), sendset::kMinFields + 8));
+    if (const char* n = room_.nameOf(o.from)) std::memcpy(offerIn_.name, n, 16);
+    else std::snprintf(offerIn_.name, sizeof offerIn_.name, "PLAYER %04X", o.from & 0xffff);   // (as peopleHere names them)
+    offerIn_.name[16] = 0;
+    for (char& c : offerIn_.name) if (c && (c < 32 || c > 126)) c = ' ';
+    offerFresh_ = true;
+    LOGI("net: settings (room %d, %d numbers) came from %s", o.room, (int)o.fields.size(), offerIn_.name);
+}
+
 void Net::sendRoom() {
     static uint32_t roomSeq = 0;
     Writer w; header(w, MSG_ROOM, session_, 0);
@@ -1436,6 +1525,10 @@ void Net::sendHeirs(uint32_t first) {
     const uint8_t k = (uint8_t)std::min<size_t>(removed_.size(), 16);   // (the latest 16)
     w.put(k);
     for (size_t i = removed_.size() - k; i < removed_.size(); ++i) { w.put(removed_[i].id); w.put(removed_[i].ip); writeName(w, removed_[i].name); }
+    // (0.3.30, SEND MY SETTINGS: then who in the room takes them, ourselves first; older games stop at the removed)
+    std::vector<uint32_t> takes{session_};
+    for (const Member& m : members_) if (!m.local && m.takes) takes.push_back(m.id);
+    sendset::writeTakers(w.b, takes);
     for (const Member& m : members_) if (!m.local) sendTo(w.b.data(), (int)w.b.size(), m.ip, kPort);
 }
 
@@ -1468,6 +1561,7 @@ void Net::sendJoin(bool play) {
     const uint8_t n = (uint8_t)std::strlen(app_);
     j.put<uint8_t>(n);
     for (uint8_t i = 0; i < n; ++i) j.put<uint8_t>((uint8_t)app_[i]);
+    j.put<uint8_t>(sendset::kJoinTakes);   // (0.3.30: we take SEND MY SETTINGS; older hosts stop reading at the version)
     sendTo(j.b.data(), (int)j.b.size(), peerIp_, kPort);
 }
 
@@ -1475,7 +1569,7 @@ void Net::sendJoin(bool play) {
 void Net::dropRoom(const char* why) {
     if (why) notice(why);
     mode_ = Mode::Offline; peerIp_ = 0; peerSeen_ = 0; peerSession_ = 0; room_ = RoomInfo();
-    migrating_ = false; scoutUntil_ = 0; heirs_.clear(); heirRemoved_.clear();
+    migrating_ = false; scoutUntil_ = 0; heirs_.clear(); heirRemoved_.clear(); takers_.clear();
 }
 
 bool Net::heirBeacon(uint32_t id, uint32_t ip, double since) const {   // (a room handed over: not one of their own)
@@ -1516,6 +1610,7 @@ bool Net::hostHandOff(uint32_t target, const Game& g) {
 // client: the room's host is now h: everything goes to them (JOIN until they list us; the room as we had it till then)
 void Net::follow(const Heir& h) {
     peerIp_ = h.ip; peerSession_ = h.id; peerSeen_ = now_;
+    takers_.clear();   // (SEND MY SETTINGS: as the new host's HEIRS will say)
     lastRecvSeq_ = 0; lastRoomSeq_ = 0; lastEventId_ = 0; pendingEvents_.clear();
     if (!migrating_) migrateFrom_ = now_;
     migrating_ = true; migrateUntil_ = now_ + kHeirWait; scoutUntil_ = 0;
@@ -1592,7 +1687,7 @@ void Net::promote(Game& g, bool oldStays, uint32_t oldIp, uint32_t oldId) {
     std::stable_sort(q.begin(), q.end(), [](const RoomInfo::Member& a, const RoomInfo::Member& b) { return a.queuePos < b.queuePos; });
     for (const RoomInfo::Member& rm : q) queue_.push_back(rm.id);
     np_ = g.np == 4 ? 4 : 2; expRoom_ = g.tun.expRoom;
-    heirs_.clear(); heirRemoved_.clear(); migrating_ = false; scoutUntil_ = 0;
+    heirs_.clear(); heirRemoved_.clear(); takers_.clear(); migrating_ = false; scoutUntil_ = 0;
     peerIp_ = 0; peerSession_ = 0; peerSeen_ = now_;
     lastBeacon_ = 0; lastRoomSent_ = 0; lastHeirs_ = 0; rotateAt_ = 0; lastClosingWarn_ = 0;
     if (lost) {   // a player in the match is gone: it starts again, as when anyone leaves
@@ -1977,8 +2072,10 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
                 for (uint8_t i = 0; i < n && r.ok && r.e - r.p >= 1; ++i) { const char c = (char)r.get<uint8_t>(); if (i < 15) v[i] = c; }
                 if (r.ok) jver = versionNumber(v);
             }
+            // (0.3.30: then whether they take SEND MY SETTINGS; older games end at the version)
+            const bool jtakes = r.ok && r.e - r.p >= 1 && (r.get<uint8_t>() & sendset::kJoinTakes) != 0;
             if (Member* m = member(session)) {   // (again: woken up, or following a new host; their version as they say now)
-                if (m->ip == fromIp) { m->seen = now_; m->back = true; m->ver = jver; }
+                if (m->ip == fromIp) { m->seen = now_; m->back = true; m->ver = jver; m->takes = jtakes; }
                 continue;
             }
             if ((int)members_.size() >= np_ + kMaxWaiting) { reject(fromIp, "ARENA FULL"); continue; }
@@ -1986,6 +2083,7 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
             m.ip = fromIp; m.id = session; m.seen = now_; m.active = now_;
             std::memcpy(m.name, jname, sizeof m.name);
             m.ver = jver;
+            m.takes = jtakes;
             bool out = false;   // voted out of this arena for this session: by session, address or name
             for (const Removed& x : removed_) out |= x.id == session || x.ip == fromIp || (x.name[0] && !std::strcmp(x.name, m.name));
             if (out) { reject(fromIp, "REMOVED FROM THIS ARENA"); continue; }
@@ -2020,9 +2118,12 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
             fromMember->back = true;
             peerSeen_ = now_;
             if (seq > fromMember->lastSeq) {
+                const uint32_t prevSeq = fromMember->lastSeq;
                 fromMember->lastSeq = seq;
                 readInput(r, fromMember->in);
-                if (inTank(fromMember->id)) countSeq(seq);
+                // (each player's own numbers: with two guests playing while the host waits, one shared count read every
+                // packet of the other's as millions lost; the owner's 2026-12-13 games logged "lost 3430473 of 3432094")
+                if (inTank(fromMember->id)) countSeqOf(seq, prevSeq);
                 // HAND TIMES (0.3.19): the player's clock when they took it, after the input (older builds: none)
                 if (r.ok && r.e - r.p >= (long)sizeof(double)) {
                     const double ct = r.get<double>();
@@ -2104,6 +2205,9 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
                 if (r.ok) out.push_back(h);
             }
             if (r.ok) { heirs_ = v; heirRemoved_ = out; heirFlags_ = f; std::memcpy(heirRoom_, room, sizeof heirRoom_); }
+            // (SEND MY SETTINGS, hosts from 0.3.30: who takes them; an older host lists nobody, and can't pass one on)
+            const uint8_t* tp = r.p;
+            if (r.ok && !sendset::readTakers(tp, r.e, takers_)) takers_.clear();
         } else if (type == MSG_HANDOFF && fromHost) {   // the host hands the room to someone (maybe us)
             const uint32_t target = r.get<uint32_t>();
             const bool stays = r.get<uint8_t>() != 0;
@@ -2122,6 +2226,25 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
                 char msg[48];
                 std::snprintf(msg, sizeof msg, "ROOM CLOSING IN %d SECONDS - MOVE TO STAY", (int)secs);
                 notice(msg);
+            }
+        } else if (type == MSG_SETTINGS && (fromMember || fromHost)) {   // SEND MY SETTINGS (0.3.30)
+            sendset::Offer o;
+            if (!sendset::read(r.p, (size_t)(r.e - r.p), o)) continue;
+            if (fromMember) {   // host: from someone in our room: for us, or passed on (theirs, as we say; one every 2 s)
+                if (now_ - fromMember->settingsAt < 2.0) continue;
+                fromMember->settingsAt = now_;
+                o.from = session;
+                if (o.to == session_) { offerCame(o); continue; }
+                const Member* to = member(o.to);
+                if (!to || to->local || !to->takes) continue;
+                const std::vector<uint8_t> body = sendset::write(o);
+                Writer w; header(w, MSG_SETTINGS, session_, 0);
+                w.b.insert(w.b.end(), body.begin(), body.end());
+                sendTo(w.b.data(), (int)w.b.size(), to->ip, kPort);
+                LOGI("net: settings from %s passed on to %s", fromMember->name, to->name);
+            } else if (o.to == session_) {   // client: from our host, for us (from the host, or someone it vouches for)
+                if (!o.from) o.from = session;
+                offerCame(o);
             }
         } else if (type == MSG_ROOM && fromHost) {
             peerSession_ = session;

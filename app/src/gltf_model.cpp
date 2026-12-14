@@ -332,7 +332,10 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
     const Json* nodes = d.j.get("nodes");
     const Json* meshes = d.j.get("meshes");
     if (!nodes || !meshes) return fail("no nodes or meshes");
-    if (rig) rig->count = 0;
+    if (rig) {
+        rig->count = 0;
+        for (int s = 0; s < 9; ++s) { rig->part[s] = GltfRig::PART_NONE; rig->hasCentre[s] = false; }
+    }
 
     // THE CONTROLLER IN YOUR HAND: the parts that move (rig): the first skin's joints (8 at most), the trigger's and the
     // grip's with their pressed poses from the animations (the key furthest from rest); slot = joint + 1
@@ -356,7 +359,8 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
             if (!n) continue;
             std::string nm = n->s("name");
             for (char& ch : nm) ch = (char)std::tolower((unsigned char)ch);
-            const int role = nm.find("grip") != std::string::npos || nm.find("squeeze") != std::string::npos ? 2
+            rig->part[k + 1] = (uint8_t)gltfPartOfName(nm);   // (THE TALK BUTTON LIT: every joint's, moving or not)
+            const int role =nm.find("grip") != std::string::npos || nm.find("squeeze") != std::string::npos ? 2
                              : nm.find("trigger") != std::string::npos ? 1 : 0;
             if (!role) continue;
             GltfRig::Joint jt;
@@ -483,6 +487,8 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
     std::vector<Item> stack;
     for (int k : roots) stack.push_back({k, ident(), 0});
     int prims = 0;
+    double partSum[9][3] = {};   // (THE TALK BUTTON LIT: each slot's vertices, summed where they are, and counted)
+    uint32_t partN[9] = {};
     // (each node once: glTF's nodes are a tree; one listed as its own child, or under two parents, had been walked
     // again and again, up to 2^32 times; review 2026-12-03)
     std::vector<bool> walked(nodes->size(), false);
@@ -574,6 +580,12 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
                     }
                     std::memcpy(&vb[at0 + k * VS + 44], bi, 4);
                     std::memcpy(&vb[at0 + k * VS + 48], bw, 4);
+                    int most = 0;   // (THE TALK BUTTON LIT: the vertex counted on the slot that carries it most)
+                    for (int c = 1; c < 4; ++c) if (bw[c] > bw[most]) most = c;
+                    if (bi[most] < 9) {
+                        for (int s = 0; s < 3; ++s) partSum[bi[most]][s] += o[s];
+                        ++partN[bi[most]];
+                    }
                 }
             }
             for (size_t k = 0; k + 2 < I.size(); k += 3) {
@@ -608,8 +620,89 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
         return fail("upload");
     }
     out.ownTextures = made;
+    if (rig && skin) {   // (THE TALK BUTTON LIT: each slot's middle, and the parts known, for the log)
+        std::string parts;
+        static const char* kPart[] = {"", "trigger", "grip", "A", "B", "X", "Y", "stick", "menu", "system"};
+        for (int s = 1; s < 9; ++s) {
+            if (!partN[s]) continue;
+            rig->hasCentre[s] = true;
+            rig->centre[s] = {(float)(partSum[s][0] / partN[s]), (float)(partSum[s][1] / partN[s]), (float)(partSum[s][2] / partN[s])};
+            if (rig->part[s] != GltfRig::PART_NONE && rig->part[s] <= GltfRig::PART_SYSTEM) {
+                if (!parts.empty()) parts += ", ";
+                parts += kPart[rig->part[s]];
+            }
+        }
+        LOGI("gltf %s: parts that can be lit: %s", name, parts.empty() ? "none" : parts.c_str());
+    }
     LOGI("gltf %s: %d primitives, %u vertices, %u triangles, %d materials%s", name, prims, vbase, (unsigned)allI.size() / 3,
          (int)used.size(), skin ? ", skinned" : "");
+    return true;
+}
+
+int gltfPartOfName(const std::string& name) {
+    // (by its words: "b_button_y" is Y, the headset's joints all begin "b_"; "b_button_pressed_value" is B, a single
+    // letter counting where it isn't that first "b" or where "button" is a word of the name; never a root, e.g.
+    // "b_controller". The Touch Plus's: left_oculus_controller_world, b_button_x, b_button_y, b_button_oculus,
+    // b_trigger_front, b_trigger_grip, b_thumbstick)
+    std::vector<std::string> w;
+    std::string cur;
+    for (char ch : name) {
+        const char c = (char)std::tolower((unsigned char)ch);
+        if (std::isalnum((unsigned char)c)) cur += c;
+        else if (!cur.empty()) { w.push_back(cur); cur.clear(); }
+    }
+    if (!cur.empty()) w.push_back(cur);
+    auto has = [&](const char* s) { return std::find(w.begin(), w.end(), std::string(s)) != w.end(); };
+    std::string lower = name;
+    for (char& ch : lower) ch = (char)std::tolower((unsigned char)ch);
+    auto within = [&](const char* s) { return lower.find(s) != std::string::npos; };
+    if (within("grip") || within("squeeze")) return GltfRig::PART_GRIP;   // (as the rig's roles: "b_trigger_grip" a grip)
+    if (within("trigger")) return GltfRig::PART_TRIGGER;
+    if (within("stick")) return GltfRig::PART_STICK;
+    const bool button = has("button");   // ("left_oculus_controller_world": the root, not the system button)
+    if (button && has("menu")) return GltfRig::PART_MENU;
+    if (button && (has("oculus") || has("system") || has("home"))) return GltfRig::PART_SYSTEM;
+    for (int k = (int)w.size() - 1; k >= 0; --k) {   // (the last single letter: "b_button_y" is Y)
+        if (w[k].size() != 1) continue;
+        if (k == 0 && !button) break;   // ("b_controller": the headset's "b_", not a button)
+        switch (w[k][0]) {
+        case 'a': return GltfRig::PART_A;
+        case 'b': return GltfRig::PART_B;
+        case 'x': return GltfRig::PART_X;
+        case 'y': return GltfRig::PART_Y;
+        default: break;
+        }
+    }
+    return GltfRig::PART_NONE;
+}
+
+bool gltfPartBones(const GltfRig& rig, float trigger, float squeeze, int part, float grow, Mat4 bones[9], Vec3* centre) {
+    if (part == GltfRig::PART_NONE || rig.count == 0) return false;
+    int first = -1;
+    for (int s = 1; s < 9 && first < 0; ++s)
+        if (rig.part[s] == part && rig.hasCentre[s]) first = s;
+    if (first < 0) return false;
+    gltfRigBones(rig, trigger, squeeze, bones);
+    // (about a point c: scaled k there, the rest of the model shrunk to a ten-thousandth, its triangles under a pixel and
+    // its normals still a direction)
+    auto about = [](const Vec3& c, float k) {
+        Mat4 m = Mat4::identity();
+        m.m[0] = m.m[5] = m.m[10] = k;
+        m.m[12] = c.x * (1.f - k); m.m[13] = c.y * (1.f - k); m.m[14] = c.z * (1.f - k);
+        return m;
+    };
+    const Mat4 placed = bones[first];
+    const Mat4 gone = placed * about(rig.centre[first], 1e-4f);
+    for (int s = 0; s < 9; ++s) {
+        const bool mine = s >= 1 && rig.part[s] == part && rig.hasCentre[s];
+        bones[s] = mine ? bones[s] * about(rig.centre[s], grow) : gone;
+    }
+    if (centre) {
+        const Vec3& c = rig.centre[first];
+        const float* m = placed.m;
+        *centre = {m[0] * c.x + m[4] * c.y + m[8] * c.z + m[12], m[1] * c.x + m[5] * c.y + m[9] * c.z + m[13],
+                   m[2] * c.x + m[6] * c.y + m[10] * c.z + m[14]};
+    }
     return true;
 }
 

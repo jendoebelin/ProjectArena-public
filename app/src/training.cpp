@@ -341,7 +341,12 @@ static void makeCoach(Game& g, int p, bool watch, const Vec3& from, float speed)
 }
 
 void lessonOptions(Tunables& t, const Tunables& own, bool custom) {
-    const Tunables std_;   // (the rules' own: a fresh install's)
+    // (the lessons keep the rules they were made and timed on, LESSER's: every option at regulation, the standard
+    // walls, so BANK SHOTS' times on the leaderboard stay comparable with every version's. 0.3.30 made LIVELY WALLS the
+    // standard and 0.3.31 the owner's save of 2026-12-13 (WALL GRIP, NATURAL THROWS and the rest), neither in a lesson;
+    // custom training: MY OPTIONS, as ever)
+    Tunables std_;
+    std_.setEffort(Tunables::EFFORT_LESSER);
     const Tunables& o = custom ? own : std_;
     t.strikeSpeed = o.strikeSpeed; t.maiden = o.maiden; t.aimAssist = o.aimAssist; t.strikeZone = o.strikeZone;
     t.ballGrowth = o.ballGrowth; t.shieldSize = o.shieldSize;

@@ -16,6 +16,9 @@ struct FlightParams {
     float pan = 0;     // -1 your left .. 1 your right
     float bright = 0;  // 0 far .. 1 near: the whoosh opens up
     float pitch = 1;   // 1 .. 1.6: the hum rises as it closes in fast
+    // THE BALL'S WEIGHT, HEARD (0.3.30, sound_shape.h): the whoosh's band and the hum this much lower (1 as before; a
+    // bigger ball's with BALL SOUND BY SIZE, 0.75 at 5 semitones down)
+    float deep = 1;
 };
 
 // a ball at `pos` flying at `vel`, heard from `head` (`right`: the head's right, flat)
@@ -82,8 +85,8 @@ struct FlightSynth {
         const float tr = want.gain * level * st.level * shape * std::sqrt(0.5f * (1.f + want.pan));
         if (tl < 1e-4f && tr < 1e-4f && gL < 1e-4f && gR < 1e-4f) { gL = gR = 0; lp = bp = lo = lo2 = 0; return; }
         const float kPi2 = 6.2831853f;
-        const float fcWant = 2.f * std::sin(0.5f * kPi2 * (st.lowHz + st.spanHz * want.bright) / 48000.f);
-        const float hzWant = 120.f * want.pitch;
+        const float fcWant = 2.f * std::sin(0.5f * kPi2 * (st.lowHz + st.spanHz * want.bright) * want.deep / 48000.f);
+        const float hzWant = 120.f * want.pitch * want.deep;
         const float fLow = 2.f * std::sin(0.5f * kPi2 * 120.f / 48000.f), rumbleWant = st.rumble * want.bright;
         for (int i = 0; i < frames; ++i) {
             gL += (tl - gL) * kGlide; gR += (tr - gR) * kGlide;   // (smoothed: the game sets it once a frame)

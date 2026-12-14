@@ -15,7 +15,15 @@
 //    body moving), with the same efficiencies; stepping across the floor, 2.5 J a kilogram a metre
 //  - standing and playing costs 1.3 METs (1 MET = 1 kcal a kilogram an hour); ACTIVE is what's above 1 MET
 //  - tracking jitter never counts: a rise or fall counts once it has turned back by more than jitter
+//  - a hand's speed (FASTEST HAND, and the throws' power) counts only as fast as the hand held it (0.3.30): of its
+//    moves frame to frame over the last 35 ms or more (3 at least), the third fastest, on a smooth path, and never
+//    past 20 m/s. A tracking jump of a frame or two never sets a record (the owner's headset read 19.95 m/s for every
+//    span: any speed under 20 counted)
 // It reads the room's own space (tracking space), so the court's moves (keeping the centre, blinks) aren't the player's.
+// THE EFFORT CARD (0.3.30; the owner, 2026-12-12: "EFFORT kept per match with its level"): each match's effort is kept
+// with the effort level it was played at as well (the level as it plays, Tunables::effortNow() at its start), all time,
+// to compare the levels a minute played (MY STATS > EFFORT > BY LEVEL). Lessons and the matches before 0.3.30 are in
+// LAST MATCH, TODAY and ALL TIME only.
 #pragma once
 #include <string>
 
@@ -28,6 +36,16 @@ enum Region : int { ARM_L, ARM_R, SHOULDERS, CHEST, BACK, CORE, LEGS, kRegions }
 const char* regionName(int r);   // "LEFT ARM", "RIGHT ARM", "SHOULDERS", "CHEST", "BACK", "CORE", "LEGS"
 // each region's share of the body's muscle (how hard a part worked: its work over its share)
 float regionMuscleShare(int r);
+
+// THE EFFORT CARD's levels, as game.h's Tunables numbers them (EFFORT_LESSER 0, EFFORT_STANDARD 1, EFFORT_HARDER 2,
+// EFFORT_CUSTOM 3: any other options)
+constexpr int kLevels = 4;
+const char* levelName(int lv);   // "LESSER", "STANDARD", "HARDER", "CUSTOM"
+
+// a hand's speed, counted only as held (0.3.30): over at least this long of frames (and 3 of them), and never past
+// the ceiling (the hardest real throw measured on the owner's headset: about 16 m/s)
+constexpr double kHeldWindow = 0.035;   // s
+constexpr float kHandCeiling = 20.f;    // m/s
 
 // one span's totals: LAST MATCH, TODAY, ALL TIME
 struct Totals {
@@ -65,15 +83,20 @@ struct Frame {
 class Tracker {
 public:
     Totals last, today, all;      // LAST MATCH (or lesson), TODAY, ALL TIME
+    Totals level[kLevels];        // ALL TIME by the effort level each match was played at (0.3.30)
+    int lastLevel = -1;           // the level LAST MATCH is played at (-1: a lesson, or a match before 0.3.30)
     int day = 0;                  // TODAY's date (YYYYMMDD, the headset's own)
     float eyeHeight = 1.62f;      // the standing eye height in use (m): the last match's, until this one's is known
+    bool recordsReset = false;    // parse: an effort.cfg from before the held speed (0.3.30): its records left out
 
     // the body this estimate assumes
     float stature() const;        // m, from eyeHeight
     float massKg() const;
 
     void setDay(int yyyymmdd);    // a new date starts TODAY afresh
-    void beginMatch();            // a match or lesson starts: LAST MATCH afresh, the height read again
+    // a match or lesson starts: LAST MATCH afresh, the height read again. level: the effort level the match plays at
+    // (Tunables::effortNow(), 0..3); -1 for a lesson (no level's)
+    void beginMatch(int level = -1);
     void endMatch(bool countMatch); // it ended (countMatch: a match, not a lesson: MATCHES counts it)
     void step(const Frame& f, float dt);   // a frame of play
     void pause();                 // not playing for a while (the next frame starts the filters afresh)
@@ -81,6 +104,8 @@ public:
 
     // live, for an in-match display: METs over about the last half minute
     float liveMets() const;
+    // a hand's speed as held, now (m/s; 0 until there are 35 ms of its frames): see the model above
+    float heldSpeed(int hand) const;
 
     bool save(const std::string& path) const;   // effort.cfg
     bool load(const std::string& path);         // (missing or unreadable: false, the totals left as they were)
@@ -98,7 +123,10 @@ public:
     };
 
 private:
-    template <class F> void each(F f) { f(last); f(today); f(all); }
+    template <class F> void each(F f) {
+        f(last); f(today); f(all);
+        if (lastLevel >= 0 && lastLevel < kLevels) f(level[lastLevel]);
+    }
     void addEnergy(double joules, const float share[kRegions]);
     void updateHeight();
     bool heightKnown() const { return heightTime_ >= 3.f; }
@@ -117,7 +145,12 @@ private:
     Vec3 handRelF_[2], handRelPrev_[2], handRelVel_[2], pathAnchor_[2];
     Vec3 handF_[2], handPrev_[2], handVel_[2];
     Swing arm_[2];                // each arm's energy
-    // the throws: each hand's kinetic energy through the room, recently
+    // each hand's raw places through the room, recently (its held speed)
+    struct Place { double t; Vec3 p; };
+    static constexpr int kPlaces = 32;
+    Place place_[2][kPlaces];
+    int placeN_[2] = {0, 0}, placeHead_[2] = {0, 0};
+    // the throws: each hand's kinetic energy through the room, recently, from its held speed (-1: past the ceiling)
     struct KeSample { double t; float ke; };
     static constexpr int kKe = 160;
     KeSample keHist_[2][kKe];

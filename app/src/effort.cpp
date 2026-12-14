@@ -45,6 +45,12 @@ const float kShiftShare[kRegions] = {0, 0, 0, 0, 0, 0.15f, 0.85f};       // quic
 
 const char* const kRegionKey[kRegions] = {"workLeftArm", "workRightArm", "workShoulders", "workChest", "workBack",
                                           "workCore", "workLegs"};
+// effort.cfg's spans by level (0.3.30)
+const char* const kLevelKey[kLevels] = {"lesser", "standard", "harder", "custom"};
+// effort.cfg's version: 2 from 0.3.30, the hands' speeds held (a file before it: its FASTEST HAND and STRONGEST
+// THROW records were tracking jumps, left out once on reading it); 3 from 0.3.31, STANDARD the owner's save of
+// 2026-12-13 (a file before it: its STANDARD span was 0.3.30's, LIVELY WALLS alone, custom now: added into CUSTOM's)
+constexpr int kFileVersion = 3;
 
 float alpha(float dt, float hz) { return 1.f - std::exp(-dt * 2.f * kPi * hz); }
 
@@ -177,6 +183,11 @@ const char* regionName(int r) {
     return r >= 0 && r < kRegions ? k[r] : "?";
 }
 
+const char* levelName(int lv) {
+    static const char* const k[kLevels] = {"LESSER", "STANDARD", "HARDER", "CUSTOM"};
+    return lv >= 0 && lv < kLevels ? k[lv] : "?";
+}
+
 float regionMuscleShare(int r) {
     // of the body's muscle (rounded): the legs and hips half of it, the arms a little each
     static const float k[kRegions] = {0.06f, 0.06f, 0.07f, 0.07f, 0.14f, 0.10f, 0.50f};
@@ -237,8 +248,9 @@ void Tracker::setDay(int d) {
     today = Totals{};
 }
 
-void Tracker::beginMatch() {
+void Tracker::beginMatch(int lv) {
     last = Totals{};
+    lastLevel = lv >= 0 && lv < kLevels ? lv : -1;
     std::fill(heightBins_, heightBins_ + kBins, 0.f);
     heightTime_ = heightCheck_ = 0;
     liveW_ = kRestMet * massKg() * kWPerMetKg;
@@ -259,6 +271,35 @@ void Tracker::pause() {
     threatT_ = 0;
     dodged_ = false;
     keN_[0] = keN_[1] = 0;
+    placeN_[0] = placeN_[1] = 0;
+}
+
+// the speed the hand held (0.3.30): back over its frames to 35 ms or more (3 frames' moves at least: 3 at 72 Hz, 4 at
+// 90, 5 at 120), the third fastest of those moves. A jump of a frame or two is one or two fast moves, so the third
+// fastest is never one of them; a real swing is fast over all of them (at its peak, 3-6% under it: a 15 m/s overhand
+// throw reads 14.1 at 72 Hz, 14.5 at 90). A path that doubles back (a jump out and back, two places flickered
+// between: each move fast, the hand going nowhere) is no swing: nothing
+float Tracker::heldSpeed(int h) const {
+    if (h < 0 || h > 1) return 0;
+    const int n = placeN_[h];
+    auto at = [&](int i) -> const Place& { return place_[h][(placeHead_[h] - 1 - i + 2 * kPlaces) % kPlaces]; };
+    float top[3] = {0, 0, 0};   // (the three fastest moves, fastest first)
+    Vec3 prevStep{};
+    for (int i = 1; i < n; ++i) {
+        const Place &a = at(i - 1), &b = at(i);
+        const double dt = a.t - b.t;
+        if (!(dt > 1e-6)) return 0;
+        const Vec3 step = (a.p - b.p) / (float)dt;
+        const float sp = length(step), spPrev = length(prevStep);
+        // (smooth: each move turns less than 60 degrees from the next; under 1 m/s the jitter turns it any way)
+        if (i > 1 && sp > 1.f && spPrev > 1.f && dot(step, prevStep) < 0.5f * sp * spPrev) return 0;
+        prevStep = step;
+        if (sp > top[0]) { top[2] = top[1]; top[1] = top[0]; top[0] = sp; }
+        else if (sp > top[1]) { top[2] = top[1]; top[1] = sp; }
+        else if (sp > top[2]) top[2] = sp;
+        if (i >= 3 && at(0).t - b.t >= kHeldWindow - 1e-6) return top[2];
+    }
+    return 0;   // (not yet 35 ms of frames)
 }
 
 void Tracker::updateHeight() {
@@ -413,6 +454,14 @@ void Tracker::step(const Frame& in, float dt) {
                 handHave_[h] = false;   // a jump (tracking found again): afresh
                 arm_[h].on = false;
             }
+            if (!handHave_[h]) placeN_[h] = 0;
+            {   // (its place, for the held speed)
+                Place& pl = place_[h][placeHead_[h]];
+                pl.t = clock_;
+                pl.p = p;
+                placeHead_[h] = (placeHead_[h] + 1) % kPlaces;
+                placeN_[h] = std::min(placeN_[h] + 1, kPlaces);
+            }
             if (!handHave_[h]) {
                 handHave_[h] = true;
                 handRelF_[h] = handRelPrev_[h] = pathAnchor_[h] = rel;
@@ -439,11 +488,15 @@ void Tracker::step(const Frame& in, float dt) {
                     each([&](Totals& t) { t.armPath[h] += s; });
                 }
             }
-            if (speed < 20.f) each([&](Totals& t) { t.fastestHand = std::max(t.fastestHand, speed); });
+            // FASTEST HAND and the throws' energy: the speed as held (0.3.30; to 0.3.29 the smoothed speed, any under
+            // 20 m/s: a tracking jump of a frame read up to 19.97 and set every span's record, the owner's, 12-12)
+            const float held = heldSpeed(h);
+            const bool real = held <= kHandCeiling;
+            if (real) each([&](Totals& t) { t.fastestHand = std::max(t.fastestHand, held); });
             {   // (for the throws' look back)
                 KeSample& ks = keHist_[h][keHead_[h]];
                 ks.t = clock_;
-                ks.ke = 0.5f * mk * speed * speed;
+                ks.ke = real ? 0.5f * mk * held * held : -1.f;
                 keHead_[h] = (keHead_[h] + 1) % kKe;
                 keN_[h] = std::min(keN_[h] + 1, kKe);
             }
@@ -478,6 +531,7 @@ void Tracker::onThrow(int h) {
     if (h < 0 || h > 1 || keN_[h] < 2) return;
     auto at = [&](int i) -> const KeSample& { return keHist_[h][(keHead_[h] - 1 - i + 2 * kKe) % kKe]; };
     // the hand's fastest in the last 0.6 s (the event comes just after the release; online, a round trip later) ...
+    // (from its held speed; a frame past the ceiling, -1, is no hand's and never counts)
     int pk = -1;
     float kePk = -1;
     for (int i = 0; i < keN_[h] && clock_ - at(i).t <= 0.6; ++i)
@@ -489,6 +543,7 @@ void Tracker::onThrow(int h) {
     float keLo = kePk;
     double tLo = tPk;
     for (int i = pk + 1; i < keN_[h] && tPk - at(i).t <= 0.5; ++i) {
+        if (at(i).ke < 0) break;   // (past the ceiling: as far back as it can be told)
         if (at(i).ke < keLo) {
             keLo = at(i).ke;
             tLo = at(i).t;
@@ -507,17 +562,20 @@ void Tracker::onThrow(int h) {
 std::string Tracker::serialize() const {
     std::string o = "# Project Arena: your effort (MY STATS > EFFORT). Estimates from your movement and height,\n"
                     "# kept on this headset only. The game never sends them anywhere.\n";
-    char b[96];
-    snprintf(b, sizeof b, "effver=1\nday=%d\neye=%.3f\n", day, eyeHeight);
+    char b[128];
+    snprintf(b, sizeof b, "effver=%d\nday=%d\neye=%.3f\nlastLevel=%d\n", kFileVersion, day, eyeHeight, lastLevel);
     o += b;
     putSpan(o, "last", last);
     putSpan(o, "today", today);
     putSpan(o, "all", all);
+    for (int lv = 0; lv < kLevels; ++lv)   // (by level, 0.3.30: those played at)
+        if (level[lv].seconds > 0 || level[lv].matches > 0) putSpan(o, kLevelKey[lv], level[lv]);
     return o;
 }
 
 bool Tracker::parse(const std::string& text) {
     bool any = false;
+    int ver = 0;
     size_t i = 0;
     while (i < text.size()) {
         size_t e = text.find('\n', i);
@@ -530,14 +588,34 @@ bool Tracker::parse(const std::string& text) {
         if (eq == std::string::npos) continue;
         const std::string key = line.substr(0, eq);
         const double v = std::strtod(line.c_str() + eq + 1, nullptr);
-        if (key == "effver") { any = true; continue; }
+        if (key == "effver") { any = true; if (v > 0 && v < 1e6) ver = (int)v; continue; }
         if (key == "day") { if (v > 0 && v < 1e8) day = (int)v; continue; }
         if (key == "eye") { if (std::isfinite(v)) eyeHeight = clampf((float)v, 0.90f, 2.30f); continue; }
+        if (key == "lastLevel") { lastLevel = v >= 0 && v < kLevels ? (int)v : -1; continue; }
         const size_t dot = key.find('.');
         if (dot == std::string::npos) continue;
         const std::string span = key.substr(0, dot), field = key.substr(dot + 1);
         Totals* s = span == "last" ? &last : span == "today" ? &today : span == "all" ? &all : nullptr;
+        for (int lv = 0; lv < kLevels && !s; ++lv)
+            if (span == kLevelKey[lv]) s = &level[lv];
         if (s) setField(*s, field, v);
+    }
+    // a file from 0.3.30: its STANDARD was LIVELY WALLS alone, custom from 0.3.31 (STANDARD is the owner's save of
+    // 2026-12-13): its minutes and matches go to CUSTOM, once (the next save writes this version)
+    if (any && ver == 2) {
+        level[3].add(level[1]);
+        level[1] = Totals();
+        if (lastLevel == 1) lastLevel = 3;
+    }
+    // a file from before 0.3.30: its FASTEST HAND and STRONGEST THROW (power and energy) were set by tracking jumps
+    // (a frame's jump under 20 m/s counted; the owner's read 19.95-19.97 m/s for every span, 12-12), so they're left
+    // out, once: the next save writes this version. Every total is kept as it was
+    recordsReset = false;
+    if (any && ver < 2) {
+        for (Totals* s : {&last, &today, &all}) {
+            recordsReset = recordsReset || s->fastestHand > 0 || s->bestThrowW > 0 || s->bestThrowJ > 0;
+            s->fastestHand = s->bestThrowW = s->bestThrowJ = 0;
+        }
     }
     return any;
 }
@@ -582,6 +660,7 @@ bool Tracker::load(const std::string& path) {
 
 void Tracker::clearAll() {
     last = today = all = Totals{};
+    for (Totals& s : level) s = Totals{};
     eyeHeight = 1.62f;
     std::fill(heightBins_, heightBins_ + kBins, 0.f);
     heightTime_ = heightCheck_ = 0;

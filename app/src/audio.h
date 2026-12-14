@@ -11,6 +11,7 @@
 #include "game.h"
 #include "flight_sound.h"
 #include "sound_levels.h"
+#include "sound_shape.h"
 #include "ima_adpcm.h"
 
 #ifdef __ANDROID__
@@ -23,16 +24,22 @@ public:
     void shutdown();
     void pause();
     void resume();
-    // duck: a crowd sound (the ambience, The Crowd's, the round and match ends), turned down while someone talks
-    void play(const std::string& clip, float gain = 1.f, float pan = 0.f, bool loop = false, bool duck = false);
-    bool cue(const std::string& key, float gain = 1.f, float pan = 0.f);   // an events.txt sound by its name (false: none)
+    // duck: a crowd sound (the ambience, The Crowd's, the round and match ends), turned down while someone talks;
+    // shape: THE BALL'S WEIGHT, HEARD (sound_shape.h: lower, softer, into the arena echo; {}: as recorded)
+    void play(const std::string& clip, float gain = 1.f, float pan = 0.f, bool loop = false, bool duck = false,
+              const SoundShape& shape = {});
+    bool cue(const std::string& key, float gain = 1.f, float pan = 0.f, const SoundShape& shape = {});   // an events.txt sound by its name (false: none)
     // one looping clip at a volume that can change every frame (The Crowd's crowd sound); 0 stops it
     void setLoop(const std::string& clip, float gain, bool duck = false);
     // local: the listener's player index (HitPlayer names the victim, RoundEnd / MatchEnd the winner)
     // ours: the event is on the listener's side (they were hit, their team won); right: the listener's right, flat;
     // watching: the listener isn't playing in this match (the lobby's bots, spectating); how loud each sound plays,
     // playing or watching: sound_levels.h (a ball's sounds in a match at one level, whoever's ball and wherever)
-    void onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right = {0, 0, 1}, bool watching = false);
+    // shape: THE BALL'S WEIGHT, HEARD (0.3.30): the game gives one to a ball's own sounds with BALL SOUND BY SIZE on
+    void onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right = {0, 0, 1}, bool watching = false,
+                 const SoundShape& shape = {});
+    // THE SWELL (0.3.30, sound_shape.h makeSwell): a ball growing; depth: how far it has grown (0 .. 1), echo: its send
+    void playSwell(float depth, float gain, float pan, float echo = 0.f);
     // CLIP SOUND (0.3.28, clip.h): what onEvent plays for an event (its sound's name, how loud, where), without playing
     // it; a sound's samples (48 kHz, read once: the game's thread only); events.txt read (init does; a picture made on a
     // PC without the sound started needs it)
@@ -96,7 +103,10 @@ private:
     std::vector<float> sfx_;      // (the game's sounds, mixed apart each block)
     std::atomic<float> flightLevel_{1.f};
     struct Clip { std::vector<float> samples; int channels = 1; };   // 48 kHz
-    struct Voice { const Clip* clip; size_t pos; float gainL, gainR; bool loop; bool duck = false; };
+    struct Voice { const Clip* clip; size_t pos; float gainL, gainR; bool loop; bool duck = false; VoiceShape sh = {}; };
+    // THE ARENA ECHO (0.3.30, sound_shape.h): the shaped voices' sends, mixed with the game's sounds (the mixer's own)
+    ArenaEcho echo_;
+    std::vector<float> echoIn_;
     // CROWD UNDER VOICES (owner, 2026-11-10: the crowd drowned a conversation): while anyone else's voice plays, the
     // crowd sounds go down to kDuck, quickly, and come back smoothly once nobody has spoken for kDuckHold
     static constexpr float kDuck = 0.32f, kDuckHold = 0.6f, kDuckAttack = 0.08f, kDuckRelease = 0.5f;

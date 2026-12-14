@@ -34,14 +34,25 @@ Player statistics (2026-10-20; relays and games from 0.3.6 on, older ones never 
   DELETE  14  player -> server  (no body) delete this player's statistics (the player's KEY says whose)
   MYSTATS 15  player -> server  (no body) the player's own career: answered with STATS for host 0xFFFFFFFF, the
                                 player in slot 0 (the game's MY STATS page)
-  MATCH from 0.3.8 hosts has one more byte (34 in all): the match's mode, 0 standard rules, 1 HOTDOG (no shields),
-  2 other custom MATCH OPTIONS. Careers count every mode; the table player_modes keeps each mode apart as well.
+  MATCH from 0.3.8 hosts has one more byte (34 in all): the match's mode, 0 standard rules (LESSER from 0.3.30, below),
+  1 HOTDOG (no shields), 2 other custom MATCH OPTIONS. Careers count every mode; the table player_modes keeps each
+  mode apart as well.
   MATCH from 0.3.9 hosts has four more (38 in all): each slot's points from returns (2 x u16), the hits scored by
   balls the player blocked or punched back. Throws on target are then literal (each throw at most once, returns never:
   GitHub #14), so the checks are: on target <= throws, returns' points <= hits and <= blocks, the other hits <= on
   target. Older hosts (0.3.6-0.3.8) counted a returned ball's hit, strike or block as a throw on target too, so their
   on target can exceed their throws in a real match: it is capped at the throws (accuracy never above 100 %), not
   refused; their hits must still be <= on target. STATS then ends with each slot's points from returns (2 x u32).
+  MATCH from 0.3.30 hosts has one more byte (39 in all): the mode with THE EFFORT CARD's levels (MODE_NAMES: 0 STANDARD,
+  1 HOTDOG, 2 custom, 3 LESSER, 4 HARDER). Byte 33 stays the mode as relays before 0.3.30 know it (0 the standard as it
+  was to 0.3.29, which is LESSER now; 2 anything else, the new STANDARD included). The owner, 2026-12-12: LESSER is
+  the standard as it was, so the standard's records so far are LESSER's and STANDARD's start with 0.3.30: an older
+  host's standard (byte 33 = 0, or no mode byte) is filed as LESSER, and the table's standard rows became LESSER's
+  once (Stats.effort_card_modes; the table meta says it was done).
+  STANDARD from 0.3.31 is the owner's save of 2026-12-13 (WALL GRIP, BANK ASSIST MEDIUM, CURVE ASSIST, AIM ASSIST LOW,
+  BALL GROWTH QUARTER, NATURAL THROWS, PUNCH RETURNS with LIVELY WALLS). 0.3.30's STANDARD (LIVELY WALLS alone) is
+  custom from then on: a 0.3.30 host's mode 0 (HELLO's version below 0.3.31) is filed as custom, and the table's
+  standard rows so far became custom once (Stats.standard_0331), so STANDARD's records are the new STANDARD's alone.
   STATSREQ 11 any -> server     body: a host's virtual address
   STATS   12  server -> asker   body: that host's virtual address (u32), then for slot 0 and 1: known (u8), name
                                 (16), matches, wins, throws, on target, hits, blocks, faced, catches (8 x u32),
@@ -171,7 +182,11 @@ LESSONS = {1: (1, 5, 15), 2: (1, 8, 22), 3: (1, 5, 15), 4: (1, 4, 16), 5: (1, 4,
            21: (0, 7, 10), 22: (0, 7, 10), 23: (0, 7, 10), 24: (0, 9, 12), 25: (1, 3, 15),
            41: (0, 7, 10), 42: (0, 7, 10), 43: (0, 7, 10), 44: (0, 8, 12)}
 DEFENSE_TRIES = (8, 21, 22, 23, 24, 41, 42, 43, 44)   # every try counts: attempts are the lesson's tries
-MODE_NAMES = ('standard', 'hotdog', 'custom')   # MATCH's mode byte (0.3.8)
+MODE_NAMES = ('standard', 'hotdog', 'custom', 'lesser', 'harder')   # MATCH's mode (0.3.8; LESSER and HARDER: 0.3.30)
+MODE_LESSER = 3
+MODE_CUSTOM = 2
+STANDARD_FROM = (0, 3, 31)   # the STANDARD as it is now (the owner's save of 2026-12-13): a host before it meant another
+OLD_MODES = (MODE_LESSER, 1, 2)   # MATCH's byte 33 from hosts before 0.3.30: their standard is LESSER (THE EFFORT CARD)
 SELF = 0xFFFFFFFF           # STATS for MYSTATS: "host" SELF, slot 0 = the asker
 CONFIRM_WINDOW = 60.0       # seconds: a host's result and the other player's confirmation must meet within this
 STAT_FIELDS = ('matches', 'wins', 'throws', 'on_target', 'hits', 'blocks', 'faced', 'catches')
@@ -239,11 +254,16 @@ def clean_name(raw):
 
 
 def app_version(body):
-    """The game's own version after HELLO's name ('' from games before 0.3.11): digits and dots only."""
+    """The game's own version after HELLO's name ('' from games before 0.3.11): its leading digits and dots, so a suffix
+    can't make it later ('0.3.30-pico2' is 0.3.30, not 0.3.302: the code review, 2026-12-13)."""
     if len(body) < 18:
         return ''
-    raw = body[18:18 + min(body[17], 15)]
-    return ''.join(chr(b) for b in raw if chr(b).isdigit() or b == ord('.'))
+    out = []
+    for b in body[18:18 + min(body[17], 15)]:
+        if not (chr(b).isdigit() or b == ord('.')):
+            break
+        out.append(chr(b))
+    return ''.join(out)
 
 
 def version_tuple(v):
@@ -320,11 +340,61 @@ class Stats:
         for table in ('players', 'player_modes'):   # (0.3.9: the points from returns)
             if 'return_hits' not in [r[1] for r in self.db.execute('PRAGMA table_info(%s)' % table)]:
                 self.db.execute('ALTER TABLE %s ADD COLUMN return_hits INTEGER DEFAULT 0' % table)
+        # (changes made to the table once, by name, with when: 0.3.30)
+        self.db.execute('CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, done INTEGER)')
         self.db.commit()
+        self.effort_card_modes()
+        self.standard_0331()
         self.reapply_deletions()
         self.purge()
         n = self.db.execute('SELECT COUNT(*) FROM players').fetchone()[0]
         log('stats: %d players (%s)' % (n, os.path.abspath(path)))
+
+    def effort_card_modes(self):
+        """THE EFFORT CARD (0.3.30; the owner, 2026-12-12: "the stats so far move to LESSER's table"): LESSER is the
+        standard as it was to 0.3.29 and STANDARD (with LIVELY WALLS) is new, so every standard row so far becomes the
+        player's LESSER row (added into one already there: the counts summed, the higher top speed). Once: the meta
+        row says it was done (a copy of the table from before it, a restored backup, is moved at its first start)."""
+        if self.db.execute("SELECT 1 FROM meta WHERE name = 'effort_card_modes'").fetchone():
+            return
+        fields = STAT_FIELDS + ('return_hits',)
+        old = '(SELECT o.%s FROM player_modes o WHERE o.key = player_modes.key AND o.mode = 0)'
+        moved = self.db.execute('SELECT COUNT(*) FROM player_modes WHERE mode = 0').fetchone()[0]
+        both = self.db.execute('SELECT COUNT(*) FROM player_modes WHERE mode = ? AND key IN '
+                               '(SELECT key FROM player_modes WHERE mode = 0)', (MODE_LESSER,)).fetchone()[0]
+        self.db.execute('INSERT OR IGNORE INTO player_modes (key, mode) SELECT key, ? FROM player_modes WHERE mode = 0',
+                        (MODE_LESSER,))
+        self.db.execute('UPDATE player_modes SET ' + ', '.join('%s = %s + %s' % (f, f, old % f) for f in fields) +
+                        ', top_speed = MAX(top_speed, %s)' % (old % 'top_speed') +
+                        ' WHERE mode = ? AND key IN (SELECT key FROM player_modes WHERE mode = 0)', (MODE_LESSER,))
+        self.db.execute('DELETE FROM player_modes WHERE mode = 0')
+        self.db.execute("INSERT INTO meta (name, done) VALUES ('effort_card_modes', ?)", (int(time.time()),))
+        self.db.commit()   # (all of it or none: one transaction)
+        self.log('stats: THE EFFORT CARD: %d players\' standard records so far are LESSER\'s now (%d added into one '
+                 'already there)' % (moved, both))
+
+    def standard_0331(self):
+        """STANDARD from 0.3.31 (the owner, 2026-12-13: "make STANDARD my new save 2"): 0.3.30's STANDARD, LIVELY WALLS
+        alone, is a custom setup from then on, so every standard row so far becomes the player's custom row (added into
+        one already there: the counts summed, the higher top speed). Once: the meta row says it was done (a restored
+        backup from before it is moved at its first start). After effort_card_modes, which empties mode 0 first."""
+        if self.db.execute("SELECT 1 FROM meta WHERE name = 'standard_0331'").fetchone():
+            return
+        fields = STAT_FIELDS + ('return_hits',)
+        old = '(SELECT o.%s FROM player_modes o WHERE o.key = player_modes.key AND o.mode = 0)'
+        moved = self.db.execute('SELECT COUNT(*) FROM player_modes WHERE mode = 0').fetchone()[0]
+        both = self.db.execute('SELECT COUNT(*) FROM player_modes WHERE mode = ? AND key IN '
+                               '(SELECT key FROM player_modes WHERE mode = 0)', (MODE_CUSTOM,)).fetchone()[0]
+        self.db.execute('INSERT OR IGNORE INTO player_modes (key, mode) SELECT key, ? FROM player_modes WHERE mode = 0',
+                        (MODE_CUSTOM,))
+        self.db.execute('UPDATE player_modes SET ' + ', '.join('%s = %s + %s' % (f, f, old % f) for f in fields) +
+                        ', top_speed = MAX(top_speed, %s)' % (old % 'top_speed') +
+                        ' WHERE mode = ? AND key IN (SELECT key FROM player_modes WHERE mode = 0)', (MODE_CUSTOM,))
+        self.db.execute('DELETE FROM player_modes WHERE mode = 0')
+        self.db.execute("INSERT INTO meta (name, done) VALUES ('standard_0331', ?)", (int(time.time()),))
+        self.db.commit()   # (all of it or none: one transaction)
+        self.log('stats: STANDARD from 0.3.31: %d players\' records at 0.3.30\'s STANDARD are custom now (%d added '
+                 'into one already there)' % (moved, both))
 
     def purge(self, months=24):
         """The privacy policy's promise: statistics go after 24 months unseen (at start and once a day)."""
@@ -780,7 +850,11 @@ class Relay(asyncio.DatagramProtocol):
             winner = body[0]
             rows = [struct.unpack_from('<7H', body, 1 + 14 * k) for k in range(2)]
             score = tuple(body[29:33])
-            mode = body[33] if len(body) >= 34 and body[33] <= 2 else 0   # (0.3.8: the match's mode)
+            old = body[33] if len(body) >= 34 and body[33] <= 2 else 0   # (0.3.8: the match's mode; none before)
+            # (THE EFFORT CARD, 0.3.30: its hosts send the mode at 38; an older host's standard is LESSER's)
+            mode = body[38] if len(body) >= 39 and body[38] < len(MODE_NAMES) else OLD_MODES[old]
+            if mode == 0 and version_tuple(c.app) < STANDARD_FROM:   # (0.3.30's STANDARD: custom from 0.3.31)
+                mode = MODE_CUSTOM
             returns = struct.unpack_from('<2H', body, 34) if len(body) >= 38 else None   # (0.3.9: points from returns)
             players = [self.by_vip.get(v) for v in c.tank]
             if winner > 1 or any(p is None or p.key is None for p in players) or players[0].key == players[1].key:
@@ -871,9 +945,9 @@ class Relay(asyncio.DatagramProtocol):
         for k in range(2):
             throws, on_target, hits, blocks, faced, catches, top = p['rows'][k]
             st.add(p['keys'][k], p['names'][k], k == p['winner'], (throws, on_target, hits, blocks, faced, catches), top,
-                   p.get('mode', 0), p.get('returns', (0, 0))[k])
+                   p['mode'], p.get('returns', (0, 0))[k])
         self.log('stats: %s beat %s (host %s, confirmed, %s)' % (p['names'][p['winner']], p['names'][1 - p['winner']],
-                                                                 p['host'].name, MODE_NAMES[p.get('mode', 0)]))
+                                                                 p['host'].name, MODE_NAMES[p['mode']]))
 
     def sweep(self):
         now = time.monotonic()
@@ -1033,7 +1107,7 @@ class Crowd:
                 r = st_db.get(p.key) if p is not None and p.key else None
                 m.career[k] = None if r is None else {'matches': r[1], 'wins': r[2], 'throws': r[3], 'on': r[4],
                                                       'blocks': r[6], 'faced': r[7], 'top': round(r[9] * 0.036)}
-                if r is not None:
+                if r is not None:   # (by name: 'lesser' and 'harder' too from 0.3.30; the page shows HOTDOG's record)
                     m.career[k]['modes'] = {MODE_NAMES[md]: {'matches': v[0], 'wins': v[1]}
                                             for md, v in st_db.modes(p.key).items() if md < len(MODE_NAMES)}
         for k in range(2):

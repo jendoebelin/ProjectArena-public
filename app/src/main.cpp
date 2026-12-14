@@ -695,8 +695,8 @@ struct App {
     // hand's last reading taken as good, held in place of an impossible one since heldSince, its last log line)
     double inputSwitchAt = -10;
     // (prevAt: when the reading before this one was taken, the headset's display time; oddAt: when it last jumped or
-    // went unseen)
-    struct Steady { HandInput last{}; bool ok = false; double heldSince = -1, loggedAt = -10, prevAt = 0, oddAt = -10; } steady[2];
+    // went unseen; lastT: the placement, trackToWorld, last was read under)
+    struct Steady { HandInput last{}; bool ok = false; double heldSince = -1, loggedAt = -10, prevAt = 0, oddAt = -10; Pose lastT{}; } steady[2];
     // KEEP THE CONTROLLER (keepController): each hand's grip as the headset gives it this frame (its controller's, or the
     // bare hand's), and each controller hand's last reading after steadyControllers and when it was last in use
     Pose headGrip[2];
@@ -773,6 +773,8 @@ struct App {
     bool shapesStarted = false;
     bool noApart = false;
     bool noTwist = false;   // pictures, --notwist: FOREARM TWIST off
+    bool noRest = false;    // pictures, --norest: AT REST off (an untracked hand as before: the bind pose, no glove)
+    bool noBend = false;    // pictures, --nobend: THE WRIST BENDS off (a cuff as before: fixed on the hand)
     bool shotHitboxes = false;   // pictures, --hitboxes: the knuckle guards' and shields' hit boxes drawn over them
     bool shotKnuckles = false;   // pictures, --knuckles: the knuckle glass on every hand, outside a match too
     float shotArmScale = -1.f;   // (pictures, --armscale: every avatar's arms sized this; THE REACH)
@@ -782,6 +784,13 @@ struct App {
     mutable int apartNext = 0;
     // open art set only (absent in the original set): glossy floor + its mirrored light sources, additive glow layers
     Model floor, floorReflect, courtFx, envFx;
+    // THE FLOOR IN ONE PASS (floorBakeReady): one quad over the court, drawn from the floor's bake; the foul line's move it
+    // was baked with (NAN: not yet), and a bake that failed (the old way then, for good)
+    Model floorQuad;
+    Model floorSides;            // (the floor's buffers, its sections' upright faces: Model::sideSections; not its own)
+    uint64_t floorSidesSkip = ~0ull;   // (the sections whose sides aren't drawn: under the underlay, or none)
+    float floorBakeMove = NAN;
+    bool floorBakeFailed = false;
     Model deck[4];   // THE DECK: each room's solid floor out to the stands (made when first drawn; drawDeck)
     Model stadiumFx, floorReflectEnv;   // the stadium's light beams / halos and its reflection in the floor (not in PASSTHROUGH)
     Model courtOutline;                 // PASSTHROUGH > OUTLINE: the neon edges and the floor lines
@@ -933,7 +942,7 @@ struct App {
     // (effort.h). Kept in effort.cfg on this headset; never sent anywhere (the owner, 2026-12-05)
     effort::Tracker effort;
     bool effortView = false;        // MY STATS: CAREER (false) or EFFORT
-    int effortSpan = 0;             // ... LAST MATCH, TODAY, ALL TIME
+    int effortSpan = 0;             // ... LAST MATCH, TODAY, ALL TIME; BY LEVEL (3, 0.3.30)
     double effortEraseArmedUntil = 0;
     // the body map's texture (body_map.h): its pixels worked out at first use, coloured again when the colours change
     GLuint effortBodyTex = 0;
@@ -1095,8 +1104,20 @@ struct App {
     // AMBIENT OCCLUSION too), 2 FLOOR REFLECTIONS off, 3 SMOOTH EDGES 4X down to 2X (never off since 2026-12-05); each
     // step only after 3 s more of drops
     int gfxGuard = 0;
+    // AVATAR LIGHT's step (the PICO build's frame-rate guard, its first: the owner, 2026-12-11): taken once, kept for the
+    // rest of the session (no change 3 s into every match on a headset that can't hold its rate); the avatar builder keeps
+    // the full look
+    bool avLightStep = false;
+    bool avStepTesting = false;   // ("avatar_step" pushed: the step on and off by itself, the guard standing back)
+    // the switch measured (the owner, 2026-12-12: "get a measurement for how quickly the switch happens after it is
+    // triggered, this should be seamless"): frames handed to the headset, and the decision's frame and time until the
+    // first frame drawn the new way (avLightSet, avSwitchWatch)
+    uint64_t frameNo = 0, avSwitchFrame = 0;
+    bool avSwitchPending = false;
+    double avSwitchT = 0;
     int profSkip = 0;   // GPU PROFILE (developer): the part of the arena left out now (PROF_*; 0 none)
     bool profiling = false;   // (a GPU PROFILE running: the frame-rate guard stands back)
+    bool picoProfWant = false;   // (PICO: GRAPHICS TEST pressed: the profile starts once the menus are closed)
     // GPU PROFILE's word in the headset (the owner, 2026-12-03: "i cannot tell when they are done"): HOLD STILL and the
     // seconds left while it runs, DONE after it, where you were looking when each came up; empty: nothing shown
     std::string profNote;
@@ -1116,6 +1137,15 @@ struct App {
     // BALL IN FLIGHT (0.3.24): hear the balls that can hurt you as they fly (SETTINGS > VOICE AND MUTES > BALL SOUND);
     // which ball each of the mixer's flight voices is playing (-1 none)
     bool ballSound = true;
+    // BUZZ BY BALL SIZE (0.3.30's item 9; the owner, 2026-12-12: "heavier balls should get heavier feedback"): this
+    // headset's own, off until the owner has tried it (a feel change: an option first). settleAt: the second, softer
+    // pulse after a grab or catch, the ball settling in the hand
+    bool buzzBySize = false;
+    double settleAt[2] = {0, 0}; float settleAmp[2] = {0, 0}, settleDur[2] = {0, 0};
+    // THE BALL'S WEIGHT, HEARD (0.3.30, sound_shape.h; SETTINGS > VOICE AND MUTES > BALL SOUND BY SIZE, settings.cfg
+    // ballsize=): a ball's own sounds lower, softer and with more echo as it grows and with WEIGHT: HEAVY, a swell when it
+    // grows. Each player's own; off until the owner decides
+    bool ballSoundSize = false;
     // MUSIC (0.3.24; the owner, 2026-11-21: "by default the background music is on for the main menu and off any other
     // time. Allow a toggle to turn off at menu and to turn on during game"; "also allow volume up and down"): SETTINGS'
     // MUSIC row (settings.cfg musicmenu=, musicgame=, musicvol=)
@@ -1205,24 +1235,39 @@ struct App {
     int optFoulShift = 0;          // FOUL LINE (0.3.20): -2 .. +2 steps of 0.5 m, + LONGER (toward the centre)
     // ROOMS AND THEIR OPTIONS (0.3.21): SHIELDS ALWAYS ON (MAIDEN), AIM ASSIST (-1 the rules'), STRIKE ZONE, BALL GROWTH
     bool optMaiden = false;
-    int optAim = -1, optZone = 1, optGrowth = 3;
+    int optAim = 1, optZone = 1, optGrowth = 1;   // (AIM ASSIST LOW, BALL GROWTH QUARTER: the STANDARD from 0.3.31)
     int optRounds = 2;             // ROUNDS: rounds to win, 1 to 5 (BEST OF 1 to 9)
     int optBotPlay = 0;            // BOT STYLE: 0 BRAWLER, 1 DUELLIST (with the bot's level)
     bool roundsPad = false;        // ... BEST OF typed on a number pad (digits only)
     int optShieldSize = 0;         // SHIELD SIZE: 0 REGULATION .. 4 DOUBLE
     int optBallFeel = BALL_FEEL_DEFAULT;   // BALL FEEL: BALL_* bits
     bool roomBallPage = false;     // ... its four switches, a page of the room's own
-    bool optWallsLively = false, optWallGrip = false;   // BOUNCES (0.3.22): WALLS: LIVELY, WALL GRIP
-    int optBankAssist = 0;         // ... BANK ASSIST: 0 OFF, 1 LOW, 2 MEDIUM, 3 HIGH
-    int optThrowPower = 0, optKnuckleReturns = 0;
+    bool optWallsLively = true, optWallGrip = true;   // BOUNCES (0.3.22): WALLS: LIVELY, WALL GRIP (LIVELY the standard, 0.3.30;
+                                                     // WALL GRIP, BANK ASSIST MEDIUM, NATURAL, PUNCH and CURVE ASSIST, 0.3.31)
+    int optBankAssist = 2;         // ... BANK ASSIST: 0 OFF, 1 LOW, 2 MEDIUM, 3 HIGH
+    int optThrowPower = 1, optKnuckleReturns = 1;
     int optGutter = 1;             // THE GUTTER (0.3.27): 0 OFF, 1 12 CM (the standard), 2 25 CM, 3 40 CM
-    bool optWallsClassic = false, optCurveAssist = false;   // WALLS: CLASSIC, CURVE ASSIST (0.3.27)
+    bool optWallsClassic = false, optCurveAssist = true;   // WALLS: CLASSIC, CURVE ASSIST (0.3.27)
     bool optAimOffWalls = false;                            // AIM OFF WALLS (0.3.27)
     // SIMPLE SETUP (0.3.26): a room's page opens SIMPLE (its presets) until CUSTOM SETTINGS is chosen (remembered:
     // settings.cfg customsetup=); MY SAVES, three slots of your own settings for each room (roomsave=), empty: none;
     // joining a room whose rules are none of its presets, told what they are, once (roomToldFor: that host)
     bool customSetup = false, customSetupRead = false, roomSavesPage = false;
+    // (THE EFFORT CARD, 0.3.30: CHANGE ROOM opens the room's card, whichever page is remembered; the owner, 2026-12-12:
+    // "this card should be easily accessible when changing room settings for the host")
+    bool cardFirst = false;
+    uint32_t restartsFor = 0; uint8_t restartsSeen = 0;   // (APPLY NOW & START NEW MATCH, 0.3.30: hostRestartNotice)
     std::vector<int> roomSaves[4][3];
+    // SEND MY SETTINGS (0.3.30): MY SAVES' SEND (and a guest's page of it, sendOpen): what goes (0-2 a slot, 3 the
+    // settings as they are now), a page to choose whom when several here take them (sendPick >= 0), the last sent; and
+    // settings someone sent us, waiting for our answer (one at a time), its page up, and whether the menu opened for it
+    bool sendOpen = false;
+    int sendPick = -1, sendLastWhat = -1;
+    uint32_t sendLastTo = 0;
+    double sendLastAt = -100;
+    bool offerHave = false, offerOpen = false, offerMenu = false;
+    Net::SettingsOffer offer;
+    std::vector<Net::Person> sendFake;   // self-test pictures only (--menu roomsavessend, sendpick, sendpage)
     uint32_t roomToldFor = 0;
     double roomJoinedAt = 0;   // (0.3.25, on the same page) THROW POWER: NATURAL, KNUCKLE RETURNS: PUNCH
     bool roomBouncePage = false;   // ... its page
@@ -1262,7 +1307,9 @@ struct App {
     float rawTrigger[2] = {0, 0};   // the triggers as pulled (the open menu zeroes the game's copy)
     uint32_t stateKey = 0xFFFFFFFFu;   // net mode / tank slot / spectating: a change closes the menu and director panel
     int cfgVersion = 0;             // settings.cfg cfgver= (2: older files may hold a test server address; 3: gauntlet pitch default;
-                                    // 9: BALL LOOK-AHEAD on by default; 10: FIST BUMP FIRST on by default)
+                                    // 9: BALL LOOK-AHEAD on by default; 10: FIST BUMP FIRST on by default;
+                                    // 12: LIVELY WALLS the standard, THE EFFORT CARD, 0.3.30;
+                                    // 13: STANDARD as the owner's save of 2026-12-13, 0.3.31)
     uint32_t reportWho = 0;
     char reportName[17] = {};
     int reportWhy = -1;
@@ -1312,6 +1359,17 @@ struct App {
     double pointSince = -1, pointLast = -1e9, pointOnAt = 0, pointSeenAt = -1e9, pointAlmostAt = 0;
     bool pointTalk = false, pointSeenOut = false, pointUnseenLogged = false;
     int pointFrames = 0;
+    // THE TALK PANEL (0.3.30; updateTalkPanel): done for good (settings.cfg talkintro: talked once, or NO THANKS); up now,
+    // where (in front of you, low; following you when it falls out of view), since when, and wanted since; NO THANKS
+    // under the pointer, the panel under it; the trigger, pinches and pokes as last frame (a press is a change). THE TALK
+    // BUTTON LIT: where its light was drawn on your controller, and when (drawControllerAt; the line from the panel ends
+    // there)
+    bool talkIntroDone = false, talkPanelUp = false, talkHover = false, talkOnPanel = false, talkMoving = false;
+    Pose talkPanelPose;
+    double talkPanelAt = 0, talkWantSince = -1, talkStepAt = 0, talkLitT = -1;
+    bool talkPrevTrig = true, talkPrevPinch[2] = {true, true}, talkPrevPoke[2] = {true, true};
+    Vec3 talkLitAt;
+    bool shotTalk = false;   // (pictures, --scene talk: the panel up where you stand)
     double voiceLogAt = 0;
     std::vector<int16_t> micBuf;
     std::map<uint32_t, double> spokeAt;   // speaker -> last voice frame (talking indicators)
@@ -1404,6 +1462,10 @@ static void loadEffort(App& a) {
     // (the log says only that it was read: a bug report sends the log, and the effort never leaves the headset)
     if (d && a.effort.load(std::string(d) + "/effort.cfg")) LOGI("effort: effort.cfg read");
     a.effort.setDay(localDate());
+    if (a.effort.recordsReset) {   // (0.3.30: a file from before the held speed, its records left out; written so once)
+        LOGI("effort: FASTEST HAND and STRONGEST THROW from before 0.3.30 left out");
+        saveEffort(a);
+    }
 }
 
 #ifdef __ANDROID__
@@ -2695,6 +2757,9 @@ static void setRoundWrist(App& a, int h);
 static bool initContent(App& a) {
     const double loadStart = nowSeconds();   // (the log says how long loading took: compressed assets, 2026-10-18)
     if (!a.gfx.init()) return false;
+#ifdef PA_PICO   // (AVATAR LIGHT made and warmed at load: the guard's step with no hitch; the owner, "this should be seamless")
+    a.gfx.prepareAvatarLight();
+#endif
     bool ok = a.gfx.loadModel("arena", a.arena);
     a.gfx.loadModel("environment", a.environment);
     a.gfx.loadModel("projectile", a.projectile);
@@ -2799,7 +2864,7 @@ static bool initContent(App& a) {
             snprintf(n, sizeof n, "av_gear_%da_%c", avatar::kGearHoplite, bk); part(n); loadSwing(a, n);  // (the HOPLITE HELM's horsehair)
             snprintf(n, sizeof n, "av_gear_%dc_%c", avatar::kGearHoplite, bk); part(n);                     // (and with a country: the helm,
             snprintf(n, sizeof n, "av_gear_%dac_%c", avatar::kGearHoplite, bk); part(n); loadSwing(a, n); // its horsehair)
-            snprintf(n, sizeof n, "av_bottom_%dc_%c", avatar::kLowerHoplite, bk); part(n); loadSwish(a, n);  // (the HOPLITE SKIRT's)
+            snprintf(n, sizeof n, "av_bottom_%dc_%c", avatar::kLowerHoplite, bk); part(n); loadSwish(a, n);  // (the HOPLITE PTERUGES')
             for (int k = 1; k < avatar::fieldCount(avatar::F_MASK); ++k) {
                 snprintf(n, sizeof n, "av_mask_%d_%c", k, bk); part(n); if (k == 4) loadSwing(a, n);
             }
@@ -2902,6 +2967,7 @@ static std::vector<uint8_t> packWarps(const App& a);
 static bool unpackWarps(App& a, const std::vector<uint8_t>& b);
 static void savePlayerName(App& a, const char* name);
 static void saveSettings(App& a);
+static void avLightSet(App& a, bool on, const char* why);
 static void applyBot(App& a);   // (NEW BOT)
 static void newBot(App& a, bool told);
 static void closeBuilder(App& a);
@@ -2909,7 +2975,7 @@ static void updateBuilder(App& a, PlayerInput& in);
 
 // ------------------------------------------------------------------ bug reports
 static const char* kBugCats[6] = {"GAMEPLAY", "MULTIPLAYER", "AVATAR / OUTFIT", "MENUS / TEXT", "GRAPHICS", "OTHER"};
-static const char* kAppVersion = "0.3.29";   // (0.3.20: the Meta competition build)
+static const char* kAppVersion = "0.3.31";   // (0.3.20: the Meta competition build)
 // A scrolling texture's offset, kept in [0, 1) (the textures repeat, so it looks the same). The headset's fragment
 // shader works at medium precision (16-bit floats): an offset that grows with the time played lost its fractions after
 // some minutes, and the ball's and fireballs' plasma broke into big square blocks (a tester's report, 2026-11-02).
@@ -3055,6 +3121,15 @@ enum { PROF_NONE, PROF_REFLECT, PROF_ACCENTS, PROF_FLOOR, PROF_ENV, PROF_ARENA, 
        PROF_MIRRORFULL,             // (0.3.28: the builder's mirror's figure at full detail, as in 0.3.27, where it is light)
        PROF_SHOWCASEFULL,           // (0.3.28: the title's figure's lower body at full detail, as before: what the lighter one saves)
        PROF_FLOORLIVE,              // (the floor trial's measurement build: the floor's reflection by the live mirrors, as before)
+       PROF_PLAYERSFAR,             // (PICO 382: every player, your own gauntlets too, with its lighter triangles: the
+                                    // players' triangles apart from how they are lit, beside CHARLIGHT)
+       PROF_OWNHANDS,               // (PICO 382: your own gauntlets and hands left out, the ones drawn nearest the eyes)
+       PROF_OWNLOOK,                // (PICO 382: your own gauntlets in a new install's look, not your own)
+       PROF_FOVOFF,                 // (PICO 383: FOVEATION off: what foveation saves, and that PICO's applies it)
+       PROF_LEANFULL, PROF_LEANONE, // (a file saying "lean": THE LEAN SHADER's programs, one for each kind of surface, against
+       PROF_LEANGLOSS, PROF_LEANMATH,  // the full shader, 383's one lean program, without the lit program for no gloss, and
+                                    //  with the stadium's reflection worked out, not looked up; only those, three times)
+       PROF_AVLIGHT,                // (AVATAR LIGHT: the players drawn with its program, 0.3.28's lighting, no blinking)
        PROF_COUNT };
 static const char* const kProfName[PROF_COUNT] = {"", "floor reflections", "team accents", "floor", "stadium", "arena glass",
                                                    "glow layers", "crowd", "jumbotron", "players", "balls", "effects",
@@ -3062,45 +3137,144 @@ static const char* const kProfName[PROF_COUNT] = {"", "floor reflections", "team
                                                    "frosted strike zones", "back walls' hex", "builder's mirror", "builder's panels",
                                                    "character lighting (as 0.3.27)", "mirror's figure light (as 0.3.27: full)",
                                                    "title avatar's lower body light (as before: full)",
-                                                   "floor reflections baked (as before: live mirrors)"};
+                                                   "floor reflections baked (as before: live mirrors)",
+                                                   "players' lighter triangles", "your own gauntlets", "your look as the default",
+                                                   "foveation off",
+                                                   "lean: the full shader", "lean: one lean program",
+                                                   "lean: the program for no gloss", "lean: the reflection looked up",
+                                                   "players in 0.3.28's lighting"};
+// (2026-12-12: the program for no gloss and the look-up answered on MOJO; now the full shader and 383's one program, the
+// PICO 4's two known points, and AVATAR LIGHT, three times)
+static const int kProfLeanOrder[] = {PROF_LEANFULL, PROF_LEANONE, PROF_AVLIGHT, PROF_LEANFULL, PROF_LEANONE, PROF_AVLIGHT,
+                                     PROF_LEANFULL, PROF_LEANONE, PROF_AVLIGHT};
 // (in front of where you look now, a little low: it stays there, so it is read without chasing your head)
 static void profNoteHere(App& a, const char* s) {
     a.profNote = s;
     a.profNoteAt = {a.viewHead.q, a.viewHead.p + a.viewHead.q.rotate({0, -0.22f, -1.4f})};
 }
+// GRAPHICS TEST (PICO 382, the PICO 4's frame rate; the owner, 2026-12-11: "build the 382 test build for him", one run
+// of a couple of minutes, nothing for the tester to set): GRAPHICS TEST on GRAPHICS AND VIEW, pressed in a practice
+// match, starts this profile once the menu is closed, at PICO's GRAPHICS defaults for the run (his own back after),
+// only the parts its order names, each left out in turn for a shorter time, the progress on the note in front of him,
+// and at the end one summary line (a bug report's last 58 kB holds it) and the REPORT BUG page open on GRAPHICS for him
+// to send. The menu opened during it stops it (what drops then is the menu's own cost)
+// (PICO 383, the owner, 2026-12-11: "lets make sure that if we are handing him a task it's going to be worthwhile"):
+// its own order, the comparison that matters first (a run cut short still has it). 383's answer: the lean shader about
+// +45 % (35 > 51 a second), the stadium the dearest part left, foveation worth keeping (50 > 37.5 without it)
+// (PICO 384, the owner: the PICO 4 at 72 "without losing all of the work we have already done to make it look better"):
+// dev's lean programs, one for each kind of surface, against 383's one lean program, three times; then once each the
+// lit draws without gloss back on the lit program (the point is registers, dearer on the Adreno 650) and the stadium's
+// reflection worked out, not looked up; then, the lean programs on, the big surfaces again: 10 parts, about 80 s
+// (384 held, never sent: the owner, "no more back and forth". The build for him is the one we believe is ready, the
+// combined route, 2026-12-12: "Yes, that one". Its test: every all-drawn window the full look; AVATAR LIGHT three times,
+// what the guard's step saves; then the big surfaces as 383 measured them, and the team accents and the jumbotron
+// (blended: on his PICO 4 those cost 3 to 7 times what they do on MOJO, the opaque about twice; the next cuts aim at
+// both): what each costs, and what's left if it falls short. The program for no gloss and the look-up: answered on
+// MOJO. 10 parts, about 80 s)
+static int defaultMsaa();   // (SMOOTH EDGES' default for this headset)
+#ifdef PA_PICO
+static const int kTestOrder[] = {PROF_AVLIGHT, PROF_AVLIGHT, PROF_AVLIGHT, PROF_ENV, PROF_PLAYERS,
+                                 PROF_FLOOR, PROF_ARENA, PROF_GLOWS, PROF_ACCENTS, PROF_JUMBO};
+static const int kTestParts = (int)(sizeof kTestOrder / sizeof kTestOrder[0]);
+#endif
 static void gpuProfile(App& a, double t) {
     const char* const* kName = kProfName;
     static double checkAt = 0, stepAt = 0, doneAt = 0;
     static int step = -1, frames = 0;
-    static bool builderOnly = false;
+    static bool builderOnly = false, leanRun = false, leanWas = false, gtest = false;   // (gtest: PICO's GRAPHICS TEST)
+    auto partAt = [&](int idx) -> int {   // the part measured at place `idx` of the run (PROF_COUNT: past the last)
+#ifdef PA_PICO
+        if (gtest) return idx < kTestParts ? kTestOrder[idx] : (int)PROF_COUNT;
+#endif
+        const int nParts = leanRun ? (int)(sizeof kProfLeanOrder / sizeof kProfLeanOrder[0]) : PROF_PLAYERSFAR - 1;   // (not "lean": as before)
+        return idx >= nParts ? (int)PROF_COUNT : leanRun ? kProfLeanOrder[idx] : idx + 1;
+    };
+    auto leanBack = [&]() {   // (the lean programs as they are for play, and the player's own lean setting)
+        a.gfx.setLeanEnvironment(leanWas);
+        a.gfx.setLeanSplit(true);
+        a.gfx.setLeanNoGloss(true);
+        a.gfx.setLeanEnvMath(false);
+    };
+#ifdef PA_PICO
+    static const int kRunMax = 32;
+    static float fpsAll[kRunMax], fpsWithout[kRunMax];   // (by place in the run: a part measured more than once keeps each)
+    static int keepFov = 3, keepMsaa = 0, keepBloom = 1, keepReflect = 1, keepGrade = 1;
+    static bool leanDone = false, byButton = false;
+    // (GRAPHICS TEST: the GRAPHICS as they were before the test, back after it)
+    auto restore = [&]() { a.gfxFoveation = keepFov; a.gfxMsaa = keepMsaa; a.gfxBloom = keepBloom; a.gfxReflect = keepReflect; a.gfxGrade = keepGrade; };
+    if (leanDone && !a.bugOpen && !a.menuOpen) { a.profNote.clear(); leanDone = false; }   // (DONE kept up until the report is sent)
+    if (step >= 0 && gtest && byButton && (a.menuOpen || a.settingsOpen || a.builderOpen)) {   // (the menu opened: stopped)
+        a.profSkip = 0;
+        step = -1;
+        a.profiling = false;
+        restore();
+        leanBack();
+        profNoteHere(a, "GRAPHICS TEST STOPPED: THE MENU OPENED");
+        doneAt = t;
+        LOGI("gpuprof: stopped (the menu opened)");
+        return;
+    }
+#endif
     if (doneAt > 0 && t - doneAt > 12.0) { a.profNote.clear(); doneAt = 0; }   // (DONE shown 12 s)
     if (step < 0) {
-        if (t < checkAt) return;
-        checkAt = t + 2.0;
-        const char* dir = dataDir(a);
-        if (!dir) return;
-        const std::string f = std::string(dir) + "/gpu_profile";
-        FILE* fp = fopen(f.c_str(), "rb");
-        if (!fp) return;
-        char want[16] = {};
-        const size_t got = fread(want, 1, sizeof want - 1, fp);
-        fclose(fp);
-        builderOnly = got >= 7 && std::strncmp(want, "builder", 7) == 0;
-        if (builderOnly && !a.builderOpen) return;   // (kept until the builder opens)
-        // (the builder's kept until its profile is done: opened a moment at the title and closed again, it had been
-        // used up before the builder was opened in the match, 2026-12-02)
-        if (!builderOnly) {
-            std::remove((f + ".done").c_str());
-            std::rename(f.c_str(), (f + ".done").c_str());
+        bool picoRun = false;
+        leanRun = false;
+#ifdef PA_PICO
+        if (a.picoProfWant) {
+            if (a.menuOpen || a.settingsOpen || a.builderOpen) return;   // (measured with the menus closed)
+            a.picoProfWant = false;
+            picoRun = true;
+            builderOnly = false;
         }
+        byButton = picoRun;   // (the "measure" file's run, to test it, goes on with a menu up)
+#endif
+        if (!picoRun) {
+            if (t < checkAt) return;
+            checkAt = t + 2.0;
+            const char* dir = dataDir(a);
+            if (!dir) return;
+            const std::string f = std::string(dir) + "/gpu_profile";
+            FILE* fp = fopen(f.c_str(), "rb");
+            if (!fp) return;
+            char want[16] = {};
+            const size_t got = fread(want, 1, sizeof want - 1, fp);
+            fclose(fp);
+            builderOnly = got >= 7 && std::strncmp(want, "builder", 7) == 0;
+            leanRun = got >= 4 && std::strncmp(want, "lean", 4) == 0;
+            if (builderOnly && !a.builderOpen) return;   // (kept until the builder opens)
+            // (the builder's kept until its profile is done: opened a moment at the title and closed again, it had been
+            // used up before the builder was opened in the match, 2026-12-02)
+            if (!builderOnly) {
+                std::remove((f + ".done").c_str());
+                std::rename(f.c_str(), (f + ".done").c_str());
+            }
+#ifdef PA_PICO
+            picoRun = got >= 7 && std::strncmp(want, "measure", 7) == 0;   // (a file saying "measure": as the button, to test it)
+#endif
+        }
+        gtest = picoRun;
+#ifdef PA_PICO
+        for (int k = 0; k < kRunMax; ++k) fpsAll[k] = fpsWithout[k] = -1.f;
+        leanDone = false;
+        if (gtest) {   // PICO's GRAPHICS defaults for the run, whatever the player has set
+            keepFov = a.gfxFoveation; keepMsaa = a.gfxMsaa; keepBloom = a.gfxBloom; keepReflect = a.gfxReflect; keepGrade = a.gfxGrade;
+            a.gfxFoveation = 3; a.gfxMsaa = defaultMsaa(); a.gfxBloom = a.gfxReflect = a.gfxGrade = 1;
+            a.gfxGuard = 0;   // (and nothing stepped down by the frame-rate guard)
+        }
+#endif
         step = 0;
         stepAt = t;
         frames = 0;
         doneAt = 0;
         a.profiling = true;
-        profNoteHere(a, "GPU PROFILE: HOLD STILL");
+        profNoteHere(a, gtest ? "GRAPHICS TEST: KEEP PLAYING" : "GPU PROFILE: HOLD STILL");
         a.audio.play("oa_RoundStart", 0.7f);
-        LOGI("gpuprof: start%s, all drawn", builderOnly ? " (the avatar builder open)" : "");
+        if (leanRun || gtest) {   // (all drawn: the lean programs, one for each kind of surface; the player's own setting back after)
+            leanWas = a.gfx.leanEnvironment();
+            a.gfx.setLeanEnvironment(true);
+            a.gfx.setLeanSplit(true);
+        }
+        LOGI("gpuprof: start%s, all drawn", builderOnly ? " (the avatar builder open)" : gtest ? " (GRAPHICS TEST)" : leanRun ? " (lean)" : "");
     }
     if (builderOnly && !a.builderOpen) {
         a.profSkip = 0;
@@ -3111,40 +3285,88 @@ static void gpuProfile(App& a, double t) {
         LOGI("gpuprof: stopped (the avatar builder closed; again from the start when it opens)");
         return;
     }
-    {   // the seconds left: each part 4 s with everything, then 6 s without it
-        const double left = (PROF_COUNT - 1) * 10.0 - (step / 2) * 10.0 - ((step & 1) ? 4.0 : 0.0) - (t - stepAt);
-        char buf[64];
-        std::snprintf(buf, sizeof buf, "GPU PROFILE: HOLD STILL - %d S LEFT", std::max(1, (int)std::ceil(left)));
+    // (each part: everything drawn, then without it; the GRAPHICS TEST 3 s and 5 s, else 4 s and 6 s)
+    const double allFor = gtest ? 3.0 : 4.0, withoutFor = gtest ? 5.0 : 6.0;
+    {   // the seconds left, and (GRAPHICS TEST) which part of how many
+        int after = 0, done = 0, total = 0;
+        for (int idx = 0; partAt(idx) < PROF_COUNT; ++idx) {
+            ++total;
+            if (idx > step / 2) ++after;
+            else if (idx < step / 2) ++done;
+        }
+        const double left = after * (allFor + withoutFor) + ((step & 1) ? withoutFor : allFor + withoutFor) - (t - stepAt);
+        char buf[80];
+        if (gtest)
+            std::snprintf(buf, sizeof buf, "GRAPHICS TEST %d OF %d: KEEP PLAYING - %d S LEFT", done + 1, total, std::max(1, (int)std::ceil(left)));
+        else
+            std::snprintf(buf, sizeof buf, "GPU PROFILE: HOLD STILL - %d S LEFT", std::max(1, (int)std::ceil(left)));
         a.profNote = buf;
     }
     if (t - stepAt >= 1.0) ++frames;   // (the step's own frames, from its second second: the part's change settled)
-    const bool without = (step & 1) != 0;   // (even steps: everything; odd: part step / 2 + 1 left out)
-    if (t - stepAt >= (without ? 6.0 : 4.0)) {
-        LOGI("gpuprof:   %.1f fps", frames / std::max(0.5, t - stepAt - 1.0));
+    const bool without = (step & 1) != 0;   // (even steps: everything; odd: part partAt(step / 2) left out)
+    if (t - stepAt >= (without ? withoutFor : allFor)) {
+        const float fps = (float)(frames / std::max(0.5, t - stepAt - 1.0));
+        LOGI("gpuprof:   %.1f fps", fps);
+#ifdef PA_PICO
+        if (step / 2 < kRunMax) (without ? fpsWithout : fpsAll)[step / 2] = fps;
+#endif
         ++step;
         stepAt = t;
         frames = 0;
-        const int part = step / 2 + 1;
+        const int part = partAt(step / 2);
         if (part >= PROF_COUNT) {
             a.profSkip = 0;
             step = -1;
             a.profiling = false;
+            if (leanRun || gtest) leanBack();   // (leanRun and gtest kept for the summary; both set again at the next start)
             if (builderOnly)
                 if (const char* dir = dataDir(a)) {
                     const std::string f = std::string(dir) + "/gpu_profile";
                     std::remove((f + ".done").c_str());
                     std::rename(f.c_str(), (f + ".done").c_str());
                 }
-            profNoteHere(a, "GPU PROFILE DONE - THANK YOU");
             a.audio.play("oa_MatchEndWin", 0.8f);
-            doneAt = t;
             LOGI("gpuprof: done");
+#ifdef PA_PICO
+            {   // the numbers in one line, in the run's order: each part, the frames a second with everything drawn > without it
+                char head[160];
+                std::snprintf(head, sizeof head, "%s, %dx%d, foveation %d, smooth edges %d:", gtest ? "GRAPHICS TEST" : "gpu_profile",
+                              a.swaps[0].w, a.swaps[0].h, a.gfxFoveation, a.gfxMsaa);
+                std::string line = head;
+                for (int idx = 0; idx < kRunMax && partAt(idx) < PROF_COUNT; ++idx) {
+                    if (fpsWithout[idx] < 0.f) continue;
+                    char b[96];
+                    std::snprintf(b, sizeof b, " %s %.1f>%.1f;", kName[partAt(idx)], fpsAll[idx], fpsWithout[idx]);
+                    line += b;
+                }
+                LOGI("gpuprof summary: %s", line.c_str());
+            }
+            if (gtest) {   // the player's own GRAPHICS back, and the report ready to send
+                restore();
+                openMenu(a, a.localIn);
+                a.bugReturnTitle = false; a.titleOpen = false; a.settingsOpen = false; a.xpOpen = false;
+                a.bugOpen = true; a.bugCat = 4; a.bugNote = "GRAPHICS TEST";   // (kBugCats[4]: GRAPHICS)
+                { std::lock_guard<std::mutex> lk(a.bug->mx); a.bug->status.clear(); }
+                a.profNote = "GRAPHICS TEST DONE: PLEASE PRESS SEND REPORT - THANK YOU";   // (over the page, not on it)
+                a.profNoteAt = {a.menuPose.q, a.menuPose.transform({0, 0.40f, 0.01f})};
+                leanDone = true;
+                return;
+            }
+#endif
+            profNoteHere(a, "GPU PROFILE DONE - THANK YOU");
+            doneAt = t;
             return;
         }
         if (step & 1) LOGI("gpuprof: without %s", kName[part]);
         else LOGI("gpuprof: all drawn");
     }
-    a.profSkip = (step & 1) ? step / 2 + 1 : 0;
+    a.profSkip = (step & 1) ? partAt(step / 2) : 0;
+    if (leanRun || gtest) {   // (left out: the full shader, 383's one lean program, the program for no gloss, or the look-up)
+        a.gfx.setLeanEnvironment(a.profSkip != PROF_LEANFULL);
+        a.gfx.setLeanSplit(a.profSkip != PROF_LEANONE);
+        a.gfx.setLeanNoGloss(a.profSkip != PROF_LEANGLOSS);
+        a.gfx.setLeanEnvMath(a.profSkip == PROF_LEANMATH);
+    }
 }
 
 // the frame-rate guard: while a match is on, frames dropping for 3 s running (fewer than 92% of the display's; the PC
@@ -3159,10 +3381,15 @@ static bool guardStepDoes(const App& a, int level) {
     return level == 1 ? wantBloom(a) || (isDesktop(a) && a.dcAo) : level == 2 ? wantReflect(a) : level == 3 && wantSamples(a) > 2;
 }
 static void graphicsGuard(App& a, double t, float hz) {
-    static double since = 0, first = 0, playFrom = 0;
+    static double since = 0, first = 0, playFrom = 0, focusFrom = 0, lastCall = 0;
     static int frames = 0, slow = 0;
     static MatchState was = MatchState::WaitingForPlayers;
     const MatchState m = a.game.match;
+    // (called only for frames drawn: after a gap with none (the headset asleep or idle, and back in focus without a
+    // frame drawn in between) the second being counted spans the gap and read as frames dropping; counted afresh, and
+    // the 3 s after it left out as after a focus change; the code review, 2026-12-12)
+    if (lastCall > 0 && t - lastCall > 0.5) { focusFrom = t; since = t; frames = 0; slow = 0; }
+    lastCall = t;
     // (3 s after each round starts, too: the meet before a match, face to face, ran 50 a second on a hot headset and its
     // last frames went into the round's first second, 2026-11-26)
     if (m == MatchState::InProgress && was != MatchState::InProgress) playFrom = t;
@@ -3172,6 +3399,11 @@ static void graphicsGuard(App& a, double t, float hz) {
     // drops then is the menu's own cost, and turning the match's look down wouldn't be undone until the match ended)
     if (first == 0 || t < first) first = t;
     const bool menus = a.menuOpen || a.settingsOpen || a.rulesOpen || a.builderOpen;
+    // (nor while the headset has the game out of focus, and 3 s after it is back: the system's menu or the controllers put
+    // down. MOJO, 2026-12-11 21:41: frames at 20-68 a second while the headset had the focus, and the match's smoothing
+    // went to 2x for the rest of it; the owner: "i saw some of that shimmer on the other side of the court as well as
+    // the gutters and other areas")
+    if (!isDesktop(a) && a.state != XR_SESSION_STATE_FOCUSED) focusFrom = t;
     if (a.gfxGuard && (m == MatchState::MatchSummary || m == MatchState::WaitingForPlayers)) {
         a.gfxGuard = 0;
         LOGI("graphics: the match is over: bloom and smooth edges as set again");
@@ -3186,21 +3418,140 @@ static void graphicsGuard(App& a, double t, float hz) {
     // (under 96% of the display's rate: 86 a second at 90; until 2026-11-26 92%, 83, and a match at 85 went on late
     // every second without it: the owner, "do both")
     const bool low = fps < (hz > 1.f ? 0.96f * hz : 55.f);
-    slow = low && next <= 3 && m == MatchState::InProgress && t - first > 12.0 && t - playFrom > 3.0 && !menus && !a.profiling
+#ifdef PA_PICO   // (the PICO build: AVATAR LIGHT first, for the rest of the session; the owner, 2026-12-11, "Yes, that one")
+    const bool avStepLeft = !a.avLightStep;
+#else
+    const bool avStepLeft = false;
+#endif
+    slow = low && (avStepLeft || next <= 3) && m == MatchState::InProgress && t - first > 12.0 && t - playFrom > 3.0 && !menus && !a.profiling
+                   && t - focusFrom > 3.0 && !a.avStepTesting
                ? slow + 1 : 0;
     if (slow >= 3) {
-        a.gfxGuard = next;
         slow = 0;
+        if (avStepLeft) {
+            LOGI("graphics: frames dropping (%.0f a second, the display %.0f): the players in 0.3.28's lighting for the rest of "
+                 "the session", fps, hz);
+            avLightSet(a, true, "the frame-rate guard");
+#ifdef PA_PICO
+            saveSettings(a);   // (and this build's later starts begin with it: avlight=, loadSettings)
+#endif
+            return;
+        }
+        a.gfxGuard = next;
         static const char* kStep[4] = {"", "bloom off", "floor reflections off", "smooth edges 2x"};
         LOGI("graphics: frames dropping (%.0f a second, the display %.0f): %s until the match is over", fps, hz, kStep[next]);
     }
 }
 
+// AVATAR LIGHT's switch, measured (the owner, 2026-12-12: "get a measurement for how quickly the switch happens after it
+// is triggered, this should be seamless"): the decision logged with its frame and the 10 frames before it; then the
+// first frame drawn the new way (how many frames and ms after the decision) and the 10 frames from it, their slowest
+// against the slowest before. Each frame: ms since the last one, the CPU's work, the wait on the headset
+struct AvFrame { float dt, work, wait; };
+static AvFrame g_avRing[10];
+static int g_avRingN = 0, g_avRingAt = 0;
+static float g_avWorstBefore = 0;
+static std::string avFramesText(const AvFrame* f, int n, float* worst) {
+    std::string s;
+    *worst = 0;
+    for (int i = 0; i < n; ++i) {
+        char b[48];
+        std::snprintf(b, sizeof b, "%s%.1f/%.1f/%.1f", i ? " " : "", f[i].dt, f[i].work, f[i].wait);
+        s += b;
+        *worst = std::max(*worst, f[i].dt);
+    }
+    return s;
+}
+static void avLightSet(App& a, bool on, const char* why) {
+    if (a.avLightStep == on) return;
+    a.avLightStep = on;
+    a.avSwitchPending = true;
+    a.avSwitchFrame = a.frameNo + 1;   // (the frame being made now)
+    a.avSwitchT = nowSeconds();
+    AvFrame f[10];
+    const int n = g_avRingN;
+    for (int i = 0; i < n; ++i) f[i] = g_avRing[(g_avRingAt - n + i + 20) % 10];
+    const std::string s = avFramesText(f, n, &g_avWorstBefore);
+    LOGI("avatar light: %s (%s), decided in frame %llu; the %d frames before (ms apart/CPU/waited): %s", on ? "on" : "off", why,
+         (unsigned long long)a.avSwitchFrame, n, s.c_str());
+}
+// each frame, once it is handed to the headset
+static void avSwitchWatch(App& a, double dt, double work, double wait) {
+    static uint64_t lastDrawn = 0;
+    static int after = -1;
+    static AvFrame aft[10];
+    ++a.frameNo;
+    const uint64_t drawn = a.gfx.avDrawn - lastDrawn;
+    lastDrawn = a.gfx.avDrawn;
+    const AvFrame f{float(dt * 1000.0), float(work * 1000.0), float(wait * 1000.0)};
+    if (a.avSwitchPending && after < 0) {
+        if (a.avLightStep ? drawn > 0 : drawn == 0) {
+            LOGI("avatar light: first frame drawn %s it: frame %llu, %llu frame(s) and %.1f ms after the decision",
+                 a.avLightStep ? "with" : "without", (unsigned long long)a.frameNo,
+                 (unsigned long long)(a.frameNo - a.avSwitchFrame), (nowSeconds() - a.avSwitchT) * 1000.0);
+            after = 0;
+        } else if (a.frameNo > a.avSwitchFrame + 300) {
+            LOGI("avatar light: not drawn within 300 frames of the decision (no player in view?)");
+            a.avSwitchPending = false;
+        }
+    }
+    if (after >= 0) {
+        aft[after++] = f;
+        if (after == 10) {
+            float worst = 0;
+            const std::string s = avFramesText(aft, 10, &worst);
+            LOGI("avatar light: the 10 frames from it (ms apart/CPU/waited): %s; slowest %.1f ms, before it %.1f", s.c_str(), worst,
+                 g_avWorstBefore);
+            after = -1;
+            a.avSwitchPending = false;
+        }
+    }
+    g_avRing[g_avRingAt] = f;
+    g_avRingAt = (g_avRingAt + 1) % 10;
+    g_avRingN = std::min(10, g_avRingN + 1);
+}
+// "avatar_step" pushed beside the settings (the emulator, repeatable; PICO session, 2026-12-12): AVATAR LIGHT on and off
+// by itself, 6 switches 4 s apart (each measured to its end first), so it ends as it began; the guard stands back
+static void avatarStepTest(App& a, double t) {
+    static double checkAt = 0, nextAt = 0;
+    static int left = 0;
+    if (!a.avStepTesting) {
+        if (t < checkAt) return;
+        checkAt = t + 2.0;
+        const char* dir = dataDir(a);
+        if (!dir) return;
+        const std::string f = std::string(dir) + "/avatar_step";
+        FILE* fp = fopen(f.c_str(), "rb");
+        if (!fp) return;
+        fclose(fp);
+        std::remove((f + ".done").c_str());
+        std::rename(f.c_str(), (f + ".done").c_str());
+        a.avStepTesting = true;
+        left = 6;
+        nextAt = t + 1.0;
+        LOGI("avatar light: the step test, 6 switches 4 s apart");
+        return;
+    }
+    if (t < nextAt || a.avSwitchPending) return;
+    if (left > 0) {
+        --left;
+        nextAt = t + 4.0;
+        avLightSet(a, !a.avLightStep, "the step test");
+        return;
+    }
+    a.avStepTesting = false;
+    LOGI("avatar light: the step test done");
+}
+// AVATAR LIGHT's step kept with the settings (PICO): for this build only, so a new one tries the full look again
+static std::string avLightBuild() { return std::string(kAppVersion) + " " + __DATE__ + " " + __TIME__; }
+
 // FOVEATION's level onto both eyes' swapchains, when it changes
 // (the owner, 2026-12-06, on MOJO: "foviation cannot be on high in the menu, it's too noticable a difference at the
 // bottom of the menu texts": off while the menu, the avatar builder or the tuning page is up, FOVEATION's own level
 // everywhere else)
-static int foveationNow(const App& a) { return (a.menuOpen || a.builderOpen || a.tuneOpen) ? 0 : a.gfxFoveation; }
+static int foveationNow(const App& a) {
+    return (a.menuOpen || a.builderOpen || a.tuneOpen || a.profSkip == PROF_FOVOFF) ? 0 : a.gfxFoveation;
+}
 static void applyFoveation(App& a) {
     if (!a.hasFoveation || a.foveationSet == foveationNow(a) || a.session == XR_NULL_HANDLE) return;
     static const XrFoveationLevelFB kLevel[4] = {XR_FOVEATION_LEVEL_NONE_FB, XR_FOVEATION_LEVEL_LOW_FB, XR_FOVEATION_LEVEL_MEDIUM_FB,
@@ -3388,6 +3739,14 @@ static std::string bugReportText(App& a, const char* title = "Project Arena bug 
     snprintf(b, sizeof b, "settings: volume %d, pointer %s, voice %d, fx %d, bot fill %d\n", a.volume, a.pointerHand ? "right" : "left",
              a.voiceMode, a.fxLevel, a.botFill ? 1 : 0);
     r += b;
+    {   // GRAPHICS as set and as drawn now (astrobleem's GRAPHICS reports, 2026-12-12: whether smoothing was on had gone out
+        // of the log's end): FOVEATION (off while a menu is up), SMOOTH EDGES' samples, the frame guard's step
+        static const char* kFov[4] = {"off", "low", "medium", "high"}, *kMs[3] = {"off", "2x", "4x"}, *kOn[3] = {"off", "spectating", "on"};
+        snprintf(b, sizeof b, "graphics: foveation %s (now %d), smooth edges %s%s (now %dx), color grading %s, bloom %s, floor reflections %s, "
+                 "guard step %d\n", kFov[a.gfxFoveation & 3], foveationNow(a), kMs[a.gfxMsaa % 3], a.gfxMsaaChosen ? "" : " (the headset's default)",
+                 useSamples(a), kOn[a.gfxGrade % 3], kOn[a.gfxBloom % 3], kOn[a.gfxReflect % 3], a.gfxGuard);
+        r += b;
+    }
     // the end of the log (what happened just before)
     if (const char* dir = dataDir(a))
         if (FILE* f = fopen((std::string(dir) + "/projectarena_log.txt").c_str(), "rb")) {
@@ -4593,6 +4952,15 @@ static void steadyControllers(App& a, PlayerInput& in, double now, double readAt
         HandInput& hi = in.hand[h];
         App::Steady& s = a.steady[h];
         if (a.bare[h] || hi.bare) { s = App::Steady{}; continue; }
+        // (the game's own moves, a court change, a recenter or a turn, carry the last reading with them, so only the
+        // headset's own jumps are held: MOJO, 2026-12-12, each court change read as a 4.6-10.8 m jump, the hand held
+        // at the old place for kGlitchHold)
+        if (s.ok) {
+            const Quat d = a.trackToWorld.q * s.lastT.q.conj();
+            s.last.grip = Pose{d, a.trackToWorld.p - d.rotate(s.lastT.p)} * s.last.grip;
+            s.last.angVel = d.rotate(s.last.angVel);
+        }
+        s.lastT = a.trackToWorld;
         const char* why = nullptr;
         float jump = 0;
         bool jumped = false;
@@ -5281,7 +5649,9 @@ enum class MenuAct { None, MainMenu, Nav, Quit, Bug, BugCat, BugNote, BugSend, B
                      SimpleMatch, SimplePower, SimpleStandard, SetupCustom, SetupSimple, SavesPage, SaveLoad, SaveStore, SavesBack,
                      TrainMode, TrainOpts, TrainOptsDone, TrainOptMaiden, GfxFoveation, GfxMsaa, GfxGrade, GfxBloom, GfxReflect,
                      MutedPage, Unmute, MutedPrev, MutedNext, MusicDown, MusicUp, MusicMenu, MusicGame, SoundsDown, SoundsUp,
-                     StatsTab, EffortSpan, EffortErase, Units, BareHands, BareMixed, HandsPage, FastHands, BareRelease };
+                     StatsTab, EffortSpan, EffortErase, Units, BareHands, BareMixed, HandsPage, FastHands, BareRelease,
+                     SimpleEffort, ApplyNow, BuzzBySize, BallSoundSize,
+                     SendSettings, SendTo, SendBack, SendPage, SendPageBack, OfferSave, OfferNo };
 // HOW TO PLAY > CREDITS: one page, film-credit style (small grey headings, the names under them)
 enum { CR_HEAD, CR_NAME, CR_SMALL };
 struct CreditRow { int kind; const char* text; };
@@ -5400,6 +5770,7 @@ static void applyDefaults(App& a, int page) {
         a.muteSpectators = a.mutePlayers = a.muteAll = false;
         a.net.setPrivateTalk(false);
         a.ballSound = true;   // (BALL SOUND)
+        a.ballSoundSize = false;   // (BALL SOUND BY SIZE)
         break;
     case DEF_PASSTHROUGH:
         a.ptMode = 0; a.ptFloor = 0.8f; a.ptGlass = 1.f; a.ptRoom = 1.f; a.ptMono = false; a.ptEdges = false;
@@ -5485,6 +5856,8 @@ static int padBestOf(const App& a) {
 }
 static float botRowY(const Tunables& t) { return 0.165f - optionPitch(t) * (float)optionRows(t) - 0.005f; }
 static const char* kAimName[4] = {"OFF", "LOW", "MEDIUM", "HIGH"};
+// THE EFFORT CARD's levels (0.3.30), Tunables::EFFORT_* in order, and the rules as none of them
+static const char* kEffortName[4] = {"LESSER", "STANDARD", "HARDER", "YOUR OWN"};
 // the room and its match as the boards and lists name them (the owner, 2026-11-17: no BASIC and ADVANCED on screen;
 // the SQUARE's two ways to play are its match: a TIMED MATCH, or BEST OF 3 rounds, first to 4)
 static std::string roomName(const Tunables& t) {
@@ -5554,25 +5927,34 @@ static std::string rulesLine(const Tunables& t, bool us = false) {   // (us: UNI
     if (!t.advanced && t.basicMatchTime <= 0) s += " - FREE PLAY";
     else if (!t.advanced && t.basicMatchTime != 180.f) s += " - " + std::to_string((int)t.basicMatchTime / 60) + " MIN";
     if (t.knuckleMode >= 0 && (t.knuckleMode != 0) != !t.advanced) s += t.knuckleMode ? " - KNUCKLE GUARDS" : " - NO KNUCKLE GUARDS";
-    if (t.perStrike() != t.speedIncreasePerStrike) s += t.strikeSpeed >= 2 ? " - FASTER STRIKES" : " - FAST STRIKES";
+    // (THE EFFORT CARD, 0.3.30: its level by name, LESSER or HARDER, and what's set apart from the level; anything else,
+    // what's apart from STANDARD)
+    const int lv = t.effortNow();
+    Tunables ref = t;
+    ref.setEffort(lv == Tunables::EFFORT_CUSTOM ? Tunables::EFFORT_STANDARD : lv);
+    if (lv == Tunables::EFFORT_LESSER || lv == Tunables::EFFORT_HARDER) s += std::string(" - ") + kEffortName[lv] + " EFFORT";
+    if (t.perStrike() != ref.perStrike()) s += t.strikeSpeed >= 2 ? " - FASTER STRIKES" : t.strikeSpeed == 1 ? " - FAST STRIKES" : " - REGULATION STRIKES";
     if (t.foulMove() != 0.f) s += " - " + foulLabel(t).substr(0, 9) + foulLabel(t).substr(10);   // (" - FOUL LINE LONGER 2")
     if (t.maidenNow()) s += " - MAIDEN";   // (ROOMS AND THEIR OPTIONS)
-    if (t.aimAssistNow() != (t.advanced ? 1 : 2)) s += std::string(" - AIM ASSIST ") + kAimName[t.aimAssistNow()];
-    if (t.strikeZoneNow() != 1) s += std::string(" - ") + kZoneName[t.strikeZoneNow()] + " STRIKE ZONE";
-    if (t.ballGrowthNow() != 3) s += std::string(" - BALL GROWTH ") + kGrowthName[t.ballGrowthNow()];
+    if (t.aimAssistNow() != ref.aimAssistNow()) s += std::string(" - AIM ASSIST ") + kAimName[t.aimAssistNow()];
+    if (t.strikeZoneNow() != ref.strikeZoneNow()) s += std::string(" - ") + kZoneName[t.strikeZoneNow()] + " STRIKE ZONE";
+    if (t.ballGrowthNow() != ref.ballGrowthNow()) s += std::string(" - BALL GROWTH ") + kGrowthName[t.ballGrowthNow()];
     if (t.shieldSizeNow() != 0) s += std::string(" - SHIELDS ") + kShieldSizeName[t.shieldSizeNow()];
-    if (t.wallsLivelyNow()) s += " - LIVELY WALLS";   // (BOUNCES)
-    if (t.wallsClassicNow()) s += " - CLASSIC WALLS";   // (0.3.27)
-    if (t.curveAssistNow()) s += " - CURVE ASSIST";
-    if (t.aimOffWallsNow()) s += " - AIM OFF WALLS";
-    if (t.wallGripNow()) s += " - WALL GRIP";
-    if (t.bankAssistNow() > 0) s += std::string(" - BANK ASSIST ") + kAimName[t.bankAssistNow()];
-    if (t.firmThrowNow()) s += " - FIRM THROWS";   // (0.3.27)
-    else if (t.fullThrowNow()) s += " - FULL EFFORT THROWS";   // (0.3.26)
-    else if (t.naturalThrowNow()) s += " - NATURAL THROWS";   // (0.3.25)
-    if (t.maxPunchNow()) s += " - MAX EFFORT PUNCHES";   // (0.3.27)
-    else if (t.fullPunchNow()) s += " - FULL EFFORT PUNCHES";
-    else if (t.punchReturnsNow()) s += " - PUNCH RETURNS";
+    if (!t.wallsClassicNow() && t.wallsLivelyNow() != ref.wallsLivelyNow())   // (BOUNCES; LIVELY the standard, 0.3.30)
+        s += t.wallsLivelyNow() ? " - LIVELY WALLS" : " - LESSER WALLS";
+    if (t.wallsClassicNow() != ref.wallsClassicNow()) s += t.wallsClassicNow() ? " - CLASSIC WALLS" : " - NO CLASSIC WALLS";   // (0.3.27)
+    if (t.curveAssistNow() != ref.curveAssistNow()) s += t.curveAssistNow() ? " - CURVE ASSIST" : " - NO CURVE ASSIST";
+    if (t.aimOffWallsNow() != ref.aimOffWallsNow()) s += t.aimOffWallsNow() ? " - AIM OFF WALLS" : " - NO AIM OFF WALLS";
+    if (!t.wallsClassicNow() && t.wallGripNow() != ref.wallGripNow()) s += t.wallGripNow() ? " - WALL GRIP" : " - NO WALL GRIP";
+    if (t.bankAssistNow() != ref.bankAssistNow()) s += std::string(" - BANK ASSIST ") + kAimName[t.bankAssistNow()];
+    const int thr = t.firmThrowNow() ? 3 : t.fullThrowNow() ? 2 : t.naturalThrowNow() ? 1 : 0;
+    const int thrRef = ref.firmThrowNow() ? 3 : ref.fullThrowNow() ? 2 : ref.naturalThrowNow() ? 1 : 0;
+    static const char* kThrowsL[4] = {" - REGULATION THROWS", " - NATURAL THROWS", " - FULL EFFORT THROWS", " - FIRM THROWS"};
+    if (thr != thrRef) s += kThrowsL[thr];   // (NATURAL 0.3.25, FULL EFFORT 0.3.26, FIRM 0.3.27)
+    const int pun = t.maxPunchNow() ? 3 : t.fullPunchNow() ? 2 : t.punchReturnsNow() ? 1 : 0;
+    const int punRef = ref.maxPunchNow() ? 3 : ref.fullPunchNow() ? 2 : ref.punchReturnsNow() ? 1 : 0;
+    static const char* kPunchL[4] = {" - REGULATION PUNCHES", " - PUNCH RETURNS", " - FULL EFFORT PUNCHES", " - MAX EFFORT PUNCHES"};
+    if (pun != punRef && t.knuckleGuards()) s += kPunchL[pun];
     if (t.gutterNow() != t.gutterStd())   // (THE GUTTER, 0.3.27: 12 CM the standard, so only another size or none)
         s += t.gutterNow() ? std::string(" - GUTTER ") + gutterName(t.gutterNow(), us) : std::string(" - NO GUTTER");
     return s;
@@ -5584,26 +5966,30 @@ static Tunables& myRules(App& a) { return a.trainer.active() ? a.trainer.ownRule
 static std::string myOptionsLine(const Tunables& own) {
     Tunables t = own;
     t.experimental = false; t.advanced = false; t.matchVersion = Tunables::kVerAll;
+    Tunables r = t;   // (what's set apart from STANDARD: its options from 0.3.31 are WALL GRIP, BANK ASSIST and more)
+    r.setEffort(Tunables::EFFORT_STANDARD);
     std::string s;
     auto add = [&](const std::string& x) { s += (s.empty() ? "" : " - ") + x; };
-    if (t.aimAssistNow() != 2) add(std::string("AIM ASSIST ") + kAimName[t.aimAssistNow()]);
+    if (t.aimAssistNow() != r.aimAssistNow()) add(std::string("AIM ASSIST ") + kAimName[t.aimAssistNow()]);
     if (t.shieldSizeNow() != 0) add(std::string("SHIELDS ") + kShieldSizeName[t.shieldSizeNow()]);
     if (t.maiden) add("MAIDEN");
     if (t.strikeZoneNow() != 1) add(std::string(kZoneName[t.strikeZoneNow()]) + " STRIKE ZONE");
     if (t.strikeSpeedNow() != 0) add(t.strikeSpeedNow() >= 2 ? "FASTER STRIKES" : "FAST STRIKES");
-    if (t.ballGrowthNow() != 3) add(std::string("BALL GROWTH ") + kGrowthName[t.ballGrowthNow()]);
-    if (t.wallsLivelyNow()) add("LIVELY WALLS");
+    if (t.ballGrowthNow() != r.ballGrowthNow()) add(std::string("BALL GROWTH ") + kGrowthName[t.ballGrowthNow()]);
+    if (!t.wallsLivelyNow() && !t.wallsClassicNow()) add("LESSER WALLS");   // (LIVELY the standard, 0.3.30)
     if (t.wallsClassicNow()) add("CLASSIC WALLS");   // (0.3.27)
-    if (t.curveAssistNow()) add("CURVE ASSIST");
+    if (t.curveAssistNow() != r.curveAssistNow()) add(t.curveAssistNow() ? "CURVE ASSIST" : "NO CURVE ASSIST");
     if (t.aimOffWallsNow()) add("AIM OFF WALLS");
-    if (t.wallGripNow()) add("WALL GRIP");
-    if (t.bankAssistNow() > 0) add(std::string("BANK ASSIST ") + kAimName[t.bankAssistNow()]);
-    if (t.firmThrowNow()) add("FIRM THROWS");   // (0.3.27)
-    else if (t.fullThrowNow()) add("FULL EFFORT THROWS");   // (0.3.26)
-    else if (t.naturalThrowNow()) add("NATURAL THROWS");   // (0.3.25)
-    if (t.maxPunchNow()) add("MAX EFFORT PUNCHES");   // (0.3.27)
-    else if (t.fullPunchNow()) add("FULL EFFORT PUNCHES");
-    else if (t.punchReturnsNow()) add("PUNCH RETURNS");
+    if (!t.wallsClassicNow() && t.wallGripNow() != r.wallGripNow()) add(t.wallGripNow() ? "WALL GRIP" : "NO WALL GRIP");
+    if (t.bankAssistNow() != r.bankAssistNow()) add(std::string("BANK ASSIST ") + kAimName[t.bankAssistNow()]);
+    const int thr = t.firmThrowNow() ? 3 : t.fullThrowNow() ? 2 : t.naturalThrowNow() ? 1 : 0;
+    const int thrR = r.firmThrowNow() ? 3 : r.fullThrowNow() ? 2 : r.naturalThrowNow() ? 1 : 0;
+    static const char* kThrowsM[4] = {"REGULATION THROWS", "NATURAL THROWS", "FULL EFFORT THROWS", "FIRM THROWS"};   // (0.3.25-0.3.27)
+    if (thr != thrR) add(kThrowsM[thr]);
+    const int pun = t.maxPunchNow() ? 3 : t.fullPunchNow() ? 2 : t.punchReturnsNow() ? 1 : 0;
+    const int punR = r.maxPunchNow() ? 3 : r.fullPunchNow() ? 2 : r.punchReturnsNow() ? 1 : 0;
+    static const char* kPunchM[4] = {"REGULATION PUNCHES", "PUNCH RETURNS", "FULL EFFORT PUNCHES", "MAX EFFORT PUNCHES"};
+    if (pun != punR) add(kPunchM[pun]);
     return s.empty() ? std::string("AS THE RULES SAY") : s;
 }
 // ---- SIMPLE SETUP (0.3.26; the owner, 2026-11-23: "the custom settings options are intimidating to a new player who
@@ -5631,10 +6017,30 @@ static Tunables plainRules(const Tunables& cur) {
     s.teamMode = cur.teamMode; s.oneTurns = cur.oneTurns; s.fireBalls = cur.fireBalls; s.health = cur.health;
     return s;
 }
+// ALL STANDARD's rules: those, and on THE EFFORT CARD's rooms (the SQUARE, DIAMOND, FOUR CORNERS) the TIMER too, so
+// the knuckle guards and shields as the rules have them are on (the owner, 2026-12-12: "knuckle guards and timer mode
+// should be set to defaults for all standard"); FOUR CORNERS' TEAMS kept
+static Tunables allStandard(const Tunables& cur) {
+    Tunables s = plainRules(cur);
+    if (roomOf(cur) <= 2) {
+        const Tunables d;
+        s.advanced = d.advanced; s.advancedRoundsToWin = d.advancedRoundsToWin;
+    }
+    return s;
+}
 // ... and the simple page's own choices too: whatever differs from this is CUSTOM SETTINGS'
 static Tunables simpleRules(const Tunables& cur) {
     Tunables s = plainRules(cur);
     s.shields = cur.shields; s.maiden = cur.maiden; s.throwPower = cur.throwPower; s.knuckleReturns = cur.knuckleReturns;
+    if (roomOf(cur) <= 2) {   // (THE EFFORT CARD, 0.3.30: its knuckle guards, and its level when it's one of the three)
+        s.knuckleMode = cur.knuckleMode;
+        // (throws and punches not on the card: STANDARD's, so CUSTOM's line names them when they differ. Until 0.3.31's
+        // review, 0, 0.3.30's STANDARD's, and the line left out REGULATION THROWS and PUNCHES)
+        const Tunables d;
+        s.throwPower = d.throwPower; s.knuckleReturns = d.knuckleReturns;
+        const int lv = cur.effortLevel();
+        if (lv != Tunables::EFFORT_CUSTOM) s.setEffort(lv);
+    }
     return s;
 }
 static bool sameRules(const Tunables& x, const Tunables& y) {   // (what the rules line says, and the ball)
@@ -5656,25 +6062,53 @@ static std::vector<SimpleOpt> simpleOpts(const Tunables& t) {
                             !t.shields ? "NO SHIELDS: DODGE, CATCH, PUNCH" : t.maiden && room <= 1 ? "A SHIELD THAT NEVER BREAKS" : "A SHIELD WHILE YOUR BALL IS CHARGED", true};
     const SimpleOpt power{pw == 0 ? "POWER: STANDARD" : pw == 2 ? "POWER: FULL EFFORT" : "POWER: YOUR OWN", MenuAct::SimplePower, pw != 0,
                           pw == 0 ? "THROWS AND PUNCHES AS EVER" : pw == 2 ? "TOP SPEED TAKES A REAL EFFORT" : "SET ON CUSTOM SETTINGS", true};
-    if (room <= 1) {
-        const int bo = 2 * t.roundsToWinNow() - 1;
-        o.push_back({t.advanced ? "MATCH: ROUNDS, BEST OF " + std::to_string(bo) : std::string("MATCH: TIMED"), MenuAct::SimpleMatch, false,
-                     t.advanced ? "FIRST TO 4 POINTS WINS A ROUND" : "MOST POINTS AT TIME WINS", true});
-        o.push_back(shields);
-        o.push_back(power);
-    } else if (room == 2) {
-        o.push_back(teams);
-        o.push_back(shields);
-        o.push_back(power);
+    (void)power; (void)shields;
+    if (room <= 2) {   // THE EFFORT CARD (0.3.30): KNUCKLE GUARDS, SHIELDS, and the TIMER or ROUNDS (FOUR CORNERS: its TEAMS)
+        o.push_back({t.knuckleGuards() ? "KNUCKLE GUARDS" : "NO KNUCKLE GUARDS", MenuAct::OptKnuckle, false,
+                     t.knuckleGuards() ? "PUNCH BALLS AWAY" : "NO PUNCHING", true});
+        o.push_back({!t.shields ? "NO SHIELDS" : t.maiden && room <= 1 ? "SHIELDS: MAIDEN" : "SHIELDS", MenuAct::OptShields, false,
+                     !t.shields ? "HOTDOG" : t.maiden && room <= 1 ? "NEVER BREAKS" : "UP WHILE CHARGED", true});
+        if (room <= 1) {
+            const int bo = 2 * t.roundsToWinNow() - 1;
+            const int mins = (int)std::lround(t.basicMatchTime / 60.f);
+            o.push_back({t.advanced ? "ROUNDS: BEST OF " + std::to_string(bo) : t.basicMatchTime <= 0.f ? std::string("TIMER: FREE PLAY")
+                                                                                 : "TIMER: " + std::to_string(mins) + " MIN",
+                         MenuAct::SimpleMatch, false, t.advanced ? "FIRST TO 4, A ROUND" : "MOST POINTS WINS", true});
+        } else o.push_back(teams);
     } else {
         o.push_back(teams);
         o.push_back({std::string("FIREBALLS: ") + kBallsName[std::max(1, std::min(4, t.fireBalls))], MenuAct::OptBalls, t.fireBalls != 1,
                      t.fireBalls >= 4 ? "AS FAST AS YOU THROW THEM" : t.fireBalls > 1 ? "MORE THAN ONE AT A TIME" : "ONE AT A TIME", true});
         o.push_back({"HEALTH: " + std::to_string(t.health), MenuAct::OptHealth, t.health != Tunables().health, "THE HITS YOU CAN TAKE", true});
     }
-    o.push_back({"ALL STANDARD", MenuAct::SimpleStandard, false, "", !sameRules(t, plainRules(t))});
+    o.push_back({"ALL STANDARD", MenuAct::SimpleStandard, false, "", !sameRules(t, allStandard(t))});
     return o;
 }
+// THE EFFORT CARD (0.3.30; the owner, 2026-12-12: "After the player selects the room they want to play in a card that
+// shows the three effort levels should be displayed under those fast friendly options with images for Knuckle Guards or
+// No Knuckle Guards, Shields or No Shields, Timer or Rounds"): the SQUARE, DIAMOND and FOUR CORNERS' simple page. The
+// level sets how the ball plays (Tunables::setEffort), never the guards, the shields or the clock
+static const char* effortWhat(int lv) {
+    switch (lv) {
+    case Tunables::EFFORT_LESSER: return "THE WALLS TAKE MORE OF THE BALL'S SPEED - THE STANDARD UP TO 0.3.29";
+    case Tunables::EFFORT_STANDARD: return "LIVELY WALLS WITH GRIP - BANK AND CURVE ASSIST - NATURAL THROWS - LESS AIM ASSIST";   // (0.3.31)
+    case Tunables::EFFORT_HARDER: return "FIRM THROWS - MAX EFFORT PUNCHES - CLASSIC WALLS - FAST STRIKES - LESS AIM ASSIST";
+    default: return "YOUR OWN, SET ON CUSTOM SETTINGS";
+    }
+}
+// BOUNCES & POWER's page as one of the levels has it (its own options only), or CUSTOM
+static const char* bouncesLevelName(const Tunables& t) {
+    for (int lv : {Tunables::EFFORT_STANDARD, Tunables::EFFORT_LESSER, Tunables::EFFORT_HARDER}) {
+        Tunables r = t;
+        r.setEffort(lv);
+        if (r.wallsLively == t.wallsLively && r.wallGrip == t.wallGrip && r.bankAssist == t.bankAssist && r.wallsClassic == t.wallsClassic &&
+            r.curveAssist == t.curveAssist && r.aimOffWalls == t.aimOffWalls && r.throwPower == t.throwPower &&
+            (r.knuckleReturns == t.knuckleReturns || !t.knuckleGuards()) && r.gutter == t.gutter)
+            return kEffortName[lv];
+    }
+    return "CUSTOM";
+}
+static bool onCard(const App& a) { return !a.customSetup || a.cardFirst; }   // (the simple page: the card, in its rooms)
 // what CUSTOM SETTINGS has set beyond the simple page's options: the rules line's parts the simple rules don't have
 static std::string customExtras(const Tunables& t, bool us = false) {
     auto parts = [](const std::string& l) {
@@ -5720,6 +6154,106 @@ static Tunables rulesOfSave(const Tunables& room, const std::vector<int>& v) {
     t.aimOffWalls = v.size() > 26 && v[26] != 0;   // (AIM OFF WALLS)
     return t;
 }
+// ---- SEND MY SETTINGS (0.3.30; the owner, 2026-12-12: "a button that sends settings to a friend, so they can have one
+// of their saved settings slots the same as their friend without setting each individual"; asked how, she chose sending
+// to a player in the same room over a share code). MY SAVES' SEND: a slot, or the settings as they are, to someone in
+// the room whose game takes them (Net::settingsTakers); theirs asks which of their MY SAVES to keep them in, or NO
+// THANKS, and changes nothing until they choose. A guest has no rules pages in a room: theirs is SEND MY SETTINGS, on
+// the room's page, with their slots for the room they are in
+static constexpr double kSendNext = 3.0, kSendAgain = 10.0;   // between sends; the same person again (theirs takes one in 10 s)
+// a room's own rules to read a sent slot against (0 SQUARE .. 3 FIREBALL BLITZ; as MY REPLAYS reads a saved room)
+static Tunables roomRules(int room) {
+    Tunables base;
+    base.experimental = room > 0;
+    base.expRoom = std::max(0, std::min(kRooms - 1, room - 1));
+    base.players = base.experimental && fourPlayerRoom(base.expRoom) ? 4 : 2;
+    return standardRules(base);
+}
+// a sent slot as this game keeps one: every number clamped as a slot read from settings.cfg is (rulesOfSave), so
+// nothing out of range is kept, shown or played; numbers only a later game knows are left out
+static std::vector<int> sentSlot(int room, const std::vector<int>& v) { return saveOfRules(rulesOfSave(roomRules(room), v)); }
+static std::string sentLine(int room, const std::vector<int>& v, bool us) {   // (the rules' line, and the ball's feel)
+    const Tunables t = rulesOfSave(roomRules(room), v);
+    std::string l = rulesLine(t, us);
+    if ((t.ballFeel & BALL_FEEL_ALL) != BALL_FEEL_DEFAULT) l += " - BALL FEEL: CUSTOM";
+    return l;
+}
+// a long line in lines of at most `most` letters, broken after its " - " (the rules' line on the pages that ask)
+static std::vector<std::string> lineParts(const std::string& s, size_t most) {
+    std::vector<std::string> out(1);
+    for (size_t a = 0; a <= s.size();) {
+        size_t b = s.find(" - ", a);
+        const std::string part = s.substr(a, b == std::string::npos ? std::string::npos : b - a);
+        if (!out.back().empty() && out.back().size() + 3 + part.size() > most) out.emplace_back();
+        out.back() += (out.back().empty() ? "" : " - ") + part;
+        if (b == std::string::npos) break;
+        a = b + 3;
+    }
+    return out;
+}
+static std::vector<Net::Person> sendPeople(const App& a) { return a.sendFake.empty() ? a.net.settingsTakers() : a.sendFake; }
+static bool sendReady(const App& a, uint32_t to) {
+    const double since = nowSeconds() - a.sendLastAt;
+    return since > kSendNext && (to != a.sendLastTo || since > kSendAgain);
+}
+static bool offerUp(const App& a) { return a.offerOpen && a.offerHave && !a.nameEdit; }   // (the page that asks)
+static bool sendPageUp(const App& a) { return a.sendOpen && !a.nameEdit; }               // (a guest's SEND MY SETTINGS)
+// the room whose slots are sent: a guest's, the room they are in; on MY SAVES, the room being set up
+static int sendRoom(const App& a) {
+    if (sendPageUp(a)) return roomOf(a.game.tun);
+    Tunables t;
+    optionsInto(a, t);
+    return roomOf(t);
+}
+// a slot (0-2), or the settings as they are on the page (3), to p
+static void sendSettingsTo(App& a, int what, const Net::Person& p) {
+    Tunables t;
+    optionsInto(a, t);
+    const int room = sendRoom(a);
+    const std::vector<int> f = what < 3 ? a.roomSaves[room][std::max(0, what)] : saveOfRules(t);
+    if (f.size() < kSaveFields) return;
+    if (a.sendFake.empty() && !a.net.sendSettings(p.id, room, f)) { a.net.noticeLocal("NOT SENT - TRY AGAIN IN A MOMENT"); return; }
+    a.sendLastAt = nowSeconds(); a.sendLastTo = p.id; a.sendLastWhat = what;
+    a.net.noticeLocal((std::string("SENT TO ") + p.name).c_str());
+    LOGI("settings: %s for the %s sent to %s", what < 3 ? ("save " + std::to_string(what + 1)).c_str() : "the settings as set",
+         kRoomTitle[room], p.name);
+}
+// the answer given (or the offer gone): its page down, and the menu with it if it opened for it
+static void closeOffer(App& a) {
+    if (a.offerMenu) a.menuOpen = false;
+    a.offerHave = a.offerOpen = a.offerMenu = false;
+    a.offer = Net::SettingsOffer();
+}
+// each frame: an offer that came (Net::takeSettings). None from a muted player; one at a time (another while one waits
+// for an answer is let go: they may send it again). Its page comes up at once over the menu, or opens the menu for it,
+// unless you are playing a match (then when it ends, or when you open the menu)
+static void settingsOfferStep(App& a) {
+    if (a.sendFake.empty() && !a.menuOpen) { a.sendOpen = false; a.sendPick = -1; }   // (the menu closed: its pages start over)
+    if (a.sendFake.empty() && a.sendOpen && a.net.mode() != Net::Mode::Client) { a.sendOpen = false; a.sendPick = -1; }   // (a guest's no more)
+    Net::SettingsOffer o;
+    if (a.net.takeSettings(o)) {
+        if (isMuted(a, o.from) || keptMute(a, o.from, o.name) >= 0) {
+            LOGI("settings: an offer from a muted player, not shown");
+        } else if (a.offerHave) {
+            LOGI("settings: %s sent theirs while another waits for an answer: not kept", o.name);
+        } else {
+            a.offer = o;
+            a.offer.fields = sentSlot(o.room, o.fields);
+            a.offerHave = true; a.offerOpen = a.offerMenu = false;
+            a.net.noticeLocal((std::string(o.name) + " SENT YOU THEIR SETTINGS").c_str());
+            LOGI("settings: %s sent their %s settings: %s", o.name, kRoomTitle[o.room], sentLine(o.room, a.offer.fields, false).c_str());
+        }
+    }
+    if (a.offerOpen && !a.menuOpen) a.offerMenu = false;   // (the menu closed over it: it waits there for you)
+    if (!a.offerHave || a.offerOpen) return;
+    if (a.menuOpen) { a.offerOpen = true; return; }
+    const MatchState m = a.game.match;
+    const bool playing = (!a.net.inRoom() || a.net.localSlot() >= 0) &&
+                         (m == MatchState::Meet || m == MatchState::Countdown || m == MatchState::InProgress || m == MatchState::RoundSummary);
+    if (playing || a.viewing || a.trainer.active() || a.builderOpen || a.tuneOpen) return;
+    openMenu(a, a.localIn);
+    a.offerOpen = a.offerMenu = true;
+}
 // JOINING A ROOM: its rules, when they are none of its presets, told once a host (by then its snapshots have them)
 static void roomRulesNotice(App& a) {
     if (a.net.mode() != Net::Mode::Client || !a.net.inRoom() || !a.net.hostSession()) { a.roomToldFor = 0; a.roomJoinedAt = 0; return; }
@@ -5734,6 +6268,17 @@ static void roomRulesNotice(App& a) {
     if (l.size() > 96) l = l.substr(0, 93) + "...";
     a.net.noticeLocal(l.c_str());
     LOGI("room rules: %s", l.c_str());
+}
+// APPLY NOW & START NEW MATCH (0.3.30): a guest told when the host ends the match for new rules (the count in its
+// snapshots moved on; the first snapshot after joining only sets where it starts)
+static void hostRestartNotice(App& a) {
+    if (a.net.mode() != Net::Mode::Client || !a.net.inRoom() || !a.net.hostSession()) { a.restartsFor = 0; return; }
+    if (!a.net.stateFromHost()) return;   // (not until this host's first snapshot is in: none from joining, or a new host)
+    if (a.restartsFor != a.net.hostSession()) { a.restartsFor = a.net.hostSession(); a.restartsSeen = a.game.rulesRestarts; return; }
+    if (a.game.rulesRestarts == a.restartsSeen) return;
+    a.restartsSeen = a.game.rulesRestarts;
+    a.net.noticeLocal("THE HOST CHANGED THE RULES: A NEW MATCH");
+    LOGI("room: the host changed the rules, a new match (%s)", rulesLine(a.game.tun).c_str());
 }
 // a lesson open in either mode (one passed with MY OPTIONS opens the next too: the progress is yours)
 static bool trainUnlocked(const App& a, int i) { return a.trainBests.unlocked(i) || a.trainBestsMine.unlocked(i); }
@@ -5765,6 +6310,20 @@ static bool rulesLive(const App& a) {   // a match against a person is on in our
     const MatchState m = a.game.match;
     return m == MatchState::Meet || m == MatchState::Countdown || m == MatchState::InProgress || m == MatchState::RoundSummary;
 }
+// a room's page's foot: BACK and START / APPLY; with a match against a person on, APPLY TO NEXT MATCH and APPLY NOW &
+// START NEW MATCH (0.3.30, the owner, 2026-12-12: "the buttons should read, Apply to Next Match and Apply Now & Start
+// New Match")
+static void pushApply(const App& a, std::vector<MenuItem>& v) {
+    if (a.rulesEdit && rulesLive(a)) {
+        v.push_back({"BACK", -0.32f, -0.36f, 0.14f, 0.06f, MenuAct::OptBack, 0, true});
+        v.push_back({"APPLY TO NEXT MATCH", -0.075f, -0.36f, 0.32f, 0.06f, MenuAct::OptGo, 0, true});
+        v.push_back({"APPLY NOW & START NEW MATCH", 0.235f, -0.36f, 0.28f, 0.06f, MenuAct::ApplyNow, 0, true});
+        return;
+    }
+    const char* go = a.rulesEdit ? "APPLY" : a.rulesForHost ? "OPEN MY ARENA" : "START PRACTICE";
+    v.push_back({go, 0.19f, -0.36f, 0.36f, 0.06f, MenuAct::OptGo, 0, true});
+    v.push_back({"BACK", -0.19f, -0.36f, 0.36f, 0.06f, MenuAct::OptBack, 0, true});
+}
 static void saveSettings(App& a);
 static void applyRules(App& a) {
     if (rulesLive(a)) {   // the match in progress keeps its rules
@@ -5778,6 +6337,20 @@ static void applyRules(App& a) {
     if (a.guestRules && !a.net.inherited()) optionsInto(a, a.ownRules);   // (a guest choosing practice rules: ours, kept for after the room)
     a.game.reset(a.game.pl[1].isBot);
     saveSettings(a);
+}
+// APPLY NOW & START NEW MATCH (0.3.30; the owner, 2026-12-12: "the option to apply to next match is there but what about
+// apply now and start new match"): the match on now ends with no result, counted for nobody, and a new one starts on
+// the new rules; the other players are told (THE HOST CHANGED THE RULES, Game::rulesRestarts in the snapshots), no
+// agreement asked ("they're told is enough")
+static void applyRulesNow(App& a) {
+    const bool live = rulesLive(a);
+    a.rulesPending = false;
+    optionsInto(a, a.game.tun);
+    if (live) a.game.rulesRestarts = (uint8_t)(a.game.rulesRestarts + 1);
+    a.game.reset(a.game.pl[1].isBot);
+    saveSettings(a);
+    a.net.noticeLocal("NEW RULES: A NEW MATCH");
+    LOGI("rules -> %s (applied now: %s)", rulesLine(a.game.tun).c_str(), live ? "the match ended with no result" : "no match on");
 }
 
 // side menu (left of the panel): the areas of the game, the current one lit
@@ -5826,7 +6399,7 @@ static int navCurrent(const App& a) {
 static std::vector<MenuItem> menuItemsBase(App& a);
 static std::vector<MenuItem> menuItems(App& a) {
     std::vector<MenuItem> v = menuItemsBase(a);
-    if (!a.nameEdit && !trainSide(a) && !a.ownFail) {   // the side menu: every area one click away
+    if (!a.nameEdit && !trainSide(a) && !a.ownFail && !offerUp(a)) {   // the side menu: every area one click away
         const Net::Mode m = a.net.mode();
         const bool offline = m == Net::Mode::Offline || m == Net::Mode::Searching;
         const bool people = a.net.inRoom() || m == Net::Mode::Spectate;
@@ -5848,6 +6421,35 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
     if (a.ownFail) {   // a store build, the purchase not confirmed: only QUIT GAME
         v.push_back({"QUIT GAME", 0, -0.33f, 0.34f, 0.07f, MenuAct::Quit, 0, true});
         return v;
+    }
+    if (offerUp(a)) {   // SEND MY SETTINGS (0.3.30): someone's settings for us: into one of our MY SAVES, or NO THANKS
+        for (int k = 0; k < 3; ++k)
+            v.push_back({"SAVE AS " + std::to_string(k + 1), -0.27f + 0.27f * (float)k, -0.05f, 0.25f, 0.075f, MenuAct::OfferSave, (uint32_t)k, true});
+        v.push_back({"NO THANKS", 0, -0.33f, 0.36f, 0.07f, MenuAct::OfferNo, 0, true});
+        return v;
+    }
+    if (sendPageUp(a) || (a.rulesOpen && a.rulesStep == 1 && a.roomSavesPage && !a.nameEdit && a.sendPick >= 0)) {
+        // SEND MY SETTINGS (0.3.30): a guest's page (their slots for this room, each with SEND), or whom to send to
+        const std::vector<Net::Person> to = sendPeople(a);
+        const int room = sendRoom(a);
+        if (a.sendPick >= 0 && to.size() > 1) {   // ... whom (two a row, as REPORT PLAYER lists them)
+            for (size_t i = 0; i < to.size() && i < 8; ++i)
+                v.push_back({to[i].name, (i % 2) ? 0.21f : -0.21f, 0.09f - 0.075f * (float)(i / 2), 0.40f, 0.062f, MenuAct::SendTo, to[i].id,
+                             sendReady(a, to[i].id)});
+            v.push_back({"BACK", -0.19f, -0.335f, 0.36f, 0.065f, MenuAct::SendBack, 0, true});
+            return v;
+        }
+        if (sendPageUp(a)) {
+            const bool ready = to.size() == 1 ? sendReady(a, to[0].id) : !to.empty() && sendReady(a, 0);
+            for (int k = 0; k < 3; ++k) {
+                const bool has = a.roomSaves[room][k].size() >= kSaveFields;
+                const bool sent = !ready && a.sendLastWhat == k && nowSeconds() - a.sendLastAt < kSendAgain;
+                v.push_back({sent ? "SENT" : has ? "SEND SAVE " + std::to_string(k + 1) : "SAVE " + std::to_string(k + 1) + ": EMPTY", 0,
+                             0.135f - 0.13f * (float)k, 0.36f, 0.065f, MenuAct::SendSettings, (uint32_t)k, has && ready});
+            }
+            v.push_back({"BACK", -0.19f, -0.335f, 0.36f, 0.065f, MenuAct::SendPageBack, 0, true});
+            return v;
+        }
     }
     if (a.statsNoticeOpen && !a.nameEdit) {   // the one-time notice before the first online match
         v.push_back({"OK", 0, -0.33f, 0.30f, 0.07f, MenuAct::StatsNoticeOk, 0, true});
@@ -5878,7 +6480,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         put(std::string("STRIKE ZONE: ") + kZoneName[t.strikeZoneNow()], MenuAct::OptZone);
         put(strikeLabel(t), MenuAct::OptStrike);
         put(std::string("BALL GROWTH: ") + kGrowthName[t.ballGrowthNow()], MenuAct::OptGrowth);
-        put(a.optWallsClassic ? "WALLS: CLASSIC" : a.optWallsLively ? "WALLS: LIVELY" : "WALLS: STANDARD", MenuAct::BounceWalls);
+        put(a.optWallsClassic ? "WALLS: CLASSIC" : a.optWallsLively ? "WALLS: LIVELY" : "WALLS: LESSER", MenuAct::BounceWalls);
         put(a.optWallGrip ? "WALL GRIP: ON" : "WALL GRIP: OFF", MenuAct::BounceGrip);
         put(std::string("BANK ASSIST: ") + kAimName[std::max(0, std::min(3, a.optBankAssist))], MenuAct::BounceAssist);
         put(std::string("THROW POWER: ") + throwPowerName(a.optThrowPower), MenuAct::FeelThrow);   // (0.3.25; 0.3.26 FULL EFFORT)
@@ -6056,9 +6658,9 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         // AND VIEW): the same place on both tabs, under the tiles on the left (their middle), across from ERASE and DELETE
         v.push_back({a.usUnits ? "UNITS: STANDARD" : "UNITS: METRIC", -0.225f, -0.415f, 0.40f, 0.045f, MenuAct::Units, 0, true});
         if (a.effortView) {   // EFFORT: the span, and ERASE (two presses)
-            static const char* kSpan[3] = {"LAST MATCH", "TODAY", "ALL TIME"};
-            for (int k = 0; k < 3; ++k)
-                v.push_back({kSpan[k], -0.23f + 0.23f * k, 0.222f, 0.21f, 0.045f, MenuAct::EffortSpan, (uint32_t)k, true});
+            static const char* kSpan[4] = {"LAST MATCH", "TODAY", "ALL TIME", "BY LEVEL"};   // (BY LEVEL: 0.3.30)
+            for (int k = 0; k < 4; ++k)
+                v.push_back({kSpan[k], -0.345f + 0.23f * k, 0.222f, 0.21f, 0.045f, MenuAct::EffortSpan, (uint32_t)k, true});
             const bool armed = nowSeconds() < a.effortEraseArmedUntil;
             v.push_back({armed ? "PRESS AGAIN TO ERASE" : "ERASE MY EFFORT", 0.24f, -0.495f, 0.40f, 0.055f, MenuAct::EffortErase, 0,
                          a.effort.all.seconds > 0 || a.effort.last.seconds > 0});
@@ -6159,13 +6761,15 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         const bool two = roomOf(t) <= 2;   // (the SQUARE, DIAMOND and, from 0.3.26, FOUR CORNERS: the bounces too)
         const std::string throwL = std::string("THROW POWER: ") + throwPowerName(a.optThrowPower);
         const std::string punchL = std::string("KNUCKLE RETURNS: ") + knuckleReturnsName(a.optKnuckleReturns);
-        const bool feelStd = !a.optThrowPower && !a.optKnuckleReturns;
+        const Tunables d;   // (STANDARD's: LIVELY WALLS from 0.3.30; WALL GRIP, BANK ASSIST, CURVE ASSIST, NATURAL and PUNCH, 0.3.31)
+        const bool feelStd = a.optThrowPower == d.throwPower && a.optKnuckleReturns == d.knuckleReturns;
         const bool gutterRoom = roomOf(t) <= 2;   // (THE GUTTER, 0.3.27: the SQUARE, DIAMOND, FOUR CORNERS)
-        const bool std_ = feelStd && (!two || (!a.optWallsLively && !a.optWallGrip && a.optBankAssist == 0 && !a.optWallsClassic && !a.optCurveAssist &&
-                                                  !a.optAimOffWalls)) &&
+        const bool std_ = feelStd && (!two || (a.optWallsLively == d.wallsLively && a.optWallGrip == d.wallGrip && a.optBankAssist == d.bankAssist &&
+                                                  a.optWallsClassic == d.wallsClassic && a.optCurveAssist == d.curveAssist &&
+                                                  a.optAimOffWalls == d.aimOffWalls)) &&
                           (!gutterRoom || a.optGutter == Tunables().gutter);
         if (two) {
-            v.push_back({a.optWallsClassic ? "WALLS: CLASSIC" : a.optWallsLively ? "WALLS: LIVELY" : "WALLS: STANDARD", -0.19f, 0.13f, 0.36f,
+            v.push_back({a.optWallsClassic ? "WALLS: CLASSIC" : a.optWallsLively ? "WALLS: LIVELY" : "WALLS: LESSER", -0.19f, 0.13f, 0.36f,
                          0.072f, MenuAct::BounceWalls, 0, true});   // (0.3.27: CLASSIC the third)
             v.push_back({a.optWallGrip && !a.optWallsClassic ? "WALL GRIP: ON" : "WALL GRIP: OFF", 0.19f, 0.13f, 0.36f, 0.072f,
                          MenuAct::BounceGrip, 0, !a.optWallsClassic});   // (not with CLASSIC)
@@ -6203,28 +6807,52 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({n > 0 ? "SET BEST OF " + std::to_string(n) : std::string("SET"), 0.19f, -0.335f, 0.36f, 0.065f, MenuAct::PadOk, 0, n > 0});
         return v;
     }
-    if (a.rulesOpen && a.rulesStep == 1 && a.customSetup && a.roomSavesPage && !a.nameEdit) {   // MY SAVES (0.3.26)
+    if (a.rulesOpen && a.rulesStep == 1 && a.roomSavesPage && !a.nameEdit) {   // MY SAVES (0.3.26; the card's too, 0.3.30)
         Tunables t;
         optionsInto(a, t);
         const int room = roomOf(t);
+        // (SEND MY SETTINGS, 0.3.30: in a room with someone whose game takes them, each slot's SEND beside it, and the
+        // settings as they are now)
+        const std::vector<Net::Person> to = sendPeople(a);
+        const bool send = !to.empty(), ready = to.size() == 1 ? sendReady(a, to[0].id) : send && sendReady(a, 0);
+        auto sendLabel = [&](int what) { return !ready && a.sendLastWhat == what && nowSeconds() - a.sendLastAt < kSendAgain ? "SENT" : "SEND"; };
         for (int k = 0; k < 3; ++k) {
             const bool has = a.roomSaves[room][k].size() >= kSaveFields;
             const float y = 0.135f - 0.13f * (float)k;
+            if (send) {
+                v.push_back({has ? "LOAD SAVE " + std::to_string(k + 1) : "SAVE " + std::to_string(k + 1) + ": EMPTY", -0.245f, y, 0.27f,
+                             0.065f, MenuAct::SaveLoad, (uint32_t)k, has});
+                v.push_back({has ? "SAVE OVER IT" : "SAVE HERE", 0.045f, y, 0.27f, 0.065f, MenuAct::SaveStore, (uint32_t)k, true});
+                v.push_back({sendLabel(k), 0.29f, y, 0.18f, 0.065f, MenuAct::SendSettings, (uint32_t)k, has && ready});
+                continue;
+            }
             v.push_back({has ? "LOAD SAVE " + std::to_string(k + 1) : "SAVE " + std::to_string(k + 1) + ": EMPTY", -0.19f, y, 0.36f, 0.065f,
                          MenuAct::SaveLoad, (uint32_t)k, has});
             v.push_back({has ? "SAVE OVER IT" : "SAVE HERE", 0.19f, y, 0.36f, 0.065f, MenuAct::SaveStore, (uint32_t)k, true});
         }
         v.push_back({"BACK", -0.19f, -0.335f, 0.36f, 0.065f, MenuAct::SavesBack, 0, true});
+        if (send)
+            v.push_back({!ready && a.sendLastWhat == 3 && nowSeconds() - a.sendLastAt < kSendAgain ? "SENT" : "SEND THESE SETTINGS", 0.19f,
+                         -0.335f, 0.36f, 0.065f, MenuAct::SendSettings, 3, ready});
         return v;
     }
-    if (a.rulesOpen && a.rulesStep == 1 && !a.customSetup && !a.nameEdit) {   // SIMPLE SETUP (0.3.26): the room's presets
+    if (a.rulesOpen && a.rulesStep == 1 && onCard(a) && !a.nameEdit) {   // SIMPLE SETUP (0.3.26): the room's presets
         Tunables t;
         optionsInto(a, t);
         const int room = roomOf(t);
-        const std::vector<SimpleOpt> so = simpleOpts(t);   // (the room's few options, two by two)
-        for (size_t k = 0; k < so.size() && k < 4; ++k)
-            v.push_back({so[k].label, k % 2 ? 0.19f : -0.19f, 0.135f - 0.145f * (float)(k / 2), 0.36f, 0.075f, so[k].act, 0, so[k].enabled});
-        (void)room;
+        const std::vector<SimpleOpt> so = simpleOpts(t);
+        if (room <= 2) {   // THE EFFORT CARD (0.3.30): three pictures, then the three levels under them
+            for (size_t k = 0; k < 3 && k < so.size(); ++k)
+                v.push_back({so[k].label, -0.255f + 0.255f * (float)k, 0.118f, 0.235f, 0.15f, so[k].act, 0, so[k].enabled});
+            for (int lv = 0; lv < 3; ++lv)
+                v.push_back({kEffortName[lv], -0.255f + 0.255f * (float)lv, -0.045f, 0.235f, 0.062f, MenuAct::SimpleEffort, (uint32_t)lv, true});
+            v.push_back({"ALL STANDARD", 0.355f, 0.29f, 0.15f, 0.05f, MenuAct::SimpleStandard, 0, !sameRules(t, allStandard(t))});
+            v.push_back({"MY SAVES", 0.355f, 0.232f, 0.15f, 0.036f, MenuAct::SavesPage, 0, true});
+            v.push_back({"OTHER ROOM", -0.355f, 0.29f, 0.15f, 0.05f, MenuAct::OptBack, 0, true});
+        } else {   // (FIREBALL BLITZ: its own few options, two by two)
+            for (size_t k = 0; k < so.size() && k < 4; ++k)
+                v.push_back({so[k].label, k % 2 ? 0.19f : -0.19f, 0.135f - 0.145f * (float)(k / 2), 0.36f, 0.075f, so[k].act, 0, so[k].enabled});
+        }
         if (!a.rulesForHost || a.net.botFill()) {   // the bot's level, as on the full page
             const std::string bl = t.botAdapt ? std::string("BOT: MATCH MY LEVEL (NOW ") + botSkillAt(a.game.tun.botMatch).name + ")"
                                               : std::string("BOT: ") + botSkill(t.botLevel).name;
@@ -6242,9 +6870,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         }
         v.push_back({"SIMPLE SETUP", -0.115f, 0.226f, 0.22f, 0.042f, MenuAct::SetupSimple, 0, true});   // (the switch: drawMenu's colours)
         v.push_back({"CUSTOM SETTINGS", 0.115f, 0.226f, 0.22f, 0.042f, MenuAct::SetupCustom, 0, true});
-        const char* go = a.rulesEdit ? (rulesLive(a) ? "APPLY FROM THE NEXT MATCH" : "APPLY") : a.rulesForHost ? "OPEN MY ARENA" : "START PRACTICE";
-        v.push_back({go, 0.19f, -0.36f, 0.36f, 0.06f, MenuAct::OptGo, 0, true});
-        v.push_back({"BACK", -0.19f, -0.36f, 0.36f, 0.06f, MenuAct::OptBack, 0, true});
+        pushApply(a, v);
         return v;
     }
     if (a.rulesOpen && a.rulesStep == 1 && !a.nameEdit) {   // THE ROOM'S OPTIONS (ROOMS AND THEIR OPTIONS)
@@ -6314,7 +6940,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         // BOUNCES (0.3.22, the SQUARE and DIAMOND; pull request #26's ideas as the host's options: the owner, 2026-11-18): its page
         // (0.3.25: with THROW POWER and KNUCKLE RETURNS on the same page, BOUNCES & POWER; FOUR CORNERS has those two: POWER)
         // (0.3.26: FOUR CORNERS' too, BOUNCES IN FOUR CORNERS)
-        if (two || room == 2) put(t.bouncesStandard() && t.feelStandard() ? "BOUNCES & POWER: STANDARD" : "BOUNCES & POWER: CUSTOM", MenuAct::BouncePage);
+        if (two || room == 2) put(std::string("BOUNCES & POWER: ") + bouncesLevelName(t), MenuAct::BouncePage);   // (THE EFFORT CARD's levels, 0.3.30)
         if (bot) {   // - / +, the slider (one step a level, lit up to the one chosen), and MATCH MY LEVEL
             const std::string bl = t.botAdapt ? std::string("BOT: MATCH MY LEVEL (NOW ") + botSkillAt(a.game.tun.botMatch).name + ")"
                                               : std::string("BOT: ") + botSkill(t.botLevel).name;
@@ -6342,9 +6968,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         }
         if (a.rulesEdit && a.rulesForHost && a.net.mode() == Net::Mode::Host && a.game.np == 4)   // (who plays in which corner)
             v.push_back({"MOVE PLAYERS", bot ? -0.235f : 0.f, -0.415f, bot ? 0.27f : 0.46f, 0.038f, MenuAct::MovePlayers, 0, true});
-        const char* go = a.rulesEdit ? (rulesLive(a) ? "APPLY FROM THE NEXT MATCH" : "APPLY") : a.rulesForHost ? "OPEN MY ARENA" : "START PRACTICE";
-        v.push_back({go, 0.19f, -0.36f, 0.36f, 0.06f, MenuAct::OptGo, 0, true});
-        v.push_back({"BACK", -0.19f, -0.36f, 0.36f, 0.06f, MenuAct::OptBack, 0, true});
+        pushApply(a, v);
         // (beside the title: the rules' own settings; the bot's level stays as you chose it)
         v.push_back({defaultsLabel(a, DEF_MATCH), 0.355f, 0.29f, 0.15f, 0.05f, MenuAct::Defaults, DEF_MATCH, true});
         v.push_back({"SIMPLE SETUP", -0.115f, 0.226f, 0.22f, 0.042f, MenuAct::SetupSimple, 0, true});   // (SIMPLE SETUP, 0.3.26: the switch,
@@ -6506,8 +7130,9 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         return v;
     }
     if (a.settingsOpen && a.ctlPage) {   // CONTROLLERS: POINTER, and CONTROLLER ANGLE (your hands follow it as you set it)
-        v.push_back({a.pointerHand == 1 ? "POINTER: RIGHT" : "POINTER: LEFT", -0.19f, 0.195f, 0.36f, 0.06f, MenuAct::Hand, 0, true});
-        v.push_back({"BUTTONS", 0.19f, 0.195f, 0.36f, 0.06f, MenuAct::BtnPage, 0, true});   // (what each button does)
+        v.push_back({a.pointerHand == 1 ? "POINTER: RIGHT" : "POINTER: LEFT", -0.255f, 0.195f, 0.235f, 0.06f, MenuAct::Hand, 0, true});
+        v.push_back({"BUTTONS", 0.f, 0.195f, 0.235f, 0.06f, MenuAct::BtnPage, 0, true});   // (what each button does)
+        v.push_back({a.buzzBySize ? "BUZZ BY BALL SIZE: ON" : "BUZZ BY BALL SIZE: OFF", 0.255f, 0.195f, 0.235f, 0.06f, MenuAct::BuzzBySize, 0, true});   // (0.3.30)
         // BARE HANDS (0.3.29): how a bare hand plays a match; the rest on HAND SETTINGS
         static const char* bareLabel[3] = {"HANDS: GRAB", "HANDS: PINCH", "HANDS: OFF"};
         v.push_back({bareLabel[a.bareHands % 3], -0.19f, 0.12f, 0.36f, 0.06f, MenuAct::BareHands, 0, a.hasHandTracking});
@@ -6561,8 +7186,11 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({a.muteSpectators ? "SPECTATORS: MUTED" : "SPECTATORS: ON", -0.205f, 0.02f, 0.39f, 0.08f, MenuAct::MuteSpec, 0, true});
         v.push_back({a.mutePlayers ? "OTHER PLAYERS: MUTED" : "OTHER PLAYERS: ON", 0.205f, 0.02f, 0.39f, 0.08f, MenuAct::MutePlayers, 0, true});
         // (BALL IN FLIGHT, 0.3.24: hear the balls that can hurt you as they fly, louder as they come at you)
-        v.push_back({a.ballSound ? "BALL SOUND: ON - HEAR THE BALLS COMING AT YOU" : "BALL SOUND: OFF", 0, -0.08f, 0.80f, 0.08f,
+        // (THE BALL'S WEIGHT, HEARD, 0.3.30: BALL SOUND BY SIZE beside it, the row in two)
+        v.push_back({a.ballSound ? "BALL SOUND: ON - HEAR THEM COMING" : "BALL SOUND: OFF", -0.205f, -0.08f, 0.39f, 0.08f,
                      MenuAct::BallSound, 0, true});
+        v.push_back({a.ballSoundSize ? "BALL SOUND BY SIZE: ON" : "BALL SOUND BY SIZE: OFF", 0.205f, -0.08f, 0.39f, 0.08f,
+                     MenuAct::BallSoundSize, 0, true});
         v.push_back({a.muteAll ? "MUTE ALL: ON" : "MUTE ALL: OFF", -0.205f, -0.18f, 0.39f, 0.08f, MenuAct::MuteAll, 0, true});
         v.push_back({"MUTED PLAYERS (" + std::to_string(a.mutes.size()) + ")", 0.205f, -0.18f, 0.39f, 0.08f, MenuAct::MutedPage, 0, true});
         // (hosting: whether spectators hear the room; owner, 2026-11-02: practise your strategy where rivals can watch)
@@ -6671,6 +7299,9 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
             bool anyone = false;
             for (const Net::Person& p : a.net.peopleHere()) anyone |= p.role != Net::VOICE_SPECTATOR;
             v.push_back({"HAND OFF HOST", lx, -0.26f, bw, 0.08f, MenuAct::HandOff, 0, anyone});
+        } else if (m == Net::Mode::Client) {   // SEND MY SETTINGS (0.3.30): a guest's MY SAVES to send, in its place too
+            // (CUSTOMIZE AVATAR is greyed in a room; AVATAR has its tab)
+            v.push_back({"SEND MY SETTINGS", lx, -0.26f, bw, 0.08f, MenuAct::SendPage, 0, !sendPeople(a).empty()});
         } else {
             v.push_back({"CUSTOMIZE AVATAR", lx, -0.26f, bw, 0.08f, MenuAct::Avatar, 0,
                          !a.avModels.empty() && (m == Net::Mode::Offline || m == Net::Mode::Searching)});
@@ -6944,6 +7575,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         a.trainOpen = false;
         a.trainBoard = -2;
         a.nameEdit = false;
+        a.sendOpen = false; a.sendPick = -1;   // (SEND MY SETTINGS' pages)
         auto go = [&](MenuAct act) { MenuItem x{"", 0, 0, 0, 0, act, 0, true}; menuActivate(a, x); };
         switch ((int)it.ip) {
         case NAV_LOBBY:   // leave whatever you are in; the frame loop puts the bots back on the court
@@ -7005,7 +7637,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         a.effortView = it.ip == 1;
         a.deleteArmedUntil = a.effortEraseArmedUntil = 0;
         break;
-    case MenuAct::EffortSpan: a.effortSpan = std::min(2, (int)it.ip); break;
+    case MenuAct::EffortSpan: a.effortSpan = std::min(3, (int)it.ip); break;
     case MenuAct::EffortErase:   // two presses within 4 s: every span and the height, from this headset
         if (nowSeconds() < a.effortEraseArmedUntil) {
             a.effort.clearAll();
@@ -7065,6 +7697,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         if (k == 3 && was != 3) { a.optShields = false; a.optKnuckle = 1; }   // FIREBALL BLITZ's own: no shields, knuckles on
         if (k != 3 && was == 3) { a.optShields = true; a.optKnuckle = -1; }   // (and back from it: the rules')
         a.rulesStep = 1;
+        a.cardFirst = false;   // (THE EFFORT CARD: a room chosen opens the page remembered)
         break;
     }
     case MenuAct::RulesPick: a.optAdvanced = it.ip == 1; break;   // the SQUARE, DIAMOND: a TIMED MATCH or ROUNDS
@@ -7169,9 +7802,15 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::NewBot: newBot(a, true); break;   // NEW BOT (0.3.23): a new outfit and stance for the bots, now
     case MenuAct::BotEveryMatch: a.botEveryMatch = !a.botEveryMatch; saveSettings(a); break;   // (... or every match)
     case MenuAct::OptBack: a.rulesStep = 0; a.roundsPad = false; a.roomBallPage = false; a.roomBouncePage = false; a.roomSavesPage = false; break;
+    case MenuAct::ApplyNow:   // APPLY NOW & START NEW MATCH (0.3.30): then as APPLY, the menu closed
+        applyRulesNow(a);
+        a.rulesOpen = false; a.rulesStep = 0; a.cardFirst = false;
+        a.rulesEdit = false; a.settingsOpen = false; a.rulesFromSettings = false; a.menuOpen = false;
+        break;
     case MenuAct::OptGo: {
         if (!a.rulesEdit && a.net.mode() == Net::Mode::Spectate) leaveSpectating(a);   // (0.3.26: practice, or a room, from spectating)
         applyRules(a);
+        a.cardFirst = false;
         LOGI("rules -> %s (%s)", rulesLine(a.game.tun).c_str(), a.rulesEdit ? "changed" : a.rulesForHost ? "host a room" : "practice");
         a.rulesOpen = false;
         a.rulesStep = 0;
@@ -7202,7 +7841,9 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::Rules:   // the rules and MATCH OPTIONS of this arena (or of practice)
         a.rulesFromSettings = a.settingsOpen;
         a.settingsOpen = false;
-        a.rulesOpen = true; a.rulesStep = 0; a.rulesEdit = true;
+        // (THE EFFORT CARD, 0.3.30: straight to this room's card; OTHER ROOM or BACK for CHOOSE A ROOM)
+        a.rulesOpen = true; a.rulesStep = 1; a.rulesEdit = true; a.cardFirst = true;
+        a.roundsPad = false; a.roomBallPage = false; a.roomBouncePage = false; a.roomSavesPage = false;
         a.rulesForHost = a.net.mode() == Net::Mode::Host;
         optionsFrom(a, a.game.tun);
         break;
@@ -7299,15 +7940,22 @@ static void menuActivate(App& a, const MenuItem& it) {
         a.optThrowPower = a.optKnuckleReturns = std_ ? 2 : 0;
         break;
     }
-    case MenuAct::SimpleStandard: {   // ... ALL STANDARD: the match's format kept (nothing changes until START / APPLY)
+    case MenuAct::SimpleStandard: {   // ... ALL STANDARD (nothing changes until START / APPLY): allStandard
         Tunables cur;
         optionsInto(a, cur);
-        optionsFrom(a, plainRules(cur));
+        optionsFrom(a, allStandard(cur));
         break;
     }
-    case MenuAct::SetupCustom: a.customSetup = true; a.roomSavesPage = false; saveSettings(a); break;
-    case MenuAct::SetupSimple: a.customSetup = false; a.roomSavesPage = false; saveSettings(a); break;
-    case MenuAct::SavesPage: a.roomSavesPage = true; break;
+    case MenuAct::SetupCustom: a.customSetup = true; a.cardFirst = false; a.roomSavesPage = false; saveSettings(a); break;
+    case MenuAct::SetupSimple: a.customSetup = false; a.cardFirst = false; a.roomSavesPage = false; saveSettings(a); break;
+    case MenuAct::SimpleEffort: {   // THE EFFORT CARD (0.3.30): LESSER, STANDARD or HARDER (nothing changes until START / APPLY)
+        Tunables t;
+        optionsInto(a, t);
+        t.setEffort((int)std::min<uint32_t>(2, it.ip));
+        optionsFrom(a, t);
+        break;
+    }
+    case MenuAct::SavesPage: a.roomSavesPage = true; a.sendPick = -1; break;
     case MenuAct::SavesBack: a.roomSavesPage = false; break;
     case MenuAct::SaveStore: {   // MY SAVES: the options as they are now, into the slot (kept at once)
         Tunables t;
@@ -7330,6 +7978,38 @@ static void menuActivate(App& a, const MenuItem& it) {
         }
         break;
     }
+    // SEND MY SETTINGS (0.3.30): a slot (0-2) or the settings as they are (3) to the one here who takes them, or a page
+    // to choose whom; a guest's page; and the answer to settings sent to us (a slot of ours for them, or NO THANKS)
+    case MenuAct::SendSettings: {
+        const std::vector<Net::Person> to = sendPeople(a);
+        const int what = (int)std::min(3u, it.ip);
+        if (to.size() == 1) sendSettingsTo(a, what, to[0]);
+        else if (to.size() > 1) a.sendPick = what;
+        break;
+    }
+    case MenuAct::SendTo:
+        if (a.sendPick >= 0)
+            for (const Net::Person& p : sendPeople(a))
+                if (p.id == it.ip) { sendSettingsTo(a, a.sendPick, p); break; }
+        a.sendPick = -1;
+        break;
+    case MenuAct::SendBack: a.sendPick = -1; break;
+    case MenuAct::SendPage: a.sendOpen = true; a.sendPick = -1; break;
+    case MenuAct::SendPageBack: a.sendOpen = false; a.sendPick = -1; break;
+    case MenuAct::OfferSave:
+        if (a.offerHave && a.offer.room >= 0 && a.offer.room < 4 && a.offer.fields.size() >= kSaveFields) {
+            const int k = (int)std::min(2u, it.ip);
+            a.roomSaves[a.offer.room][k] = a.offer.fields;
+            saveSettings(a);
+            a.net.noticeLocal((std::string("SAVED IN MY SAVES: ") + kRoomTitle[a.offer.room] + " " + std::to_string(k + 1)).c_str());
+            LOGI("settings: %s's %s settings kept as save %d", a.offer.name, kRoomTitle[a.offer.room], k + 1);
+        }
+        closeOffer(a);
+        break;
+    case MenuAct::OfferNo:
+        LOGI("settings: %s's settings not kept (NO THANKS)", a.offer.name);
+        closeOffer(a);
+        break;
     case MenuAct::FeelPunch: a.optKnuckleReturns = (std::max(0, std::min(3, a.optKnuckleReturns)) + 1) % 4; break;   // (REGULATION, PUNCH, FULL EFFORT, MAX EFFORT)
     case MenuAct::BounceGutter: a.optGutter = (std::max(0, std::min(3, a.optGutter)) + 1) % 4; break;   // (THE GUTTER: OFF, 12, 25, 40 CM)
     case MenuAct::BallBack: a.roomBallPage = false; break;
@@ -7478,6 +8158,20 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::GfxReflect: a.gfxReflect = a.gfxReflect >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::Crowd: a.crowdMode = a.crowdMode < 2 ? 2 : 0; saveSettings(a); break;
     case MenuAct::BallSound: a.ballSound = !a.ballSound; saveSettings(a); LOGI("menu: ball sound %s", a.ballSound ? "on" : "off"); break;
+    case MenuAct::BuzzBySize:   // (0.3.30's item 9: a buzz to feel it by at once)
+        a.buzzBySize = !a.buzzBySize; saveSettings(a); LOGI("menu: buzz by ball size %s", a.buzzBySize ? "on" : "off");
+        if (a.buzzBySize) { haptic(a, a.pointerHand, 1.0f, 0.22f); a.settleAt[a.pointerHand & 1] = 0; }
+        break;
+    case MenuAct::BallSoundSize:   // (THE BALL'S WEIGHT, HEARD: turned on, a bounce of the largest ball and its swell, to hear it)
+        a.ballSoundSize = !a.ballSoundSize;
+        saveSettings(a);
+        LOGI("menu: ball sound by size %s", a.ballSoundSize ? "on" : "off");
+        if (a.ballSoundSize) {
+            const SoundShape sh = ballSoundShape(1.f, (a.game.tun.ballFeel & BALL_WEIGHT) != 0);
+            a.audio.cue("Bounce", kBallTravelLevel, 0.f, sh);
+            a.audio.playSwell(1.f, kBallLevel * kSwellLevel, 0.f, sh.echo);
+        }
+        break;
     case MenuAct::Turn: a.turnMode = (a.turnMode + 1) % 3; saveSettings(a); break;
     case MenuAct::Name: if (inRoomNow(a)) break; a.nameEdit = true; a.editTarget = 0; a.nameBuf = a.net.name(); break;   // (IN A ROOM)
     case MenuAct::Server: a.nameEdit = true; a.editTarget = 1; a.nameBuf = a.serverAddr; break;
@@ -7649,7 +8343,8 @@ static void drawEffortBody(App& a, float cx, float footY, float H, bool front, c
 }
 
 // MY STATS > EFFORT (0.3.29): the player's own effort on this headset (effort.h), for LAST MATCH, TODAY or ALL TIME:
-// twelve number tiles on the left, the body map front and back on the right
+// twelve number tiles on the left, the body map front and back on the right. BY LEVEL (0.3.30): ALL TIME by THE EFFORT
+// CARD's level each match was played at, a row of tiles each, to compare them a minute played
 static void drawEffort(App& a) {
     auto at = [&](float x, float y, float z) { return a.menuPose.transform({x, y, z}); };
     auto quad = [&](float x, float y, float w, float h, float z, const float* c) {
@@ -7664,7 +8359,7 @@ static void drawEffort(App& a) {
     };
     const float white[4] = {1, 1, 1, 1}, grey[4] = {0.45f, 0.5f, 0.56f, 1}, tile[4] = {0.02f, 0.04f, 0.07f, 1};
     const effort::Tracker& E = a.effort;
-    const int span = std::max(0, std::min(2, a.effortSpan));
+    const int span = std::max(0, std::min(3, a.effortSpan));
     const effort::Totals& s = span == 0 ? E.last : span == 1 ? E.today : E.all;
     const bool any = s.seconds >= 1.0;
     char v[48], l[48];
@@ -7672,17 +8367,75 @@ static void drawEffort(App& a) {
         if (x < 9.95) std::snprintf(b, n, "%.1f%s", x, unit);
         else std::snprintf(b, n, "%.0f%s", x, unit);
     };
+    auto footer = [&]() {   // left of the ERASE button (x 0.04 to 0.44): each line under 0.36 wide
+        text("ESTIMATES FROM HOW YOU MOVE", -0.22f, -0.457f, 0.0125f, grey);
+        text("KEPT ON THIS HEADSET, NEVER SENT", -0.22f, -0.482f, 0.0125f, grey);
+        text("ERASE CLEARS THEM FROM THIS HEADSET", -0.22f, -0.507f, 0.0125f, grey);
+    };
+    if (span == 3) {   // BY LEVEL: a row a level, its name and time, then four tiles, each with a bar against the
+        // highest of the levels (a minute: once a level has a minute played)
+        const float cyan[4] = {0.3f, 0.85f, 1.0f, 1}, dim[4] = {0.06f, 0.09f, 0.13f, 1};
+        double val[effort::kLevels][4], top[4] = {0, 0, 0, 0};
+        bool has[effort::kLevels][4];
+        for (int lv = 0; lv < effort::kLevels; ++lv) {
+            const effort::Totals& t = E.level[lv];
+            const double mins = t.seconds / 60.0;
+            has[lv][0] = has[lv][1] = mins >= 1.0;
+            has[lv][2] = mins >= 1.0 && t.throws > 0;
+            has[lv][3] = t.fastestHand > 0;
+            val[lv][0] = has[lv][0] ? t.activeKcal / mins : 0;
+            val[lv][1] = has[lv][1] ? t.throws / mins : 0;
+            val[lv][2] = has[lv][2] ? t.armWork / t.throws : 0;
+            val[lv][3] = t.fastestHand;
+            for (int k = 0; k < 4; ++k) if (has[lv][k]) top[k] = std::max(top[k], val[lv][k]);
+        }
+        static const char* kWhat[4] = {"ACTIVE A MINUTE", "THROWS A MINUTE", "ARM WORK A THROW", "FASTEST HAND"};
+        for (int lv = 0; lv < effort::kLevels; ++lv) {
+            const effort::Totals& t = E.level[lv];
+            const float y = 0.135f - 0.102f * (float)lv, w = 0.17f;
+            for (int c = 0; c < 5; ++c) {
+                const float x = -0.36f + 0.18f * (float)c;
+                quad(x, y, w, 0.092f, 0.002f, tile);
+                if (c == 0) {   // the level, its matches and time
+                    fit(effort::levelName(lv), x, y + 0.012f, 0.032f, w - 0.02f, t.seconds >= 1.0 ? white : grey);
+                    const int sec = (int)t.seconds;
+                    if (sec < 1) std::snprintf(l, sizeof l, "NOT PLAYED YET");
+                    else if (sec < 60) std::snprintf(l, sizeof l, "%d %s  %d S", t.matches, t.matches == 1 ? "MATCH" : "MATCHES", sec);
+                    else if (sec < 36000) std::snprintf(l, sizeof l, "%d %s  %d MIN", t.matches, t.matches == 1 ? "MATCH" : "MATCHES", sec / 60);
+                    else std::snprintf(l, sizeof l, "%d %s  %d H", t.matches, t.matches == 1 ? "MATCH" : "MATCHES", sec / 3600);
+                    fit(l, x, y - 0.027f, 0.0135f, w - 0.02f, grey);
+                    continue;
+                }
+                const int k = c - 1;
+                if (!has[lv][k]) std::snprintf(v, sizeof v, "-");
+                else if (k == 0) num(v, sizeof v, val[lv][k], " KCAL");
+                else if (k == 1) num(v, sizeof v, val[lv][k], "");
+                else if (k == 2) std::snprintf(v, sizeof v, "%.0f J", val[lv][k]);
+                else std::snprintf(v, sizeof v, "%s", units::speed((float)val[lv][k], a.usUnits).c_str());
+                fit(v, x, y + 0.018f, 0.03f, w - 0.02f, has[lv][k] ? white : grey);
+                fit(kWhat[k], x, y - 0.017f, 0.0125f, w - 0.02f, grey);
+                const float bw = w - 0.03f, fr = has[lv][k] && top[k] > 0 ? (float)(val[lv][k] / top[k]) : 0.f;
+                quad(x, y - 0.035f, bw, 0.006f, 0.003f, dim);
+                if (fr > 0) quad(x - bw * 0.5f + bw * fr * 0.5f, y - 0.035f, bw * fr, 0.006f, 0.004f, cyan);
+            }
+        }
+        text("ALL TIME, EACH MATCH AT THE EFFORT LEVEL IT WAS PLAYED AT", 0, -0.26f, 0.0135f, grey);
+        text("LESSONS AND MATCHES BEFORE 0.3.30 ARE IN ALL TIME ONLY", 0, -0.287f, 0.0135f, grey);
+        footer();
+        return;
+    }
     if (any) {   // the tiles, two across
         for (int k = 0; k < 12; ++k) {
             v[0] = l[0] = 0;
             switch (k) {
             case 0: num(v, sizeof v, s.kcal, " KCAL"); std::snprintf(l, sizeof l, "CALORIES"); break;
             case 1: num(v, sizeof v, s.activeKcal, " KCAL"); std::snprintf(l, sizeof l, "ACTIVE CALORIES"); break;
-            case 2: {
+            case 2: {   // (LAST MATCH: at its effort level, 0.3.30)
                 const int sec = (int)s.seconds;
                 if (sec < 3600) std::snprintf(v, sizeof v, "%d:%02d", sec / 60, sec % 60);
                 else std::snprintf(v, sizeof v, "%d H %02d MIN", sec / 3600, sec / 60 % 60);
-                std::snprintf(l, sizeof l, "TIME PLAYED");
+                if (span == 0 && E.lastLevel >= 0) std::snprintf(l, sizeof l, "TIME PLAYED: %s", effort::levelName(E.lastLevel));
+                else std::snprintf(l, sizeof l, "TIME PLAYED");
                 break;
             }
             case 3: {
@@ -7765,10 +8518,7 @@ static void drawEffort(App& a) {
         std::snprintf(l, sizeof l, "HARDEST: %s AND %s", effort::regionName(top[0]), effort::regionName(top[1]));
         fit(l, 0.265f, ky - 0.06f, 0.0145f, 0.38f, white);
     }
-    // left of the ERASE button (x 0.04 to 0.44): each line under 0.36 wide
-    text("ESTIMATES FROM HOW YOU MOVE", -0.22f, -0.457f, 0.0125f, grey);
-    text("KEPT ON THIS HEADSET, NEVER SENT", -0.22f, -0.482f, 0.0125f, grey);
-    text("ERASE CLEARS THEM FROM THIS HEADSET", -0.22f, -0.507f, 0.0125f, grey);
+    footer();
 }
 
 // MENU > MY STATS: the player's career from the community server as a dashboard: three rings (win rate, throw
@@ -7933,6 +8683,8 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::MuteSpec: return "SPECTATORS: HEAR THE PEOPLE WATCHING, OR MUTE THEM";
     case MenuAct::MutePlayers: return "OTHER PLAYERS: HEAR THE PEOPLE YOU PLAY, OR MUTE THEM";
     case MenuAct::BallSound: return "BALL SOUND: HEAR THE BALLS THAT CAN HIT YOU AS THEY FLY,|LOUDER AS THEY COME AT YOU";
+    case MenuAct::BuzzBySize: return "BUZZ BY BALL SIZE: A BIGGER, HEAVIER BALL BUZZES HARDER AND LONGER|AS YOU TAKE, CATCH AND THROW IT, AND SETTLES IN YOUR HAND";
+    case MenuAct::BallSoundSize: return "BALL SOUND BY SIZE: A BIGGER BALL SOUNDS DEEPER, SOFTER|AND ECHOES MORE, AND SWELLS AS IT GROWS";
     case MenuAct::MuteAll: return "MUTE ALL: HEAR NOBODY'S VOICE";
     case MenuAct::MutedPage: return "MUTED PLAYERS: THE PEOPLE YOU MUTED - UNMUTE THEM HERE";
     case MenuAct::PrivateTalk: return "ROOM TALK: HOSTING, WHETHER THE PEOPLE WATCHING|CAN HEAR YOUR ROOM'S VOICE CHAT";
@@ -8003,13 +8755,29 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::SetupSimple: return "SIMPLE SETUP: A FEW READY-MADE MATCHES";
     case MenuAct::SetupCustom: return "CUSTOM SETTINGS: EVERY OPTION, ONE BY ONE";
     case MenuAct::SavesPage: return "MY SAVES: KEEP THESE RULES, OR LOAD ONES YOU KEPT";
+    // THE EFFORT CARD (0.3.30)
+    case MenuAct::SimpleEffort:
+        return ip == 0 ? "LESSER: THE STANDARD UP TO 0.3.29 - THE WALLS|TAKE MORE OF THE BALL'S SPEED"
+             : ip == 1 ? "STANDARD: LIVELY WALLS - A BANK SHOT KEEPS MORE OF ITS SPEED|THROWS, PUNCHES AND AIM ASSIST AS EVER"
+                       : "HARDER: FIRM THROWS, MAX EFFORT PUNCHES, CLASSIC WALLS WITH CURVE|ASSIST, FAST STRIKES, LESS BALL GROWTH, AIM ASSIST LOW";
+    case MenuAct::SimpleMatch: return "TIMER: MOST POINTS WHEN THE CLOCK RUNS OUT WINS|ROUNDS: FIRST TO 4 POINTS WINS A ROUND";
+    case MenuAct::SimpleStandard: {   // (the room on the page: THE EFFORT CARD's rooms reset their format too)
+        Tunables t;
+        optionsInto(a, t);
+        const int rm = roomOf(t);
+        return rm == 2 ? "ALL STANDARD: EVERY OPTION AS THE RULES HAVE IT|KNUCKLE GUARDS AND SHIELDS ON - THE TEAMS KEPT"
+             : rm < 2  ? "ALL STANDARD: EVERY OPTION AS THE RULES HAVE IT|KNUCKLE GUARDS, SHIELDS AND A 3 MIN TIMER"
+                       : "ALL STANDARD: EVERY OPTION AS THE RULES HAVE IT|THE ROOM'S MATCH KEPT";
+    }
+    case MenuAct::ApplyNow: return "APPLY NOW: THIS MATCH ENDS WITH NO RESULT, COUNTED FOR NOBODY,|AND A NEW ONE STARTS ON THE NEW RULES - THE OTHERS ARE TOLD";
+    case MenuAct::OptGo: return a.rulesEdit && rulesLive(a) ? "APPLY TO NEXT MATCH: THIS MATCH PLAYS ON AS IT IS|THE NEW RULES START WITH THE NEXT ONE" : "";
     // BALL FEEL
     case MenuAct::BallCore: return "CORE: A SOLID MIDDLE IN THE BALL'S GLOW, OR ALL GLOW";
     case MenuAct::BallTrue: return "GLOW: TRUE SIZE SHOWS EXACTLY WHAT HITS - WIDE LOOKS BIGGER";
     case MenuAct::BallSpin: return "SPIN: HOW CLEARLY YOU SEE THE BALL TURN AS IT FLIES";
     case MenuAct::BallWeight: return "WEIGHT: HEAVY - THE BALL TRAILS YOUR HAND|AND THE CONTROLLER HUMS";
     // BOUNCES & POWER
-    case MenuAct::BounceWalls: return "WALLS: LIVELY - THE SIDE WALLS TAKE LESS SPEED|CLASSIC - GLANCES KEEP THEIR SPEED, SPIN LASTS";
+    case MenuAct::BounceWalls: return "WALLS: LIVELY (THE STANDARD) - THE SIDE WALLS TAKE LESS SPEED|CLASSIC - GLANCES KEEP SPEED, SPIN LASTS - LESSER - TO 0.3.29";
     case MenuAct::BounceGrip: return "WALL GRIP: A BALL LEAVES A WALL SPINNING (NOT WITH CLASSIC)";
     case MenuAct::BounceAssist: return "BANK ASSIST: A BANK SHOT'S LAST LEG|NUDGED TOWARD THE OTHER PLAYER";
     case MenuAct::FeelThrow: return "THROW POWER: EACH STEP ON TAKES MORE EFFORT FOR THE SAME|SPEED - NATURAL: A LIGHT THROW GOES SLOW";
@@ -8019,12 +8787,30 @@ static std::string menuTip(const App& a, const MenuItem& it) {
                units::shortLength(0.12, a.usUnits) + " THE STANDARD";
     case MenuAct::BounceCurve: return "CURVE ASSIST: A CURVED THROW BENDS MORE|TOWARD THE OTHER PLAYER";
     case MenuAct::BounceAimWalls: return "AIM OFF WALLS: AIM ASSIST HELPS A BANK SHOT LAND TOO,|NOT ONLY A STRAIGHT THROW";
+    // SEND MY SETTINGS (0.3.30)
+    case MenuAct::SendSettings: return "SEND: TO SOMEONE IN THIS ROOM, FOR THEIR MY SAVES|THEIR GAME ASKS THEM FIRST";
+    case MenuAct::SendPage:
+        return sendPeople(a).empty() ? "SEND MY SETTINGS: NOBODY HERE HAS A GAME|THAT TAKES THEM YET (0.3.30 OR LATER)"
+                                     : "SEND MY SETTINGS: ONE OF YOUR MY SAVES|TO SOMEONE IN THIS ROOM";
     default: return "";
     }
 }
 // ICONS (0.3.28): REPLAYS' and MY REPLAYS' buttons each with a picture (the owner, 2026-12-01: "The wording on the replay
 // page may be a little hard to understand, is there pictures to go with workding that would make more sense?")
 static int menuIcon(const App& a, const MenuItem& it) {
+    if (a.rulesOpen && a.rulesStep == 1 && onCard(a) && !a.roomSavesPage && !a.roomBallPage && !a.roomBouncePage && !a.roundsPad && !a.nameEdit) {
+        // THE EFFORT CARD (0.3.30): the guards, the shields, the clock; the levels' bars
+        Tunables t;
+        optionsInto(a, t);
+        if (roomOf(t) > 2) return icons::None;
+        switch (it.act) {
+        case MenuAct::OptKnuckle: return t.knuckleGuards() ? icons::Guard : icons::NoGuard;
+        case MenuAct::OptShields: return t.shields ? icons::Shield : icons::NoShield;
+        case MenuAct::SimpleMatch: return t.advanced ? icons::Rounds : icons::Timer;
+        case MenuAct::SimpleEffort: return icons::Effort1 + (int)std::min<uint32_t>(2, it.ip);
+        default: return icons::None;
+        }
+    }
     if (!a.replaysOpen || a.nameEdit) return icons::None;
     switch (it.act) {
     case MenuAct::ReplaysToggle: return icons::Rec;
@@ -8089,7 +8875,7 @@ static void drawMenu(App& a) {
         quad(0, -0.09f, 1.04f, 0.98f, -0.002f, edge);
         quad(0, -0.09f, 1.0f, 0.94f, 0, bg);
     }
-    if (!a.nameEdit && !airy && !trainSide(a) && !a.ownFail) {   // side menu
+    if (!a.nameEdit && !airy && !trainSide(a) && !a.ownFail && !offerUp(a)) {   // side menu
         quad(kNavX, -0.09f, 0.30f, 0.98f, -0.002f, edge);
         quad(kNavX, -0.09f, 0.28f, 0.94f, 0, bg);
     }
@@ -8103,6 +8889,43 @@ static void drawMenu(App& a) {
         std::snprintf(buf, sizeof buf, "THE GAME CLOSES IN %d S", left);
         text(buf, 0, -0.06f, 0.024f, grey);
         text("HELP: THE PROJECT ARENA DISCORD, OR GITHUB.COM/JENDOEBELIN/PROJECTARENA-PUBLIC", 0, -0.20f, 0.016f, grey);
+    } else if (offerUp(a)) {   // SEND MY SETTINGS (0.3.30): someone's settings for us, what they are, and where each slot stands
+        const int room = std::max(0, std::min(3, a.offer.room));
+        text(std::string(a.offer.name) + " SENT YOU THEIR SETTINGS", 0, 0.27f, 0.04f, cyan);
+        text("KEEP THEM AS ONE OF YOUR MY SAVES?", 0, 0.205f, 0.022f, white);
+        const std::vector<std::string> l = lineParts(sentLine(room, a.offer.fields, a.usUnits), 62);
+        for (size_t i = 0; i < l.size() && i < 3; ++i) text(l[i], 0, 0.145f - 0.035f * (float)i, 0.018f, grey);
+        for (int k = 0; k < 3; ++k)
+            text(a.roomSaves[room][k].size() >= kSaveFields ? "REPLACES YOUR SAVE " + std::to_string(k + 1) : std::string("EMPTY NOW"),
+                 -0.27f + 0.27f * (float)k, -0.115f, 0.015f, grey);
+        text("NOTHING CHANGES UNTIL YOU CHOOSE - THEN LOAD THEM FROM MY SAVES (CUSTOM SETTINGS)", 0, -0.215f, 0.016f, grey);
+    } else if (sendPageUp(a) || (a.rulesOpen && a.rulesStep == 1 && a.roomSavesPage && !a.nameEdit && a.sendPick >= 0 &&
+                                 sendPeople(a).size() > 1)) {   // SEND MY SETTINGS (0.3.30): whom to send to; a guest's page
+        const std::vector<Net::Person> to = sendPeople(a);
+        const int room = sendRoom(a);
+        if (a.sendPick >= 0 && to.size() > 1) {
+            Tunables t;
+            optionsInto(a, t);
+            text(kRoomTitle[room], 0, 0.29f, 0.055f, cyan);
+            text(std::string("SEND ") + (a.sendPick < 3 ? "SAVE " + std::to_string(a.sendPick + 1) : std::string("THESE SETTINGS")) + " TO:",
+                 0, 0.222f, 0.022f, white);
+            const std::string l = sentLine(room, a.sendPick < 3 ? a.roomSaves[room][a.sendPick] : saveOfRules(t), a.usUnits);
+            text(l, 0, 0.165f, l.size() > 70 ? 0.014f : 0.016f, grey);
+            text("THEIR GAME ASKS THEM FIRST: NOTHING CHANGES ON THEIRS UNTIL THEY CHOOSE", 0, -0.255f, 0.016f, grey);
+        } else {
+            text("SEND MY SETTINGS", 0, 0.29f, 0.045f, cyan);
+            text(std::string("MY SAVES FOR THIS ROOM: ") + kRoomTitle[room], 0, 0.222f, 0.02f, white);
+            for (int k = 0; k < 3; ++k) {
+                const std::vector<int>& sv = a.roomSaves[room][k];
+                const std::string l = sv.size() >= kSaveFields ? sentLine(room, sv, a.usUnits) : std::string("-");
+                text(l, 0, 0.135f - 0.13f * (float)k - 0.052f, l.size() > 70 ? 0.014f : 0.016f, grey);
+            }
+            text(to.empty() ? std::string("NOBODY HERE HAS A GAME THAT TAKES THEM YET")
+                 : to.size() == 1 ? std::string("TO ") + to[0].name + ", FOR THEIR MY SAVES - THEIR GAME ASKS THEM FIRST"
+                                  : std::string("TO SOMEONE IN THIS ROOM, FOR THEIR MY SAVES - THEIR GAME ASKS THEM FIRST"),
+                 0, -0.225f, 0.016f, grey);
+            text("TO CHANGE YOUR SAVES: PRACTICE OR YOUR OWN ROOM - CUSTOM SETTINGS - MY SAVES", 0, -0.255f, 0.016f, grey);
+        }
     } else if (a.trainBoard >= -1 && !a.nameEdit) {   // a TRAINING leaderboard
         const bool overall = a.trainBoard < 0;
         const training::Lesson* L = overall ? nullptr : &training::lessons()[a.trainBoard];
@@ -8445,7 +9268,7 @@ static void drawMenu(App& a) {
         else if (n > 0) text(n == 1 ? "ONE ROUND DECIDES THE MATCH" : "THE FIRST TO WIN " + std::to_string((n + 1) / 2) + " ROUNDS WINS THE MATCH", 0, -0.24f, 0.02f, grey);
         else if (typed > kMaxBestOf) text("AT MOST BEST OF 9", 0, -0.24f, 0.02f, amber);
         else text("AN ODD NUMBER, SO A MATCH CAN'T END TIED: 1, 3, 5, 7 OR 9", 0, -0.24f, 0.02f, amber);
-    } else if (a.rulesOpen && a.rulesStep == 1 && a.customSetup && a.roomSavesPage && !a.nameEdit) {   // MY SAVES (0.3.26)
+    } else if (a.rulesOpen && a.rulesStep == 1 && a.roomSavesPage && !a.nameEdit) {   // MY SAVES (0.3.26; the card's too, 0.3.30)
         Tunables t;
         optionsInto(a, t);
         const int room = roomOf(t);
@@ -8457,20 +9280,33 @@ static void drawMenu(App& a) {
             text(l, 0, 0.135f - 0.13f * (float)k - 0.052f, l.size() > 70 ? 0.014f : 0.016f, grey);
         }
         text("SAVE HERE: THE SETTINGS AS YOU HAVE THEM NOW - LOAD: BACK TO THEM (NOTHING CHANGES UNTIL START)", 0, -0.255f, 0.016f, grey);
-    } else if (a.rulesOpen && a.rulesStep == 1 && !a.customSetup && !a.nameEdit) {   // SIMPLE SETUP (0.3.26)
+        const std::vector<Net::Person> to = sendPeople(a);   // (SEND MY SETTINGS, 0.3.30)
+        if (!to.empty())
+            text(to.size() == 1 ? std::string("SEND: TO ") + to[0].name + ", FOR THEIR MY SAVES - THEIR GAME ASKS THEM FIRST"
+                                : std::string("SEND: TO SOMEONE IN THIS ROOM, FOR THEIR MY SAVES - THEIR GAME ASKS THEM FIRST"),
+                 0, -0.225f, 0.016f, grey);
+    } else if (a.rulesOpen && a.rulesStep == 1 && onCard(a) && !a.nameEdit) {   // SIMPLE SETUP (0.3.26)
         Tunables t;
         optionsInto(a, t);
         const int room = roomOf(t);
         text(kRoomTitle[room], 0, 0.29f, 0.055f, cyan);
         // (the line under the title: the switch, SIMPLE SETUP | CUSTOM SETTINGS)
         const std::vector<SimpleOpt> so = simpleOpts(t);
-        for (size_t k = 0; k < so.size() && k < 4; ++k)
-            if (!so[k].what.empty()) text(so[k].what, k % 2 ? 0.19f : -0.19f, 0.135f - 0.145f * (float)(k / 2) - 0.052f, 0.0145f, grey);
+        if (room <= 2) {   // THE EFFORT CARD (0.3.30): each picture's line under it, EFFORT over the levels, the level's line
+            for (size_t k = 0; k < 3 && k < so.size(); ++k)
+                if (!so[k].what.empty()) text(so[k].what, -0.255f + 0.255f * (float)k, 0.118f - 0.075f - 0.013f, 0.0125f, grey);
+            text("EFFORT", 0, -0.002f, 0.017f, white);
+            const int lv = t.effortLevel();
+            text(effortWhat(lv), 0, -0.093f, std::strlen(effortWhat(lv)) > 70 ? 0.0135f : 0.0155f, lv == Tunables::EFFORT_CUSTOM ? grey : white);
+            if (a.rulesEdit && rulesLive(a)) text("A MATCH IS ON: APPLY IT TO THE NEXT ONE, OR NOW WITH A NEW MATCH", 0, -0.315f, 0.0145f, grey);
+        } else
+            for (size_t k = 0; k < so.size() && k < 4; ++k)
+                if (!so[k].what.empty()) text(so[k].what, k % 2 ? 0.19f : -0.19f, 0.135f - 0.145f * (float)(k / 2) - 0.052f, 0.0145f, grey);
         const std::string extra = customExtras(t, a.usUnits);
         if (!extra.empty()) {   // (set on CUSTOM SETTINGS too: START plays them; ALL STANDARD puts them back)
             std::string l = "ALSO FROM CUSTOM SETTINGS: " + extra;
             if (l.size() > 100) l = l.substr(0, 97) + "...";
-            text(l, 0, -0.112f, l.size() > 75 ? 0.0135f : 0.016f, white);
+            text(l, 0, roomOf(t) <= 2 ? -0.121f : -0.112f, l.size() > 75 ? 0.0135f : 0.016f, white);
         }
         if (!a.rulesForHost || a.net.botFill()) {
             static const char* kBotLine[kBotLevels] = {
@@ -8489,7 +9325,7 @@ static void drawMenu(App& a) {
         const float yb = botRowY(t);
         // (the line under the title: the switch, SIMPLE SETUP | CUSTOM SETTINGS, 0.3.26)
         const bool blitz = room == 3;
-        const char* hint = rulesLive(a) && a.rulesEdit ? "A MATCH IS ON: THE NEW RULES START WITH THE NEXT MATCH"
+        const char* hint = rulesLive(a) && a.rulesEdit ? "A MATCH IS ON: APPLY IT TO THE NEXT ONE, OR NOW WITH A NEW MATCH"
                          : blitz && t.teamMode != TEAMS_FFA   // (0.3.24: in teams, no friendly fire)
                              ? (t.timed() ? "THE LAST TEAM STANDING WINS - NO FRIENDLY FIRE - AT TIME THE MOST HEALTH" : "THE LAST TEAM STANDING WINS - NO FRIENDLY FIRE")
                          : blitz ? (t.timed() ? "LAST ONE STANDING WINS - AT TIME THE MOST HEALTH, A TIE: SUDDEN DEATH" : "NO CLOCK: THE LAST ONE STANDING WINS")
@@ -8868,7 +9704,9 @@ static void drawMenu(App& a) {
         const bool picked = (it.act == MenuAct::Nav && (int)it.ip == navCurrent(a)) ||
                             (it.act == MenuAct::BugCat && (int)it.ip == a.bugCat) ||
                             (it.act == MenuAct::RulesPick && (int)it.ip == (a.optAdvanced ? 1 : 0)) ||
-                            (!a.customSetup && a.rulesOpen && a.rulesStep == 1 && !a.roomSavesPage && [&]() {   // (SIMPLE SETUP:
+                            (it.act == MenuAct::SimpleEffort && a.rulesOpen && [&]() {   // (THE EFFORT CARD: the level chosen)
+                                Tunables t; optionsInto(a, t); return (int)it.ip == t.effortLevel(); }()) ||
+                            (onCard(a) && a.rulesOpen && a.rulesStep == 1 && !a.roomSavesPage && [&]() {   // (SIMPLE SETUP:
                                 Tunables t; optionsInto(a, t);                                                   // a choice not standard)
                                 for (const SimpleOpt& o : simpleOpts(t)) if (o.act == it.act) return o.lit;
                                 return false; }()) ||
@@ -8886,7 +9724,7 @@ static void drawMenu(App& a) {
         // SIMPLE SETUP | CUSTOM SETTINGS (0.3.26, the owner: "they need to be together and possibly a different color"):
         // amber, the page you are on lit
         const bool modeSw = it.act == MenuAct::SetupSimple || it.act == MenuAct::SetupCustom;
-        const bool modeOn = modeSw && (it.act == MenuAct::SetupCustom) == a.customSetup;
+        const bool modeOn = modeSw && (it.act == MenuAct::SetupCustom) == !onCard(a);
         const float amberOn[4] = {0.80f, 0.40f, 0.04f, 1}, amberOff[4] = {0.26f, 0.15f, 0.04f, 0.95f}, amberHov[4] = {0.50f, 0.28f, 0.06f, 1};
         if (modeSw) quad(it.x, it.y, it.w, it.h, 0.003f, modeOn ? amberOn : (int)i == a.menuHover ? amberHov : amberOff);
         else quad(it.x, it.y, it.w, it.h, 0.003f, !it.enabled && !row ? dis : ((int)i == a.menuHover || picked) ? hov : btn);
@@ -8953,7 +9791,8 @@ static void drawMenu(App& a) {
         }
     }
     if (games == 0 && !a.ownFail && !a.nameEdit && !a.helpOpen && !a.titleOpen && !a.settingsOpen && !a.xpOpen && !a.bugOpen && !a.reportOpen && !a.rulesOpen && !a.movePlayersOpen && !a.updateOpen &&
-        !a.statsOpen && !a.replaysOpen && !a.statsNoticeOpen && !a.trainOpen && a.trainBoard < -1 && !(a.trainer.active() && !otherPage(a))) {
+        !a.statsOpen && !a.replaysOpen && !a.statsNoticeOpen && !a.trainOpen && a.trainBoard < -1 && !(a.trainer.active() && !otherPage(a)) &&
+        !offerUp(a) && !sendPageUp(a)) {   // (SEND MY SETTINGS' pages, 0.3.30)
         if (int ov = a.net.otherVersion()) {
             const float amber[4] = {1.0f, 0.75f, 0.2f, 1};
             snprintf(buf, sizeof buf, "A GAME ON VERSION %d IS NEARBY", ov);
@@ -9241,7 +10080,9 @@ static void countStat(App& a, const GameEvent& e) {
     case EventType::MatchEnd:
         for (int p = 0; p < kMaxPlayers; ++p) a.liveStats[p] = s[p];
         if (np == 2 && e.player >= 0 && e.player < 2 && !a.game.pl[1].isBot)
-            a.net.reportMatch(e.player, s, finalScore(a.game).data(), a.game.tun.statsMode());
+            // (THE EFFORT CARD's modes, 0.3.30, and the mode as a server knowing no other counts it, statsModeOld:
+            // relays from 0.3.30 read the first, older ones the second)
+            a.net.reportMatch(e.player, s, finalScore(a.game).data(), a.game.tun.statsMode(), a.game.tun.statsModeOld());
         a.matchCount = StatCounter{};
         return;
     default:
@@ -9252,6 +10093,40 @@ static void countStat(App& a, const GameEvent& e) {
 }
 
 static void addMark(App& a, const Vec3& at, int player, float speed);
+// THE BALL'S WEIGHT, FELT (0.3.30's item 9): how heavy player p's ball is, 0 a new ball to 1 the largest the regulation
+// growth makes it (so BALL GROWTH QUARTER's balls stay lighter); WEIGHT: LIGHT (BALL FEEL; HEAVY is the standard) feels
+// seven tenths of it. A new ball feels as ever
+static float ballHeft(const App& a, int p) {
+    if (p < 0 || p >= a.game.np) return 0.f;
+    const float most = a.game.tun.maxBallScaleNow() - 1.f;
+    const float grown = most > 1e-3f ? clampf((a.game.pl[p].ball.scale - 1.f) / most, 0.f, 1.f) : 0.f;
+    return grown * ((a.game.tun.ballFeel & BALL_WEIGHT) ? 1.f : 0.7f);
+}
+// ... a buzz for player p's ball: with BUZZ BY BALL SIZE, a heavier ball's stronger and longer, and (settle) a second,
+// softer pulse as it settles in the hand; without it, as ever
+static void ballBuzz(App& a, int p, int hand, float amp, float seconds, bool settle) {
+    if (!a.buzzBySize) { haptic(a, hand, amp, seconds); return; }
+    const float w = ballHeft(a, p);
+    const float am = std::min(1.f, amp + 0.25f * w), dur = seconds * (1.f + 0.9f * w);
+    haptic(a, hand, am, dur);
+    if (settle && w > 0.05f && hand >= 0 && hand < 2) {
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        a.settleAt[hand] = now + dur + 0.03;
+        a.settleAmp[hand] = std::min(0.6f, 0.25f + 0.25f * w);
+        a.settleDur[hand] = 0.05f + 0.07f * w;
+    }
+}
+static void settleBuzz(App& a) {   // (the settle pulses when their time comes; a ball let go first: none)
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int L = a.net.localIndex();
+    for (int h = 0; h < 2; ++h) {
+        if (a.settleAt[h] <= 0 || now < a.settleAt[h]) continue;
+        const double due = a.settleAt[h];   // (kept before it's cleared: a pulse long overdue, after a menu or a stall, none)
+        a.settleAt[h] = 0;
+        const bool held = L >= 0 && L < a.game.np && a.game.pl[L].ball.state == BallState::Held && a.game.pl[L].ball.heldHand == h;
+        if (held && now - due < 0.5) haptic(a, h, a.settleAmp[h], a.settleDur[h]);
+    }
+}
 // your ball in a hand's reach (game.h ballInReach): it brightens, and that hand gets a light tick as it comes in reach
 // (two players' report, 2026-11-17: "hard to tell where the hitbox is for picking up balls")
 static void reachCue(App& a) {
@@ -9306,6 +10181,53 @@ static void logHitTrail(App& a, const GameEvent& e) {
     count[own] = 0;
 }
 
+// THE BALL'S WEIGHT, HEARD (0.3.30, sound_shape.h; BALL SOUND BY SIZE): the ball behind one of a ball's own sounds (its
+// throws, bounces and return, grabs, catches, hits, shield and knuckle blocks, strikes; -1: anything else). Its owner's,
+// or the ball the host named (a guest isn't sent it: the ball nearest where it happened)
+static int soundBall(const Game& g, const GameEvent& e) {
+    switch (e.type) {
+    case EventType::Throw: case EventType::ThrowFail: case EventType::Bounce: case EventType::Returned:
+    case EventType::Grab: case EventType::Caught:
+        return e.player >= 0 && e.player < g.np ? e.player : -1;
+    case EventType::ShieldBlock: case EventType::ShieldBreak: case EventType::KnuckleBlock: case EventType::HitPlayer:
+    case EventType::Strike: {
+        if (e.ball >= 0 && e.ball < g.np) return e.ball;
+        int best = -1;
+        float bd = 1e9f;
+        for (int p = 0; p < g.np; ++p) {
+            const float d = length2(g.pl[p].ball.pos - e.pos);
+            if (d < bd) { bd = d; best = p; }
+        }
+        return best;
+    }
+    default: return -1;
+    }
+}
+// how far a ball of this size has grown: 0 at the start, 1 at the largest the regulation growth makes it (BALL GROWTH
+// QUARTER's balls stay lighter, as BUZZ BY BALL SIZE feels them: ballHeft)
+static float grownOf(const Game& g, float scale) { return grownShare(scale, g.tun.maxBallScaleNow()); }
+static SoundShape ballShape(const App& a, int p) {   // (BALL SOUND BY SIZE off, or not a ball's: as recorded)
+    if (!a.ballSoundSize || p < 0 || p >= a.game.np) return {};
+    return ballSoundShape(grownOf(a.game, a.game.pl[p].ball.scale), (a.game.tun.ballFeel & BALL_WEIGHT) != 0);
+}
+// a strike that grows a ball: THE SWELL at that ball, as deep as its new size. Two players: the other player's ball, by
+// the strikes against this one (the event's count); four: the ball behind it, by its owner's strikes
+static void growthSwell(App& a, const GameEvent& e, const Vec3& ear, const Vec3& right, bool watching) {
+    const Game& g = a.game;
+    int p = -1, n = 0;
+    if (g.np == 2) {   // (the count from the host: checked before it's a number of strikes)
+        if ((e.player == 0 || e.player == 1) && e.value >= 1.f && e.value <= 64.f) { p = 1 - e.player; n = (int)e.value; }
+    }
+    else if ((p = soundBall(g, e)) >= 0) n = g.strikesHeld(p);
+    if (p < 0 || n < 1) return;
+    const float to = g.strikeScale(n);
+    if (!(to > g.strikeScale(n - 1) + 1e-4f)) return;   // (BALL GROWTH NONE, or as big as it gets)
+    const SoundShape sh = ballSoundShape(grownOf(g, to), (g.tun.ballFeel & BALL_WEIGHT) != 0);
+    const Vec3 at = g.pl[p].ball.pos;
+    a.audio.playSwell(grownOf(g, to), eventLevel("Strike", length(at - ear), watching) * kSwellLevel,
+                      clampf(dot(at - ear, right) * 0.4f, -0.8f, 0.8f), sh.echo);
+}
+
 static void handleEvents(App& a) {
     const int L = a.net.localIndex();
     for (const Game::ZoneCross& z : a.game.zoneCrosses) {   // (every ball through a strike zone's plane, counted or not)
@@ -9349,8 +10271,9 @@ static void handleEvents(App& a) {
         if (a.throwLog && mine && e.hand >= 0 && (e.type == EventType::Throw || e.type == EventType::ThrowFail)) logThrow(a, e);
         switch (e.type) {
         // haptics: strong and long enough to feel through the Touch controllers' motors
-        case EventType::Grab: if (mine && e.hand >= 0) haptic(a, e.hand, 0.85f, 0.12f); break;
-        case EventType::Caught: if (mine && e.hand >= 0) haptic(a, e.hand, 1.0f, 0.18f); break;
+        // (BUZZ BY BALL SIZE, 0.3.30: a grab, a catch, a throw and a block by the ball's weight; e.player the one in hand)
+        case EventType::Grab: if (mine && e.hand >= 0) ballBuzz(a, e.player, e.hand, 0.85f, 0.12f, true); break;
+        case EventType::Caught: if (mine && e.hand >= 0) ballBuzz(a, e.player, e.hand, 1.0f, 0.18f, true); break;
         case EventType::ShieldBlock: if (mine && e.hand >= 0) haptic(a, e.hand, 1.0f, 0.28f); break;
         case EventType::ShieldBreak: if (mine && e.hand >= 0) haptic(a, e.hand, 1.0f, 0.35f); break;
         case EventType::KnuckleBlock: {   // THE PUNCH LANDS: a short hard knock in that hand (was 0.2 s), a flash, a squash
@@ -9360,7 +10283,7 @@ static void handleEvents(App& a) {
             break;
         }
         case EventType::Throw:
-            if (mine && e.hand >= 0) haptic(a, e.hand, 0.6f, 0.08f);
+            if (mine && e.hand >= 0 && e.hand < 2) { ballBuzz(a, e.player, e.hand, 0.6f, 0.08f, false); a.settleAt[e.hand] = 0; }
             if (a.game.aimOffWallsMs > 0.f) {   // (AIM OFF WALLS, 0.3.27: what its search took)
                 LOGI("aim off walls: %.2f ms", a.game.aimOffWallsMs);
                 a.game.aimOffWallsMs = 0.f;
@@ -9403,7 +10326,9 @@ static void handleEvents(App& a) {
         Vec3 right;
         if (a.viewing) { const Vec3 r = a.viewHead.q.rotate({1, 0, 0}); right = normalize(Vec3{r.x, 0, r.z}); }
         else { const Vec3 f = g.facing(L); right = {-f.z, 0, f.x}; }
-        a.audio.onEvent(e, a.viewing ? a.viewHead.p : g.pl[L].in.head.p, ours, right, !playing);
+        const Vec3 ear = a.viewing ? a.viewHead.p : g.pl[L].in.head.p;
+        a.audio.onEvent(e, ear, ours, right, !playing, ballShape(a, soundBall(g, e)));   // (THE BALL'S WEIGHT, HEARD)
+        if (e.type == EventType::Strike && a.ballSoundSize) growthSwell(a, e, ear, right, !playing);
     }
 }
 
@@ -9498,7 +10423,12 @@ static const char* kCrowdSite = "CROWD.AFTERSPARC.COM";
 static const CrowdInfo* crowdNow(const App& a) { return a.testCrowdOn ? &a.testCrowd : a.net.crowd(a.watchIp); }
 
 // the screen block over centre court (four faces, 1.705 m out, 8 m up): each player's name, flag or team colour,
-// the score and their career stats; the blue end's player on the side nearer the blue end
+// the score and their career stats; the blue end's player on the side nearer the blue end. (UI BATCH, 2026-12-12: its
+// bars in one draw and its text in another, the flags after them; they were some 80 draws a frame, a board, bar or line
+// of text each, and drawn or not they cost MOJO 0.29 ms of its 5.39 (median of three, held still at one end); the
+// blended parts cost the PICO 4 3 to 7 times what they cost MOJO. The boards still a draw each, as they were: the batch's
+// colours are 8 bits, and theirs came out a level lighter over the whole board. Nothing of one face covers another, and
+// a face's flags and text don't overlap)
 static void drawJumbotron(App& a) {
     const Game& g = a.game;
     const float white[4] = {1, 1, 1, 1}, grey[4] = {0.70f, 0.74f, 0.80f, 1}, board[4] = {0.004f, 0.008f, 0.02f, 0.92f};
@@ -9507,48 +10437,53 @@ static void drawJumbotron(App& a) {
     const int nl[2] = {a.rpPass ? 0 : careerLines(a, 0, lines[0]), a.rpPass ? 0 : careerLines(a, 1, lines[1])};
     const std::string names[2] = {playerLabel(a, 0), playerLabel(a, 1)};
     const CrowdInfo* crowd = a.rpPass ? nullptr : crowdNow(a);
+    struct Flag { int nation; Pose at; } flags[8];
+    int nFlags = 0;
+    a.gfx.uiBegin();
     for (int f = 0; f < 4; ++f) {
         const Quat q = Quat::axisAngle({0, 1, 0}, f * kPi * 0.5f);
         const Vec3 n = q.rotate({0, 0, 1}), c = Vec3{0, 8.f, 0} + n * 1.712f;
         const bool flip = q.rotate({1, 0, 0}).x < -0.5f;   // (this face's left is the orange end)
         auto at = [&](float u, float v, float w = 0.f) { return Pose{q, c + q.rotate({u, v, w})}; };
-        a.gfx.drawPanel(Mat4::fromPose(at(0, 0), {3.15f, 1.55f, 1}), board);
+        a.gfx.drawPanel(Mat4::fromPose(at(0, 0), {3.15f, 1.55f, 1}), board);   // (now: the batch's text over it after)
         char buf[48];
-        a.gfx.drawText("-", at(0, 0.42f, 0.004f), 0.22f, grey);
+        a.gfx.uiText("-", at(0, 0.42f, 0.004f), 0.22f, grey);
         for (int s = 0; s < 2; ++s) {
             const int p = flip ? 1 - s : s;
             const float u = s ? 0.98f : -0.98f;
             std::snprintf(buf, sizeof buf, "%d", g.pl[p].score);
-            a.gfx.drawText(buf, at(s ? 0.30f : -0.30f, 0.42f, 0.004f), 0.30f, white);
+            a.gfx.uiText(buf, at(s ? 0.30f : -0.30f, 0.42f, 0.004f), 0.30f, white);
             const float col[4] = {0.65f * a.sideRGB[p][0] + 0.35f, 0.65f * a.sideRGB[p][1] + 0.35f, 0.65f * a.sideRGB[p][2] + 0.35f, 1};
-            a.gfx.drawText(names[p], at(u, 0.58f, 0.004f), names[p].size() > 10 ? 0.10f : 0.13f, col);
-            if (a.sideNation[p]) drawFlag(a, a.sideNation[p], at(u, 0.30f, 0.003f), 0.42f);
+            a.gfx.uiText(names[p], at(u, 0.58f, 0.004f), names[p].size() > 10 ? 0.10f : 0.13f, col);
+            if (a.sideNation[p]) flags[nFlags++] = {a.sideNation[p], at(u, 0.30f, 0.003f)};
             else {
                 const float bar[4] = {a.sideRGB[p][0], a.sideRGB[p][1], a.sideRGB[p][2], 0.95f};
-                a.gfx.drawPanel(Mat4::fromPose(at(u, 0.33f, 0.002f), {0.62f, 0.05f, 1}), bar);
+                a.gfx.uiQuad(Mat4::fromPose(at(u, 0.33f, 0.002f), {0.62f, 0.05f, 1}), bar);
             }
             for (int k = 0; k < nl[p]; ++k) {   // (long lines shrink to their 1 m column: a character is ~0.72 x the size)
                 const float sz = std::min(0.070f, 1.0f / (0.72f * std::max<size_t>(1, std::strlen(lines[p][k]))));
-                a.gfx.drawText(lines[p][k], at(u, 0.05f - 0.15f * k, 0.004f), sz, k ? grey : white);
+                a.gfx.uiText(lines[p][k], at(u, 0.05f - 0.15f * k, 0.004f), sz, k ? grey : white);
             }
         }
         // The Crowd, in the middle: how many fans follow on their phones and each end's hype; or where to follow
         if (crowd && crowd->fans > 0) {
             std::snprintf(buf, sizeof buf, "%d", crowd->fans);
-            a.gfx.drawText(buf, at(0, 0.12f, 0.004f), 0.13f, white);
-            a.gfx.drawText(crowd->fans == 1 ? "FAN" : "FANS", at(0, -0.02f, 0.004f), 0.06f, grey);
+            a.gfx.uiText(buf, at(0, 0.12f, 0.004f), 0.13f, white);
+            a.gfx.uiText(crowd->fans == 1 ? "FAN" : "FANS", at(0, -0.02f, 0.004f), 0.06f, grey);
             for (int s = 0; s < 2; ++s) {
                 const int p = flip ? 1 - s : s;
                 const float h = 0.40f * std::max(0.04f, crowd->hype[p] / 100.f);
                 const float bar[4] = {a.sideRGB[p][0], a.sideRGB[p][1], a.sideRGB[p][2], 0.95f};
-                a.gfx.drawPanel(Mat4::fromPose(at(s ? 0.08f : -0.08f, -0.58f + 0.5f * h, 0.003f), {0.08f, h, 1}), bar);
+                a.gfx.uiQuad(Mat4::fromPose(at(s ? 0.08f : -0.08f, -0.58f + 0.5f * h, 0.003f), {0.08f, h, 1}), bar);
             }
-            a.gfx.drawText("HYPE", at(0, -0.66f, 0.004f), 0.05f, grey);
+            a.gfx.uiText("HYPE", at(0, -0.66f, 0.004f), 0.05f, grey);
         } else if (!a.rpPass && (a.net.online() || a.testCrowdOn)) {
-            a.gfx.drawText("FOLLOW LIVE ON YOUR PHONE", at(0, -0.60f, 0.004f), 0.045f, grey);
-            a.gfx.drawText(kCrowdSite, at(0, -0.68f, 0.004f), 0.055f, white);
+            a.gfx.uiText("FOLLOW LIVE ON YOUR PHONE", at(0, -0.60f, 0.004f), 0.045f, grey);
+            a.gfx.uiText(kCrowdSite, at(0, -0.68f, 0.004f), 0.055f, white);
         }
     }
+    a.gfx.uiEnd();
+    for (int i = 0; i < nFlags; ++i) drawFlag(a, flags[i].nation, flags[i].at, 0.42f);   // (after the boards, as before)
 }
 
 // The Crowd (0.3.7): an online host tells the community server about its match every second (Net::setLive); fans
@@ -9586,8 +10521,11 @@ static void updateFlightSound(App& a) {
         auto hurts = [&](const Ball& b) { return b.instigator >= 0 && b.instigator < g.np && b.instigator != L && !g.friendly(L, b.instigator); };
         for (int p = 0; p < g.np; ++p) {
             const Ball& b = g.pl[p].ball;
-            if (b.state == BallState::Flying && !b.fouled && !b.homing && !b.scored && hurts(b))
-                c[n++] = {p, flightParams(b.pos, b.vel, head.p, r)};
+            if (b.state == BallState::Flying && !b.fouled && !b.homing && !b.scored && hurts(b)) {
+                c[n] = {p, flightParams(b.pos, b.vel, head.p, r)};
+                if (a.ballSoundSize) c[n].f.deep = semitoneRate(ballShape(a, p).semitones);   // (THE BALL'S WEIGHT, HEARD)
+                ++n;
+            }
         }
         if (g.octagon())
             for (int p = 0; p < g.np; ++p)
@@ -9929,12 +10867,26 @@ static void preSwing(App& a, int key, const PlayerInput& in, float deg, float tu
 // the skirt doesn't swish)
 constexpr int kMirrorRig = 0x200000;
 constexpr int kFloorRig = 0x300000;   // (+ the player: their reflection in the floor, FLOOR REFLECTIONS)
+// (+ 8 x the room (its host, as the hub's list tells its rooms apart) + the player: the hub's miniature rooms, each its
+// own; they had shared one per place, and with AT REST one room's hands as last seen would have been another's)
+constexpr int kMiniRig = 0x400000;
+static int miniRigOf(uint32_t hostIp) { return kMiniRig + 8 * int((hostIp * 2654435761u) >> 14); }   // (below 0x600000)
+// (+ the player: a replay's or a clip's picture (rpPass), and its floor's reflection: their own. Keyed as the court's
+// players, a replay's bodies were stepped with the live match's in the same frames (MY REPLAYS over a live room or the
+// lobby's bots), and AT REST held a replay's lost hand where the live player's hand was, and the other way round; the
+// arms' sizing, the lean and the hair's swing were pulled between the two as well. The replay screen and a clip being
+// made never draw together (replayRender waits while a clip is made), so one range does for both)
+constexpr int kReplayRig = 0x600000;
+constexpr int kReplayFloorRig = 0x700000;
+static int courtRig(const App& a, int p) { return (a.rpPass ? kReplayRig : 0) + p; }
+static int floorRig(const App& a, int p) { return (a.rpPass ? kReplayFloorRig : kFloorRig) + p; }
 
 // BLINKING (0.3.28): how far an avatar's eyelids are closed (0 open .. 1 shut) at time t (s). A blink in every 4.5 s
 // slot at a random place in it (so 2 to 7 s apart), now and then two; 70 ms down, 110 back up. From the avatar's draw
 // key and the clock alone: no state, nothing sent; its reflection in the floor (kFloorRig + it) blinks with it
 static float blinkAt(int key, double t) {
     if (key >= kFloorRig && key < kFloorRig + 0x100000) key -= kFloorRig;
+    if (key >= kReplayFloorRig && key < kReplayFloorRig + 0x100000) key -= kReplayFloorRig - kReplayRig;   // (a replay's)
     auto hash01 = [key](int64_t slot, uint32_t salt) {
         uint32_t x = uint32_t(slot) * 2654435761u ^ uint32_t(key) * 40503u ^ salt * 0x9E3779B9u;
         x ^= x >> 15; x *= 0x2C1B3C6Du; x ^= x >> 12; x *= 0x297A2D39u; x ^= x >> 15;
@@ -9974,6 +10926,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
     avatar::stepRig(rs, in, in.avatar, now, a.lastTime > 0 ? a.lastTime : now, !lod);
     if (a.shotArmScale > 0) rs.armScale = a.shotArmScale;
     avatar::Rig rig = avatar::solveRig(in, in.avatar, &rs);
+    avatar::noteArms(rs, rig, in);   // (THE WRIST BENDS: each arm as drawn, for its hand's cuff)
     SwingBody hairBody;   // (THE BODY: hanging hair kept out of the shoulders and back)
     hairBody.m = rig.skin[avatar::BONE_TORSO];
     hairBody.inv = avatar::affineInverse(hairBody.m);
@@ -10105,7 +11058,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
         DrawParams dp;
         float swing4[4] = {0, 0, 0, 0};
         applyLook(dp, L);
-        dp.distant = farAway || (a.figureFar && bodyPart(p.model));   // (the mirror's and the title's: the lower body only)
+        dp.distant = farAway || (a.figureFar && bodyPart(p.model)) || a.profSkip == PROF_PLAYERSFAR;   // (the mirror's and the title's: the lower body only)
         dp.blink = blink;
         if (p.flags & avatar::PART_SKINNED) {   // BUILD 4 and 5 (0.3.27): the body's own shape, every outfit moved by its grid
             const int bld = avatar::get(in.avatar, avatar::F_BUILD) - avatar::kShapedBuild, bi = avatar::bodyType(in.avatar);
@@ -10927,10 +11880,32 @@ static void setRoundWrist(App& a, int h) {
         if (roundGauntlet(a, k, h)) styles |= 1u << k;
     avatar::setRoundWrist(h, styles, ctlToHand(a, h, refJoint(h & 1, 1).transform({0, 0, 0.02f})));
 }
+// THE TALK BUTTON LIT (0.3.30; the owner, 2026-12-12, after a game with a player: "The guy didn't know what his grip was
+// so it would be better if the button to push lit up or was pointed out"): while THE TALK PANEL is up, TALK's button on
+// your own controller glows, pulsing in the panel's gold (the grip when TALK is a grip; whichever button it is
+// otherwise), and a line runs to it from the panel (drawTalkPanel). On the headset's model, that part of it
+// (gltfPartBones); a glow where the button is besides, as the fingers drawn round the controller cover the grip. Never
+// on a bare hand (POINT TO TALK has no button), anyone else's hands, a replay or a picture-in-picture
+static const float kTalkGold[3] = {1.0f, 0.78f, 0.28f};
+static float talkPulse() { return 0.5f + 0.5f * std::sin((float)(std::fmod(nowSeconds(), 1.2) / 1.2) * 6.2831853f); }
+static int talkLitSlot(const App& a) {   // TALK's button to light (controls::S_*), -1 none
+    const int s = talkSlot(a);
+    if (!a.talkPanelUp || a.rpPass || a.rttPass || s < 0 || a.bare[controls::slotHand(s)]) return -1;
+    return s;
+}
+static int talkLitPart(const App& a, int h) {   // ... the part of hand h's controller model (GltfRig::PART_*), 0 none
+    const int s = talkLitSlot(a);
+    if (s < 0 || controls::slotHand(s) != (h & 1)) return GltfRig::PART_NONE;
+    if (controls::isGrip(s)) return GltfRig::PART_GRIP;
+    if (s == controls::S_LSTICK || s == controls::S_RSTICK) return GltfRig::PART_STICK;
+    if (a.ctlKind != controls::K_TOUCH && a.ctlKind != controls::K_UNKNOWN) return GltfRig::PART_NONE;   // (named as the Touch's)
+    return s == controls::S_A ? GltfRig::PART_A : s == controls::S_B ? GltfRig::PART_B : s == controls::S_X ? GltfRig::PART_X
+                                                                                                       : GltfRig::PART_Y;
+}
 // the controller in hand h (at: its grip frame), its trigger and grip button pressed as far as the player's; its own
-// materials: none of the avatar's colours, pattern, rim or prints
+// materials: none of the avatar's colours, pattern, rim or prints. own: your own hand, live (THE TALK BUTTON LIT)
 static void drawControllerAt(App& a, const Mat4& at, const DrawParams& dp, int pass, int h, float trigger,
-                             float squeeze) {
+                             float squeeze, bool own = false) {
     DrawParams cdp = dp;
     for (int c = 0; c < 4; ++c) { cdp.tintMul[c] = 1.f; cdp.emissiveAdd[c] = 0.f; cdp.rim[c] = 0.f; }
     cdp.channels = nullptr;
@@ -10951,6 +11926,21 @@ static void drawControllerAt(App& a, const Mat4& at, const DrawParams& dp, int p
         cdp.bones = cb;
     }
     a.gfx.draw(a.ctlModel[h & 1], at, cdp, pass);
+    Mat4 lb[9];
+    Vec3 c;
+    const int part = pass == 1 && own ? talkLitPart(a, h) : GltfRig::PART_NONE;
+    if (part && a.ctlRig[h & 1].count && gltfPartBones(a.ctlRig[h & 1], trigger, squeeze, part, 1.12f, lb, &c)) {
+        // (THE TALK BUTTON LIT: that part alone, a little larger, its light added over it)
+        const float k = 0.30f + 0.70f * talkPulse();
+        DrawParams gp = cdp;
+        gp.bones = lb;
+        gp.forceShader = SH_ADDITIVE;
+        for (int i = 0; i < 4; ++i) gp.tintMul[i] = 0.f;
+        for (int i = 0; i < 3; ++i) gp.emissiveAdd[i] = kTalkGold[i] * 0.85f * k;
+        a.gfx.draw(a.ctlModel[h & 1], at, gp, 1);
+        a.talkLitAt = mulPoint(at, c);
+        a.talkLitT = nowSeconds();
+    }
 }
 // A MAN'S HAND (the owner, 2026-12-03, in the builder: the masculine build's hands "are the same size ... as they are for
 // the feminine build which is not proportional"; astrobleem saw it first): every hand is drawn from the owner's own (THE
@@ -10977,7 +11967,8 @@ static Mat4 manGripOf(bool man) {
 // a plate or grapple gauntlet round the controller (roundGauntlet), its fingers posed as handJoints has them; man: on a
 // masculine body (A MAN'S HAND)
 static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& dp, int pass, float trigger, int h,
-                              float squeeze, bool own, bool man, bool bare = false, bool tether = false) {
+                              float squeeze, bool own, bool man, bool bare = false, bool tether = false,
+                              const Mat4* bend = nullptr) {
     const int s = h & 1;
     if (g_ctlPose[0] >= 0.f) { trigger = g_ctlPose[0]; squeeze = g_ctlPose[1]; }   // (--ctlpose, for pictures)
     Pose J[livehand::kJoints];
@@ -11000,16 +11991,24 @@ static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& d
         gp.pattern = 0;
         a.gfx.draw(*g, at, gp, pass);
     }
+    // (THE WRIST BENDS: the cuff, on the wrist's joint, turned as drawGauntlet's bend has it, in gm's frame: here in the
+    // frame the armour is skinned in)
+    Mat4 cuffBend = Mat4::identity();
+    if (bend) {
+        const Mat4 x = man ? ctlInHand(a, h) * manHandOf(J) : ctlInHand(a, h);   // (that frame in gm's: at = gm * x)
+        cuffBend = avatar::affineInverse(x) * *bend * x;
+    }
     Mat4 B[9];
     sp.bones = B;
     for (int part = 0; part < 2; ++part) {
         for (int i = 0; i < 9; ++i) {
             const int j = kArmourBones[part][i];
             B[i] = j < 0 ? Mat4::identity() : Mat4::fromPose(J[j]) * a.liveSkin[s].ibm[j];
+            if (j == 1) B[i] = cuffBend * B[i];   // (the wrist's joint: the cuff alone, make_props.py)
         }
         a.gfx.draw(a.liveArmour[k][s][part], at, sp, pass);
     }
-    if (!bare) drawControllerAt(a, ctlAt, dp, pass, h, trigger, squeeze);   // (BARE HANDS: none in the hand)
+    if (!bare) drawControllerAt(a, ctlAt, dp, pass, h, trigger, squeeze, own);   // (BARE HANDS: none in the hand)
     if (tether && a.grapple[k].ok)   // (from the old fist's emitter for now)
         drawGrappleTether(a, gm, avatar::fistPose().transform(a.grapple[k].emit), dp, pass, trigger, h == 0);
 }
@@ -11019,13 +12018,18 @@ static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& d
 // the fist (avatar::cuffPose; identity unless the TUNING tool moved it); the grapple gauntlets open with that hand's
 // trigger; the CONTROLLER's glove's fingers bend with its trigger and grip (squeeze), and the controller's own trigger
 // and grip button move with them. tether: the grapple gauntlets' tether may show (that hand holds its ball; the mirror)
+// arm (THE WRIST BENDS, 0.3.30): the rig the body was just drawn with (foreOf), the cuff turned with this hand's
+// forearm; none: the cuff fixed on the hand, as before. (The CONTROLLER's hands have no cuff; the whole gauntlets, the
+// last fallback, are one piece: those never turn)
 static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const DrawParams& dp, int pass, float trigger = 0.f,
-                         int h = 1, float squeeze = 1.f, bool own = false, bool bare = false, bool tether = false) {
+                         int h = 1, float squeeze = 1.f, bool own = false, bool bare = false, bool tether = false,
+                         const avatar::RigState* arm = nullptr) {
     const int k = avatar::gauntletOf(d);
     const bool man = avatar::bodyType(d) == 0;   // (A MAN'S HAND)
     const Mat4 manGrip = manGripOf(man);
+    const Mat4 bend = arm ? Mat4::fromPose(avatar::cuffBend(*arm, h)) : Mat4::identity();   // (THE WRIST BENDS, in gm's frame)
     if (roundGauntlet(a, k, h, bare)) {   // (BARE HANDS: round the hand, no controller in it)
-        drawRoundGauntlet(a, k, gm, dp, pass, trigger, h, squeeze, own, man, bare, tether);
+        drawRoundGauntlet(a, k, gm, dp, pass, trigger, h, squeeze, own, man, bare, tether, arm ? &bend : nullptr);
         return;
     }
     if (avatar::plateGauntlet(k) && a.gauntletHand[k].valid() && a.gauntletCuff[k].valid()) {
@@ -11036,7 +12040,7 @@ static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const Draw
         // cuff's tuning moving the rest of the way (avatar.h). Drawn only: the bumper stays where it was
         const Mat4 fist = man ? gm * Mat4::fromPose(avatar::fistPose()) * manFist() : gm * Mat4::fromPose(avatar::fistPose());
         a.gfx.draw(a.gauntletHand[k], fist * g_lancerLocal, dp, pass);
-        a.gfx.draw(a.gauntletCuff[k], gm * manGrip * Mat4::fromPose(avatar::cuffPose(false)) * g_lancerLocal, dp, pass);
+        a.gfx.draw(a.gauntletCuff[k], gm * bend * manGrip * Mat4::fromPose(avatar::cuffPose(false)) * g_lancerLocal, dp, pass);
         if (a.grapple[k].ok) drawGrapple(a, k, gm, fist, dp, pass, trigger, h == 0, tether);
         return;
     }
@@ -11091,7 +12095,7 @@ static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const Draw
             dh.mirrored = h == 0 ? !dp.mirrored : dp.mirrored;
             a.gfx.draw(a.liveHand[h & 1], man ? at * manHandOf(a.liveJoint[h & 1]) : at, dh, pass);
         }
-        if (!bare) drawControllerAt(a, at, dp, pass, h, trigger, squeeze);
+        if (!bare) drawControllerAt(a, at, dp, pass, h, trigger, squeeze, own);
         return;
     }
     a.gfx.draw(gauntletOf(a, d), gm * manGrip * g_lancerLocal, dp, pass);
@@ -11105,6 +12109,24 @@ static bool g_glassFull = false;   // (--glassfull, pictures: the glass on an op
 static float bareShut(const App& a, bool own, int h, float squeeze) {
     if (own && a.liveOk[h & 1]) return clampf((kGlassOpen - a.ht[h & 1].tips) / (kGlassOpen - kGlassFist), 0.f, 1.f);
     return clampf(squeeze, 0.f, 1.f);
+}
+
+// AT REST (0.3.30): an untracked hand drawn hanging at its player's side with the glove on (avatar::restingHands),
+// for a body seen from outside (never your own hands, live); the rig's state, its lean, its arms' sizing and its hands
+// as last seen, as drawAvatarBody finds it by the same key (and its clock). heldHand: the hand the ball is held in
+static PlayerInput atRest(const App& a, const PlayerInput& in, int rigKey, int heldHand = -1) {
+    if (a.noRest || (in.hand[0].tracked && in.hand[1].tracked)) return in;
+    const auto it = a.rigStates.find(rigKey);
+    return avatar::restingHands(in, it != a.rigStates.end() ? &it->second : nullptr, nowSeconds(), heldHand);
+}
+static int heldIn(const Ball& b) { return b.state == BallState::Held ? b.heldHand : -1; }   // (AT REST)
+// THE WRIST BENDS (0.3.30): the rig a body was just drawn with (drawAvatarBody's key), for its hands' cuffs
+// (drawGauntlet); none where no body is drawn with the hands (your own, first person) or the pictures ask for the cuffs
+// as before (--nobend). Each place draws the body first, then its hands
+static const avatar::RigState* foreOf(const App& a, int rigKey, bool bodied) {
+    if (!bodied || a.noBend) return nullptr;
+    const auto it = a.rigStates.find(rigKey);
+    return it != a.rigStates.end() ? &it->second : nullptr;
 }
 
 // HANDS APART (owner, 2026-11-16, her video: with the controllers held together, the gauntlets crossed into each
@@ -11165,13 +12187,13 @@ static PlayerInput handsApart(const App& a, const PlayerInput& in, const AvatarD
 
 static void drawLancerAt(App& a, const Mat4& grip, int h, const AvatarLook& L, int pass, const Mat4& pre, bool preMirror,
                          const AvatarDesc& d, float trigger = 0.f, float squeeze = 1.f, bool own = false,
-                         bool bare = false, bool tether = false) {
+                         bool bare = false, bool tether = false, const avatar::RigState* arm = nullptr) {
     Mat4 mirror = Mat4::identity();
     if (h == 0) mirror.m[0] = -1;
     DrawParams dp;
     applyLook(dp, L);
     dp.mirrored = (h == 0) != preMirror;
-    drawGauntlet(a, d, pre * grip * mirror, dp, pass, trigger, h, squeeze, own, bare, tether);
+    drawGauntlet(a, d, pre * grip * mirror, dp, pass, trigger, h, squeeze, own, bare, tether, arm);
 }
 
 // THE TITLE'S FIGURE'S LOWER BODY IN ITS LIGHTER TRIANGLES (the GPU PROFILE on MOJO, 2026-12-03, the lobby with the
@@ -11216,7 +12238,9 @@ static void drawTitleShowcase(App& a, int pass) {
     drawAvatarBody(a, in, 0, pass, M, false, false, 0, 100);   // (its own ponytail chain)
     a.figureFar = false;
     const AvatarLook look = lookOf(a, in.avatar, 0);
-    for (int h = 0; h < 2; ++h) drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, M, false, in.avatar);
+    for (int h = 0; h < 2; ++h)
+        drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, M, false, in.avatar, 0.f, 1.f, false, false, false,
+                     foreOf(a, 100, true));   // (THE WRIST BENDS)
     if (pass != 1) return;
     // its hologram disc (the bodies end above the knee) and a beam down to the floor (no ring on the floor: the owner,
     // 2026-11-21, "the lowest ring projection under the avatar seems unnecessary")
@@ -11245,7 +12269,7 @@ static bool mirrorLight(const App& a) {
 // the builder's mirror (also the tuning tool's): your reflection, moving with you, and the glass
 static AvatarLook drawMirror(App& a, int pass) {
     const int L = a.net.localIndex();
-    const PlayerInput in = handsApart(a, a.localIn, a.localIn.avatar);
+    const PlayerInput in = handsApart(a, atRest(a, a.localIn, kMirrorRig), a.localIn.avatar);   // (AT REST)
     // SEE BACK (0.3.27): you, not reflected, moved to where your reflection stands, facing the glass as you do, so
     // its back is to you (your left hand on its left). The same distance off as the reflection, moving as it does
     const bool back = a.mirrorBack;
@@ -11263,7 +12287,7 @@ static AvatarLook drawMirror(App& a, int pass) {
     for (int h = 0; h < 2; ++h)
         if (in.hand[h].tracked)
             drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, R, !back, in.avatar, in.hand[h].trigger,
-                         in.hand[h].squeeze, true, in.hand[h].bare, true);
+                         in.hand[h].squeeze, true, in.hand[h].bare, true, foreOf(a, kMirrorRig, true));   // (THE WRIST BENDS)
     if (pass != 1) return look;
     // the mirror: a faint glass pane with a glowing frame, a light ring where the reflection stands
     const Vec3 n = a.mirrorNormal;
@@ -13740,7 +14764,7 @@ static const int kHsSize = 384;
 static void drawOwnAvatar(App& a, int pass) {   // the spectator's avatar as the selfie sees it (the game draws none)
     PlayerInput in = a.localIn;
     in.avatar = a.myAvatar;
-    in = handsApart(a, in, in.avatar);
+    in = handsApart(a, atRest(a, in, 2000), in.avatar);   // (AT REST)
     if (!a.avModels.empty()) drawAvatarBody(a, in, 2, pass, Mat4::identity(), false, false, 0, 2000);   // (its own)
     const AvatarLook lk = lookOf(a, in.avatar, 2);
     for (int h = 0; h < 2; ++h) {
@@ -13751,7 +14775,7 @@ static void drawOwnAvatar(App& a, int pass) {   // the spectator's avatar as the
         hp.mirrored = (h == 0);
         if (!a.avModels.empty()) applyLook(hp, lk);
         drawGauntlet(a, in.avatar, Mat4::fromPose(in.hand[h].grip) * mirror, hp, pass, in.hand[h].trigger, h,
-                     in.hand[h].squeeze, true, in.hand[h].bare);
+                     in.hand[h].squeeze, true, in.hand[h].bare, false, foreOf(a, 2000, !a.avModels.empty()));   // (THE WRIST BENDS)
     }
 }
 static void headSelfieRender(App& a) {
@@ -14327,9 +15351,9 @@ static void fairMatchNotice(App& a) {
               t.wallsLively || t.wallGrip || t.bankAssist > 0))
         what = "ROOM OPTIONS: AS THE RULES SAY (A PLAYER NEEDS 0.3.21)";
     else if (a.game.np == 2 && t.roomOptionsNow() && !t.bouncesNow() && (t.wallsLively || t.wallGrip || t.bankAssist > 0))
-        what = "BOUNCES: STANDARD (A PLAYER NEEDS 0.3.22)";   // (BOUNCES, 0.3.22)
+        what = "WALLS: LESSER (A PLAYER NEEDS 0.3.22)";   // (BOUNCES, 0.3.22; LESSER: the walls before LIVELY, 0.3.30)
     else if (t.cornersBounceRoom() && !t.bouncesNow() && (t.wallsLively || t.wallGrip || t.bankAssist > 0))
-        what = "BOUNCES: STANDARD (A PLAYER NEEDS 0.3.26)";   // (BOUNCES IN FOUR CORNERS, 0.3.26)
+        what = "WALLS: LESSER (A PLAYER NEEDS 0.3.26)";   // (BOUNCES IN FOUR CORNERS, 0.3.26)
     else if (t.feelRoom() && !t.feelNow() && (t.throwPower || t.knuckleReturns))
         what = "THROW POWER AND KNUCKLE RETURNS: REGULATION (A PLAYER NEEDS 0.3.25)";   // (0.3.25)
     else if (t.feelNow() && ((t.throwPower >= 2 && !t.fullThrowNow()) || (t.knuckleReturns >= 2 && !t.fullPunchNow())))
@@ -14361,13 +15385,15 @@ static void drawRoomPeople(App& a, int pass) {
     if (!(inTank && a.hideOutside)) {
         for (const RoomInfo::Member& m : rm->members) {
             if (m.id == me || !m.in.headTracked || insideTank(m.in.head.p)) continue;
-            const PlayerInput shown = handsApart(a, m.in, m.in.avatar);
-            if (!a.avModels.empty()) drawAvatarBody(a, shown, 2, pass, Mat4::identity(), false, false, 0, 1000 + int(m.id & 0xFFFFF));
+            const int rigKey = 1000 + int(m.id & 0xFFFFF);
+            const PlayerInput shown = handsApart(a, a.avModels.empty() ? m.in : atRest(a, m.in, rigKey), m.in.avatar);   // (AT REST)
+            if (!a.avModels.empty()) drawAvatarBody(a, shown, 2, pass, Mat4::identity(), false, false, 0, rigKey);
             const AvatarLook look = lookOf(a, m.in.avatar, 2);
             for (int h = 0; h < 2; ++h)
-                if (shown.hand[h].tracked && !insideTank(m.in.hand[h].grip.p))
+                if (shown.hand[h].tracked && !insideTank((shown.hand[h].resting ? shown : m.in).hand[h].grip.p))
                     drawLancerAt(a, Mat4::fromPose(shown.hand[h].grip), h, look, pass, Mat4::identity(), false, m.in.avatar,
-                                 shown.hand[h].trigger, 1.f, false, shown.hand[h].bare);   // (their grip isn't sent with a waiting player's pose: held)
+                                 shown.hand[h].trigger, 1.f, false, shown.hand[h].bare,   // (their grip isn't sent with a waiting player's pose: held)
+                                 false, foreOf(a, rigKey, !a.avModels.empty()));   // (THE WRIST BENDS)
             if (pass == 1 && m.queuePos >= 0) {
                 Vec3 f = normalize(Vec3{a.viewHead.p.x - m.in.head.p.x, 0, a.viewHead.p.z - m.in.head.p.z});
                 static const char* kPlace[4] = {"NEXT", "2ND", "3RD", "4TH"};
@@ -14428,7 +15454,8 @@ static void drawRoomPeople(App& a, int pass) {
 }
 
 // ------------------------------------------------------------------ spectator hub: live miniature arenas
-static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q, float s, int pass, bool hover, const RoomInfo* rmini = nullptr) {
+static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q, float s, int pass, bool hover, const RoomInfo* rmini,
+                          int rigBase) {
     // (the EXPERIMENTAL rooms as their own shapes, 0.3.12: FOUR CORNERS is four times as wide, so smaller)
     const int room = !g.tun.experimental ? -1 : std::max(0, std::min(kRooms - 1, g.tun.expRoom));
     if (room >= 1) s *= 0.55f;
@@ -14502,9 +15529,10 @@ static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q,
         const float* pc = g.np == 2 ? teamCol[p] : g.teamsNow() == TEAMS_FFA ? kFourRGB[p & 3] : teamCol[g.team(p) & 1];
         for (int k = 0; k < 3; ++k) bp.tintMul[k] = 0.7f + 0.3f * pc[k];
         Pose hp = ps.in.head;
-        const PlayerInput pin = handsApart(a, ps.in, ps.in.avatar);
-        if (hp.p.y > 0.3f && !a.avModels.empty()) {
-            drawAvatarBody(a, pin, p, pass, M(Mat4::identity()), false, true, 0, 3000 + p, &g);   // (its own, not the court's)
+        const bool bodied = hp.p.y > 0.3f && !a.avModels.empty();
+        const PlayerInput pin = handsApart(a, bodied ? atRest(a, ps.in, rigBase + p, heldIn(ps.ball)) : ps.in, ps.in.avatar);   // (AT REST)
+        if (bodied) {
+            drawAvatarBody(a, pin, p, pass, M(Mat4::identity()), false, true, 0, rigBase + p, &g);   // (its own, not the court's)
         } else if (hp.p.y > 0.3f) {
             Vec3 f = hp.q.rotate({0, 0, -1});
             float yaw = std::atan2(-f.x, -f.z);
@@ -14514,7 +15542,7 @@ static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q,
         }
         const AvatarLook look = lookOf(a, ps.in.avatar, p);
         for (int h = 0; h < 2; ++h) {
-            if (!ps.in.hand[h].tracked) continue;
+            if (!pin.hand[h].tracked) continue;
             Mat4 mirror = Mat4::identity();
             if (h == 0) mirror.m[0] = -1;
             DrawParams hp2 = bp;
@@ -14522,7 +15550,8 @@ static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q,
             hp2.mirrored = (h == 0);
             drawGauntlet(a, ps.in.avatar, M(Mat4::fromPose(pin.hand[h].grip) * mirror), hp2, pass, pin.hand[h].trigger, h,
                          ps.isBot ? 1.f : pin.hand[h].squeeze, false, pin.hand[h].bare,
-                         ps.ball.state == BallState::Held && ps.ball.heldHand == h);   // (a bot holds on: botsHoldOn)
+                         ps.ball.state == BallState::Held && ps.ball.heldHand == h,   // (a bot holds on: botsHoldOn)
+                         foreOf(a, rigBase + p, bodied));   // (THE WRIST BENDS)
         }
         const Ball& b = ps.ball;
         if (pass == 1 && b.state != BallState::Dead && b.pos.y > 0.f && (rmini == nullptr || rmini->slot[p] || rmini->isBot(p))) {
@@ -14564,7 +15593,7 @@ static void drawHub(App& a, int pass) {
             a.gfx.drawBox(Mat4::fromPose({q, at - Vec3{0, 0.5f * top, 0}}, {0.625f, 0.5f * top, 0.19f}), ped, false);
             a.gfx.drawBox(Mat4::fromPose({q, Vec3{at.x, leg, at.z}}, {0.07f, leg, 0.07f}), ped, false);
         }
-        drawMiniMatch(a, ms[i].game, at, q, s, pass, hover, &ms[i].room);
+        drawMiniMatch(a, ms[i].game, at, q, s, pass, hover, &ms[i].room, miniRigOf(ms[i].ip));
         if (pass == 1) {
             // its glow on the floor round the pedestal (0.3.16: drawn at the table top, the miniature's own floor, it
             // showed through the arena's glass, testers 2026-11-06)
@@ -14834,6 +15863,195 @@ static void drawVoiceHud(App& a) {
         Vec3 p;
         if (speakerPos(a, kv.first, p)) a.gfx.drawSprite(p + Vec3{0, 0.25f, 0}, 0.06f, white, a.viewHead.p, 0);
     }
+}
+
+// THE TALK PANEL (0.3.30; the owner, 2026-12-12, from her games with players: "They don't know to use the grip button
+// the first time to enable push to talk so text needs to lead them there unless they don't want to enable it and then
+// they should have the option to dismiss it"): the first time you are where you can talk to people (a room, or an arena
+// you watch, someone else there) on PUSH TO TALK, a small panel low in front of you leads you to TALK's button by its
+// name on your controllers (TO TALK, HOLD YOUR LEFT GRIP; a bare talk hand, POINT TO TALK's finger), with NO THANKS; THE
+// TALK BUTTON LIT shows the button on your controller meanwhile. Talking once (the microphone asked for as ever:
+// updateVoice) or NO THANKS ends it for good (settings.cfg talkintro). A second after you arrive; never over a menu, nor
+// in the middle of a point you play (waiting outside the tank, or watching, any time); it leaves while one is on and
+// comes back after
+static constexpr float kTalkW = 0.50f, kTalkH = 0.19f;   // (the panel; its NO THANKS below the words)
+static const Vec3 kTalkBtnAt{0, -0.058f, 0};
+static constexpr float kTalkBtnW = 0.20f, kTalkBtnH = 0.052f;
+struct TalkLead { std::string before, button, after, under; };   // TO TALK, HOLD YOUR | LEFT GRIP | (none) ; the line under
+static TalkLead talkLead(const App& a) {
+    const int th = talkHand(a);
+    if (a.bare[th]) return {"TO TALK, POINT ", "ONE FINGER", "", std::string("OF YOUR ") + (th ? "RIGHT" : "LEFT") + " HAND, THE OTHER THREE CLOSED"};
+    const int s = talkSlot(a);
+    if (s < 0) return {"", talkHint(a), "", ""};
+    const std::string n = controls::slotName(a.ctlKind, s);
+    const bool stick = s == controls::S_LSTICK || s == controls::S_RSTICK;
+    const bool named = controls::isGrip(s) || stick || n.find("PAD") != std::string::npos;   // (A, B, MENU: a BUTTON)
+    return {"TO TALK, HOLD YOUR ", n, stick ? " IN" : named ? "" : " BUTTON", "PEOPLE HERE HEAR YOU WHILE YOU HOLD IT"};
+}
+static bool talkPanelWanted(const App& a) {
+    if (a.talkIntroDone) return false;
+    if (a.shotTalk) return true;
+    if (!a.net.voiceZone() || a.voiceMode != 0 || isDesktop(a) || !a.localIn.headTracked || anyMenuUp(a)) return false;
+    const MatchState m = a.game.match;
+    if (!a.viewing && (m == MatchState::InProgress || m == MatchState::Countdown || m == MatchState::Meet)) return false;
+    return !a.net.peopleHere().empty();   // (someone to talk to: a person, not a bot)
+}
+static Pose talkPanelTarget(const App& a) {   // 72 cm ahead, 30 cm down, a little toward the hand that talks, turned up to you
+    const Pose& h = a.viewHead;
+    Vec3 f = h.q.rotate({0, 0, -1});
+    f.y = 0;
+    f = length(f) > 1e-3f ? normalize(f) : Vec3{0, 0, -1};
+    const Vec3 right = cross(f, Vec3{0, 1, 0});
+    const float side = talkHand(a) == 0 ? -1.f : 1.f;
+    return {yawToward(f) * Quat::axisAngle({1, 0, 0}, deg2rad(-22.f)), h.p + f * 0.72f + right * (0.10f * side) + Vec3{0, -0.30f, 0}};
+}
+static void updateTalkPanel(App& a) {
+    const double now = nowSeconds();
+    const PlayerInput& in = a.localIn;
+    if (!a.talkIntroDone && !a.shotTalk && a.ptt && a.voiceMode == 0 && a.net.voiceZone()) {   // talked: it has done its job
+        a.talkIntroDone = true;
+        a.talkPanelUp = false;
+        LOGI("talk panel: done, you talked (%s)", a.pointTalk ? "pointing" : jobButtons(a, controls::J_TALK, false).c_str());
+        saveSettings(a);
+    }
+    const bool want = talkPanelWanted(a);
+    if (!want) a.talkWantSince = -1;
+    else if (a.talkWantSince < 0) a.talkWantSince = now;
+    if (!want || (!a.shotTalk && now - a.talkWantSince < 1.0)) {
+        a.talkPanelUp = a.talkHover = a.talkOnPanel = false;
+        return;
+    }
+    const Pose target = talkPanelTarget(a);
+    const float dt = clampf((float)(now - a.talkStepAt), 0.f, 0.1f);
+    a.talkStepAt = now;
+    if (!a.talkPanelUp) {
+        a.talkPanelUp = true;
+        a.talkPanelAt = now;
+        a.talkPanelPose = target;
+        a.talkMoving = false;
+        a.talkPrevTrig = true;   // (a trigger or a hand already there: it must let go or leave first, never a press)
+        a.talkPrevPinch[0] = a.talkPrevPinch[1] = a.talkPrevPoke[0] = a.talkPrevPoke[1] = true;
+        const TalkLead L = talkLead(a);
+        LOGI("talk panel: up (%s%s%s)", L.before.c_str(), L.button.c_str(), L.after.c_str());
+    } else {   // (it follows you once it is well out of where you look, or you have walked from it: it glides back in front)
+        Vec3 f = a.viewHead.q.rotate({0, 0, -1}), to = a.talkPanelPose.p - a.viewHead.p;
+        f.y = to.y = 0;
+        const bool aside = length(f) > 1e-3f && length(to) > 1e-3f && dot(normalize(f), normalize(to)) < std::cos(deg2rad(40.f));
+        if (aside || length(a.talkPanelPose.p - target.p) > 0.5f) a.talkMoving = true;
+        if (length(a.talkPanelPose.p - target.p) > 1.5f) a.talkPanelPose = target;   // (a jump: a view while waiting)
+        if (a.talkMoving) {
+            const float k = 1.f - std::exp(-dt * 5.f);
+            a.talkPanelPose = {nlerp(a.talkPanelPose.q, target.q, k), lerp(a.talkPanelPose.p, target.p, k)};
+            if (length(a.talkPanelPose.p - target.p) < 0.02f) a.talkMoving = false;
+        }
+    }
+    // NO THANKS: pointed at and the trigger pulled (a bare hand: pinched), or pressed by hand
+    const Pose& k = a.talkPanelPose;
+    const Vec3 nz = k.q.rotate({0, 0, 1});
+    const int ph = a.pointerHand;
+    a.talkHover = a.talkOnPanel = false;
+    if (a.aimValid[ph]) {
+        const Vec3 o = a.aim[ph].p, d = a.aim[ph].q.rotate({0, 0, -1});
+        const float den = dot(d, nz);
+        if (den < -1e-3f) {
+            const float t = dot(k.p - o, nz) / den;
+            const Vec3 lp = k.q.conj().rotate(o + d * t - k.p);
+            if (t > 0 && t < 3) {
+                a.talkOnPanel = std::fabs(lp.x) < kTalkW * 0.5f && std::fabs(lp.y) < kTalkH * 0.5f;
+                a.talkHover = std::fabs(lp.x - kTalkBtnAt.x) < kTalkBtnW * 0.5f && std::fabs(lp.y - kTalkBtnAt.y) < kTalkBtnH * 0.6f;
+            }
+        }
+    }
+    bool press = false;
+    const bool trig = a.rawTrigger[ph] > 0.7f;
+    if (trig && !a.talkPrevTrig && a.talkHover) press = true;
+    a.talkPrevTrig = trig;
+    const bool pinch = a.bare[ph] && a.handPinch[ph] > 0.8f;
+    if (pinch && !a.talkPrevPinch[ph] && a.talkHover) press = true;
+    a.talkPrevPinch[ph] = pinch;
+    const Pose btn = k * Pose{Quat{}, kTalkBtnAt};
+    for (int h = 0; h < 2; ++h) {
+        bool poke = false;
+        if (in.hand[h].tracked) {
+            const Vec3 lp = btn.q.conj().rotate(in.hand[h].grip.p - btn.p);
+            poke = std::fabs(lp.x) < kTalkBtnW * 0.55f && std::fabs(lp.y) < 0.045f && lp.z < 0.04f && lp.z > -0.10f;
+        }
+        if (poke && !a.talkPrevPoke[h]) press = true;
+        a.talkPrevPoke[h] = poke;
+    }
+    if (press && now - a.talkPanelAt > 0.6 && !a.shotTalk) {
+        a.talkIntroDone = true;
+        a.talkPanelUp = a.talkHover = a.talkOnPanel = false;
+        haptic(a, ph, 0.4f, 0.03f);
+        LOGI("talk panel: NO THANKS");
+        saveSettings(a);
+    }
+}
+static void drawTalkPanel(App& a) {
+    if (!a.talkPanelUp) return;
+    const double now = nowSeconds();
+    const Pose& k = a.talkPanelPose;
+    const float bg[4] = {0.02f, 0.02f, 0.03f, 0.9f}, btn[4] = {0.03f, 0.06f, 0.10f, 0.95f}, hov[4] = {0.10f, 0.45f, 0.80f, 0.98f};
+    const float white[4] = {1, 1, 1, 1}, grey[4] = {0.55f, 0.6f, 0.68f, 1}, gold[4] = {kTalkGold[0], kTalkGold[1], kTalkGold[2], 1};
+    a.gfx.drawPanel(Mat4::fromPose(k * Pose{Quat{}, {0, 0, -0.002f}}, {kTalkW, kTalkH, 1}), bg);
+    a.gfx.drawText("VOICE CHAT", k * Pose{Quat{}, {0, 0.066f, 0.004f}}, 0.016f, grey);
+    // (the lead in one line, the button's name in gold, as its light on the controller: each piece where it falls in the
+    // whole line, drawText centring each, a letter 3/4 of its height across)
+    const TalkLead L = talkLead(a);
+    const std::string whole = L.before + L.button + L.after;
+    const float lh = std::min(0.021f, 0.46f / (0.75f * (float)std::max<size_t>(1, whole.size()))), cw = lh * 0.75f;
+    const float x0 = -0.5f * cw * (float)whole.size();
+    auto piece = [&](const std::string& s, size_t from, const float* c) {
+        if (!s.empty()) a.gfx.drawText(s, k * Pose{Quat{}, {x0 + cw * ((float)from + 0.5f * (float)s.size()), 0.028f, 0.004f}}, lh, c);
+    };
+    piece(L.before, 0, white);
+    piece(L.button, L.before.size(), gold);
+    piece(L.after, L.before.size() + L.button.size(), white);
+    if (!L.under.empty()) a.gfx.drawText(L.under, k * Pose{Quat{}, {0, -0.008f, 0.004f}}, 0.0135f, grey);
+    const Pose b = k * Pose{Quat{}, kTalkBtnAt};
+    a.gfx.drawPanel(Mat4::fromPose(b, {kTalkBtnW, kTalkBtnH, 1}), a.talkHover ? hov : btn);
+    a.gfx.drawText("NO THANKS", b * Pose{Quat{}, {0, 0, 0.004f}}, 0.022f, white);
+    const int ph = a.pointerHand;
+    if (a.talkOnPanel && a.aimValid[ph]) {   // (the pointer, while it is on the panel)
+        const Vec3 o = a.aim[ph].p, d = a.aim[ph].q.rotate({0, 0, -1}), nz = k.q.rotate({0, 0, 1});
+        const float den = dot(d, nz);
+        const float len = den < -1e-3f ? dot(k.p - o, nz) / den : 1.f;
+        const float laser[4] = {0.15f, 0.6f, 1.0f, 1};
+        a.gfx.drawBox(Mat4::fromPose({a.aim[ph].q, o + d * (len * 0.5f)}, {0.003f, 0.003f, len * 0.5f}), laser, true);
+        a.gfx.drawSphere(o + d * len, 0.008f, laser, true);
+    }
+    // THE TALK BUTTON LIT: a glow where the button is (from its light on the headset's model, drawn this frame; else
+    // where it is in the controller's grip frame: the grip in the handle's middle, the buttons and sticks on top) and a
+    // ring going out from it, both seen through the hand round it (the fingers cover the grip; and with no model of the
+    // controller, as a PICO's or a gauntlet's fist, the hand covers it all); and a line to it from the panel's corner on
+    // that side, a light running along it to the button
+    const int s = talkLitSlot(a), th = s >= 0 ? controls::slotHand(s) : 0;
+    if (s < 0 || !a.localIn.hand[th].tracked) return;
+    Vec3 c = a.talkLitAt;
+    if (!(a.talkLitT >= 0 && now - a.talkLitT < 0.15)) {
+        Mat4 mirror = Mat4::identity();
+        if (th == 0) mirror.m[0] = -1;
+        const Mat4 g = Mat4::fromPose(a.localIn.hand[th].grip) * mirror * ctlInHand(a, th);
+        c = mulPoint(g, controls::isGrip(s) ? Vec3{0, 0, 0} : Vec3{0, 0.035f, -0.01f});
+    }
+    const float p = talkPulse(), ping = (float)(std::fmod(now, 1.2) / 1.2);
+    const float glow[4] = {kTalkGold[0] * (0.20f + 0.35f * p), kTalkGold[1] * (0.20f + 0.35f * p), kTalkGold[2] * (0.20f + 0.35f * p), 1};
+    const float ring[4] = {kTalkGold[0] * 0.9f * (1.f - ping), kTalkGold[1] * 0.9f * (1.f - ping), kTalkGold[2] * 0.9f * (1.f - ping), 1};
+    GLboolean depthWas = GL_TRUE;
+    glGetBooleanv(GL_DEPTH_TEST, &depthWas);
+    glDisable(GL_DEPTH_TEST);
+    a.gfx.drawSprite(c, 0.05f + 0.02f * p, glow, a.viewHead.p, 0);
+    a.gfx.drawSprite(c, 0.035f + 0.075f * ping, ring, a.viewHead.p, 1);
+    if (depthWas) glEnable(GL_DEPTH_TEST);
+    const Vec3 from = k.transform({(th == 0 ? -1.f : 1.f) * (kTalkW * 0.5f - 0.04f), -kTalkH * 0.5f, 0.002f});
+    const Vec3 gap = from - c;
+    if (length(gap) < 0.08f) return;
+    const Vec3 to = c + normalize(gap) * 0.05f;
+    Vec3 pts[8];
+    for (int i = 0; i < 8; ++i) pts[i] = lerp(from, to, i / 7.f);
+    const float line[4] = {kTalkGold[0] * 0.55f, kTalkGold[1] * 0.55f, kTalkGold[2] * 0.55f, 1};
+    a.gfx.drawRibbon(pts, 8, 0.005f, line, true);   // (faint at the panel, brighter at the button)
+    a.gfx.drawSprite(lerp(from, to, ping), 0.02f, gold, a.viewHead.p, 0);
 }
 
 static Pose blendPose(const Pose& from, const Pose& to, float k) { return {nlerp(from.q, to.q, k), lerp(from.p, to.p, k)}; }
@@ -15901,6 +17119,70 @@ static int cagePlanes(const App& a, const Vec3& e, float pl[4][4], float& y0, fl
     return n;
 }
 
+// THE FLOOR IN ONE PASS (0.3.30's list, item 5: the PICO 4 at 72 with the look kept; 2026-12-12; Renderer::floorBakeBegin):
+// the floor's layers baked once, seen from straight above (again when the foul line's move changes), and the floor then one
+// quad drawn from the bake, where the floor was drawn. Lean programs, FLOOR REFLECTIONS off and COLOR GRADING off only (the
+// grade bends each layer before the blending, so the sum no longer holds). false: the floor as before
+static float floorMoveNow(const App& a) {   // (the foul line's move the floor is drawn with: drawCourtModel's)
+    return a.game.arenaKind <= ARENA_CLASSIC && a.game.np == 2 ? a.game.tun.foulMove() : 0.f;
+}
+static bool floorBakeReady(App& a) {
+    const float mv = floorMoveNow(a);
+    if (a.floorBakeMove == mv && a.floorQuad.valid()) return true;
+    if (a.floorBakeFailed) return false;
+    const Model& m = a.floor;
+    const float box[4] = {m.bmin.x, m.bmax.x, m.bmin.z, m.bmax.z};
+    // (about 108 texels a metre across the court and 102 along it: the floor's lightmap has 92)
+    if (!a.gfx.floorBakeBegin(2048, 512, box)) { a.floorBakeFailed = true; LOGI("the floor in one pass: no (the floor as before)"); return false; }
+    DrawParams bp;
+    bp.alphaMul = 0.80f;   // (as drawWorld draws it with FLOOR REFLECTIONS off)
+    bp.floorBake = 2;
+    drawCourtModel(a, m, Mat4::identity(), bp, 1);
+    a.gfx.floorBakeEnd();
+    if (!a.floorQuad.valid()) {   // (at the tiles' top, facing up: wound anticlockwise seen from above)
+        const float x0 = box[0], x1 = box[1], z0 = box[2], z1 = box[3], y = m.bmax.y;
+        const std::vector<float> v = {x0, y, z0, 0, 1, 0, 0, 0,   x1, y, z0, 0, 1, 0, 1, 0,
+                                      x1, y, z1, 0, 1, 0, 1, 1,   x0, y, z1, 0, 1, 0, 0, 1};
+        a.gfx.buildMesh(a.floorQuad, v, {0, 2, 1, 0, 3, 2});
+        Material& q = a.floorQuad.mats[0];
+        q.shader = SH_LIGHTMAP;
+        q.uv = 1;
+        for (int k = 0; k < 3; ++k) q.emissive[k] = m.mats.empty() ? 0.04f : m.mats[0].emissive[k];   // (the gloss's base)
+        q.emissive[3] = 1.f;
+        a.floorQuad.bmin = {x0, y, z0};
+        a.floorQuad.bmax = {x1, y, z1};
+    }
+    a.floorQuad.mats[0].diffuse = a.gfx.floorBakeTexture();
+    if (!a.floorSides.valid() && m.sideSections.size() == m.sections.size() && m.sections.size() <= 64) {
+        // the seams' sides, as they were seen: a tile section drawn after the underlay (the whole court's) had its tiles'
+        // sides on top, at 0.8, a dark edge along each seam seen at an angle; under it, 0.8 of the underlay over them
+        a.floorSides = m;   // (sharing its buffers)
+        a.floorSides.sections = m.sideSections;
+        a.floorSides.vaoLod = 0;
+        a.floorSides.lodSections.clear();
+        a.floorSides.ownTextures.clear();
+        int under = -1;
+        for (size_t s = 0; s < m.sections.size(); ++s)
+            if (m.secMin[s].x <= m.bmin.x + 0.02f && m.secMax[s].x >= m.bmax.x - 0.02f &&
+                m.secMin[s].z <= m.bmin.z + 0.02f && m.secMax[s].z >= m.bmax.z - 0.02f) under = (int)s;
+        a.floorSidesSkip = 0;
+        for (size_t s = 0; s < m.sections.size(); ++s)
+            if ((int)s <= under || m.sideSections[s].count == 0) a.floorSidesSkip |= 1ull << s;
+        int faces = 0;
+        for (size_t s = 0; s < m.sections.size(); ++s) if (!((a.floorSidesSkip >> s) & 1)) faces += (int)m.sideSections[s].count / 3;
+        LOGI("the floor in one pass: the underlay section %d; %d upright faces after it", under, faces);
+    }
+    a.floorBakeMove = mv;
+    LOGI("the floor in one pass: baked (the foul line moved %.2f m)", mv);
+    return true;
+}
+// ... made at the start of a frame, before its views' buffers are bound (the PICO session, 2026-12-12: made in the middle
+// of a view, a headset's chip writes the view's tiles out and reads them back, a frame's hitch, and at a match's start when
+// the foul line moves); drawWorld still makes it itself for a view drawn without this
+static void floorBakePrep(App& a) {
+    if (a.floor.valid() && a.gfx.leanEnvironment() && !useReflect(a) && !useGrade(a)) floorBakeReady(a);
+}
+
 static void drawWorld(App& a, int pass) {
     if (a.spectating && !a.watchIp) { drawHub(a, pass); return; }
     Game& g = a.game;
@@ -15972,6 +17254,15 @@ static void drawWorld(App& a, int pass) {
     // see-through floor. Off, the floor is as it is over the dark arena, only the mirrored things left out (a solid floor
     // was tried: the floor's texture keeps its gloss in how see-through it is, and drawn solid it went grey)
     const bool reflect = useReflect(a) && !drop(PROF_REFLECT);
+    // THE FLOOR IN ONE PASS: drawn from its bake (made at the frame's start: floorBakePrep), the light pools and accents
+    // under it left out
+    const bool floorOne = pass == 1 && a.floor.valid() && !exp && !a.mrView && !keyBg && !reflect && !useGrade(a) &&
+                          a.gfx.leanEnvironment() && !drop(PROF_FLOOR) &&
+                          // (a picture drawn into a texture never bakes: a replay's or a clip's game has its own foul
+                          // line, and baked for it, then for the live game's again in the next view, the floor was made
+                          // twice a replay frame, the second time in the middle of a view; such a picture draws the floor
+                          // as before when the bake isn't its own; the code review, 2026-12-12)
+                          (a.rttPass ? a.floorBakeMove == floorMoveNow(a) && a.floorQuad.valid() : floorBakeReady(a));
     // the players in the floor too (2026-11-26, the owner: the reflection "doesn't make sense when the player and
     // bot's reflection isn't visible"): each body and pair of gauntlets as drawn above it, mirrored and faded the
     // same way (all with their lighter triangles, about a quarter: faint under the floor; their own rigs, so the
@@ -15992,9 +17283,11 @@ static void drawWorld(App& a, int pass) {
             // PROFILE, 2026-11-26, the players in the floor 0.44 ms a frame of a match's 8.9)
             if (p == L && !a.viewing) continue;
             const AvatarDesc& look = a.viewIn[p].avatar;
-            const PlayerInput vin = handsApart(a, a.viewIn[p], look);
-            if ((p != L || (a.viewing && !a.shotGloves)) && p != a.dcEyesOf && vin.head.p.y > 0.3f)
-                drawAvatarBody(a, vin, p, pass, R, true, true, 0, kFloorRig + p, &g);   // (a bot's hips as it stands: issue #31)
+            const bool bodied = (p != L || (a.viewing && !a.shotGloves)) && p != a.dcEyesOf && a.viewIn[p].head.p.y > 0.3f;
+            const PlayerInput vin =
+                handsApart(a, bodied ? atRest(a, a.viewIn[p], floorRig(a, p), heldIn(g.pl[p].ball)) : a.viewIn[p], look);   // (AT REST)
+            if (bodied)
+                drawAvatarBody(a, vin, p, pass, R, true, true, 0, floorRig(a, p), &g);   // (a bot's hips as it stands: issue #31)
             const AvatarLook lk = lookOf(a, look, p);
             for (int h = 0; h < 2; ++h) {
                 if (!vin.hand[h].tracked) continue;
@@ -16006,7 +17299,8 @@ static void drawWorld(App& a, int pass) {
                 hp.distant = true;
                 drawGauntlet(a, look, R * Mat4::fromPose(vin.hand[h].grip) * mirror, hp, pass, vin.hand[h].trigger, h,
                              vin.hand[h].squeeze, false, vin.hand[h].bare,
-                             g.pl[p].ball.state == BallState::Held && g.pl[p].ball.heldHand == h);
+                             g.pl[p].ball.state == BallState::Held && g.pl[p].ball.heldHand == h,
+                             foreOf(a, floorRig(a, p), bodied));   // (THE WRIST BENDS)
             }
         }
         a.gfx.reflFadeAll[0] = a.gfx.reflFadeAll[1] = 0.f;
@@ -16046,29 +17340,43 @@ static void drawWorld(App& a, int pass) {
                 float w[4] = {0.5f * k, 0.5f * k, 0.5f * k, 1};
                 a.gfx.drawSprite(m, 0.12f * g.pl[p].ball.scale, w, eye, 0);
             }
-            // light pool on the floor under the ball
+            // light pool on the floor under the ball (with FLOOR REFLECTIONS off under the floor's four layers: 0.2^4 of it
+            // seen, so none with THE FLOOR IN ONE PASS)
+            if (floorOne) continue;
             const float pk = 0.25f / (1.f + b.pos.y * b.pos.y);
             float pc[4] = {tcol[p][0] * pk, tcol[p][1] * pk, tcol[p][2] * pk, 1};
             a.gfx.drawSpriteFlat({b.pos.x, 0.004f, b.pos.z}, 0.9f + 0.4f * b.pos.y, pc, {0, 1, 0}, 0);
         }
         if (!minimal && !a.mrView && !drop(PROF_ACCENTS)) {   // team accents (owner, 2026-10-28): each half washed low in its player's colour,
+            // (each a row of 12 soft blobs from 1.2 m out, 0.72 m apart, k 0.55 to 1: one quad a row, their sum made once,
+            // drawGlowRow; until 0.3.30 96 sprites a frame, overlapping, the PICO 4's blending dear: 2026-12-12)
+            static float kAccentK[12];
+            for (int i = 0; i < 12; ++i) kAccentK[i] = 0.55f + 0.45f * (i / 11.f);
+            const Quat flat = Quat::axisAngle({1, 0, 0}, -kPi * 0.5f);   // (the row's quad lying on the floor)
             for (int p = 0; p < 2; ++p) {   // on the side walls and along the floor's edges, stronger toward their end
-                const float sx = p == 0 ? -1.f : 1.f;
-                for (int i = 0; i < 12; ++i) {
-                    const float x = sx * (1.2f + 0.72f * i), k = 0.55f + 0.45f * (i / 11.f);
-                    const float wc[4] = {tcol[p][0] * 0.07f * k, tcol[p][1] * 0.07f * k, tcol[p][2] * 0.07f * k, 1};
-                    const float fk = 0.045f * k;
-                    const float fc[4] = {tcol[p][0] * fk, tcol[p][1] * fk, tcol[p][2] * fk, 1};
-                    for (int s = -1; s <= 1; s += 2) {
-                        a.gfx.drawSpriteFlat({x, 0.55f, s * 2.45f}, 1.7f, wc, {0, 0, -(float)s}, 0);
-                        a.gfx.drawSpriteFlat({x, 0.005f, s * 2.15f}, 1.2f, fc, {0, 1, 0}, 0);
-                    }
+                const float sx = p == 0 ? -1.f : 1.f, mid = sx * (1.2f + 0.72f * 5.5f);
+                const float wc[4] = {tcol[p][0] * 0.07f, tcol[p][1] * 0.07f, tcol[p][2] * 0.07f, 1};
+                const float fc[4] = {tcol[p][0] * 0.045f, tcol[p][1] * 0.045f, tcol[p][2] * 0.045f, 1};
+                for (int s = -1; s <= 1; s += 2) {
+                    a.gfx.drawGlowRow(0, {Quat{}, {mid, 0.55f, s * 2.45f}}, p == 0, 12, 1.7f, 0.72f, kAccentK, wc);
+                    if (!floorOne)   // (the floor's: under the floor, as the light pools)
+                        a.gfx.drawGlowRow(1, {flat, {mid, 0.005f, s * 2.15f}}, p == 0, 12, 1.2f, 0.72f, kAccentK, fc);
                 }
             }
         }
         DrawParams fp;
         fp.alphaMul = a.mrView ? std::min(0.998f, a.ptFloor) : reflect ? g_fx.reflFloor : 0.80f;   // PASSTHROUGH: COURT FLOOR
-        if (!drop(PROF_FLOOR)) drawCourtModel(a, a.floor, Mat4::identity(), fp, 1);
+        if (floorOne) {   // (THE FLOOR IN ONE PASS: solid, the bake's alpha its gloss)
+            fp.floorBake = 1;
+            fp.alphaMul = 1.f;
+            a.gfx.draw(a.floorQuad, Mat4::identity(), fp, 1);
+            if (a.floorSides.valid() && a.floorSidesSkip != ~0ull) {   // (and the seams' sides over it)
+                DrawParams sp;
+                sp.alphaMul = 0.80f;
+                sp.skip = a.floorSidesSkip;
+                drawCourtModel(a, a.floorSides, Mat4::identity(), sp, 1);
+            }
+        } else if (!drop(PROF_FLOOR)) drawCourtModel(a, a.floor, Mat4::identity(), fp, 1);
     }
     if (!a.mrView && !minimal && !keyBg && !drop(PROF_ENV)) drawDeck(a, pass);   // THE DECK: solid out to the stands
     // (a replay's picture: no stadium, the court and its players only, so the headset keeps its frame rate and the picture
@@ -16229,17 +17537,48 @@ static void drawWorld(App& a, int pass) {
         PlayerState& ps = g.pl[p];
         // hands: lancer tool, knuckle guard, shield (gauntlets wear the player's avatar colours); remote players smoothed
         // between network updates, the two drawn hands kept apart (HANDS APART)
-        const AvatarDesc& look = (p == L && !a.viewing) ? a.myAvatar : a.viewIn[p].avatar;
-        const PlayerInput vin = handsApart(a, a.viewIn[p], look);
+        static const AvatarDesc kPlainLook{};   // (GPU PROFILE's step: a new install's look)
+        const AvatarDesc& look = (p == L && !a.viewing) ? (a.profSkip == PROF_OWNLOOK ? kPlainLook : a.myAvatar) : a.viewIn[p].avatar;
+        // (AT REST: an untracked hand hanging at the side with its glove on, wherever this player's body is drawn below)
+        const bool bodied = (p != L || (a.viewing && !a.shotGloves)) && !(p == a.dcEyesOf && !a.rttPass && only < 0) &&
+                            !a.avModels.empty() && a.viewIn[p].head.p.y > 0.3f;
+        const PlayerInput vin = handsApart(a, bodied ? atRest(a, a.viewIn[p], courtRig(a, p), heldIn(ps.ball)) : a.viewIn[p], look);
         const AvatarLook lk = lookOf(a, look, p);
-        for (int h = 0; h < 2 && !drop(PROF_PLAYERS); ++h) {
+        // opponent body (local player has no body, like the original first-person view); spectators see both
+        // (the PC spectator's eyes camera: that player's own body left out, as in their headset)
+        // (never in the close-ups, the VS screen's and the win screen's: with the camera on a player's eyes, AUTO's
+        // turn included, that player's half showed two gauntlets and no body; the owner, 2026-11-24: "the avatars
+        // frequently disappear off the screen but the gauntlets seem to always stay")
+        // (THE WRIST BENDS, 0.3.30: drawn before the hands, as everywhere else a body is: their cuffs turn with the arms
+        // drawn here, this frame)
+        if ((p == a.dcEyesOf && !a.rttPass && only < 0) || drop(PROF_PLAYERS)) {
+        } else if ((p != L || (a.viewing && !a.shotGloves)) && !a.avModels.empty() && vin.head.p.y > 0.3f) {
+            drawAvatarBody(a, vin, p, pass, Mat4::identity(), false, false, a.hitFlash[p], courtRig(a, p), &g);
+        } else if (p != L || a.viewing) {
+            Pose hpose = vin.head;
+            Vec3 f = hpose.q.rotate({0, 0, -1});
+            float yaw = std::atan2(-f.x, -f.z);
+            // skeletal meshes face UE +Y (= gltf +Z); turn to face the head's heading
+            Quat bodyYaw = Quat::axisAngle({0, 1, 0}, yaw + kPi);
+            Vec3 off{hpose.p.x, hpose.p.y - 1.66f, hpose.p.z};
+            DrawParams bp;
+            for (int k = 0; k < 3; ++k) bp.tintMul[k] = 0.7f + 0.3f * teamCol[p][k];
+            if (a.hitFlash[p] > 0) { bp.emissiveAdd[0] = a.hitFlash[p]; bp.emissiveAdd[1] = a.hitFlash[p] * 0.3f; }
+            Mat4 torsoM = Mat4::fromPose({bodyYaw, {hpose.p.x, off.y, hpose.p.z}});
+            a.gfx.draw(a.torso, torsoM, bp, pass);
+            // head follows full head orientation, pivoting around the neck
+            Quat headQ = hpose.q * Quat::axisAngle({0, 1, 0}, kPi);
+            Pose headPose{headQ, hpose.p - headQ.rotate(Vec3{0, 1.66f, 0})};
+            a.gfx.draw(a.head, Mat4::fromPose(headPose), bp, pass);
+        }
+        for (int h = 0; h < 2 && !drop(PROF_PLAYERS) && !(p == L && !a.viewing && drop(PROF_OWNHANDS)); ++h) {
             if (!vin.hand[h].tracked) continue;
             Mat4 grip = Mat4::fromPose(vin.hand[h].grip);
             Mat4 mirror = Mat4::identity();
             if (h == 0) mirror.m[0] = -1;   // left hand: mirror across grip X (HandnessRoot)
             DrawParams hp;
             hp.mirrored = (h == 0);
-            hp.distant = length(vin.hand[h].grip.p - a.viewHead.p) > kFarAway;   // (FAR AWAY: another player's gauntlets)
+            hp.distant = length(vin.hand[h].grip.p - a.viewHead.p) > kFarAway || a.profSkip == PROF_PLAYERSFAR;   // (FAR AWAY: another player's gauntlets)
             if (!a.avModels.empty()) applyLook(hp, lk);
             else { hp.tintMul[0] = 0.6f + 0.4f * teamCol[p][0]; hp.tintMul[1] = 0.6f + 0.4f * teamCol[p][1]; hp.tintMul[2] = 0.6f + 0.4f * teamCol[p][2]; }
             // (your own hand as the headset poses it, live only: a replay of you is drawn as it was, never with your
@@ -16247,7 +17586,8 @@ static void drawWorld(App& a, int pass) {
             const bool ownHand = p == L && ((!a.viewing && !a.rpPass) || a.shotBare);
             drawGauntlet(a, look, grip * mirror, hp, pass, vin.hand[h].trigger, h, vin.hand[h].squeeze, ownHand,
                          vin.hand[h].bare,   // (BARE HANDS: no controller in a bare hand, anyone's)
-                         ps.ball.state == BallState::Held && ps.ball.heldHand == h);   // (the tether: its ball held)
+                         ps.ball.state == BallState::Held && ps.ball.heldHand == h,   // (the tether: its ball held)
+                         foreOf(a, courtRig(a, p), bodied));   // (THE WRIST BENDS: the arms drawn above, this frame)
             if (ps.hands[h].shieldUp) {
                 DrawParams sp;
                 sp.tintMul[0] = teamCol[p][0]; sp.tintMul[1] = teamCol[p][1]; sp.tintMul[2] = teamCol[p][2];
@@ -16336,31 +17676,6 @@ static void drawWorld(App& a, int pass) {
                     a.gfx.drawRibbon(tail, 2, 0.008f + 0.006f * f, c, true);
                     a.gfx.drawSprite(k.pos, 0.012f + 0.018f * f, c, a.viewHead.p, 0);
                 }
-        }
-        // opponent body (local player has no body, like the original first-person view); spectators see both
-        // (the PC spectator's eyes camera: that player's own body left out, as in their headset)
-        // (never in the close-ups, the VS screen's and the win screen's: with the camera on a player's eyes, AUTO's
-        // turn included, that player's half showed two gauntlets and no body; the owner, 2026-11-24: "the avatars
-        // frequently disappear off the screen but the gauntlets seem to always stay")
-        if ((p == a.dcEyesOf && !a.rttPass && only < 0) || drop(PROF_PLAYERS)) {
-        } else if ((p != L || (a.viewing && !a.shotGloves)) && !a.avModels.empty() && vin.head.p.y > 0.3f) {
-            drawAvatarBody(a, vin, p, pass, Mat4::identity(), false, false, a.hitFlash[p], -1, &g);
-        } else if (p != L || a.viewing) {
-            Pose hpose = vin.head;
-            Vec3 f = hpose.q.rotate({0, 0, -1});
-            float yaw = std::atan2(-f.x, -f.z);
-            // skeletal meshes face UE +Y (= gltf +Z); turn to face the head's heading
-            Quat bodyYaw = Quat::axisAngle({0, 1, 0}, yaw + kPi);
-            Vec3 off{hpose.p.x, hpose.p.y - 1.66f, hpose.p.z};
-            DrawParams bp;
-            for (int k = 0; k < 3; ++k) bp.tintMul[k] = 0.7f + 0.3f * teamCol[p][k];
-            if (a.hitFlash[p] > 0) { bp.emissiveAdd[0] = a.hitFlash[p]; bp.emissiveAdd[1] = a.hitFlash[p] * 0.3f; }
-            Mat4 torsoM = Mat4::fromPose({bodyYaw, {hpose.p.x, off.y, hpose.p.z}});
-            a.gfx.draw(a.torso, torsoM, bp, pass);
-            // head follows full head orientation, pivoting around the neck
-            Quat headQ = hpose.q * Quat::axisAngle({0, 1, 0}, kPi);
-            Pose headPose{headQ, hpose.p - headQ.rotate(Vec3{0, 1.66f, 0})};
-            a.gfx.draw(a.head, Mat4::fromPose(headPose), bp, pass);
         }
         // projectile
         const Ball& b = ps.ball;
@@ -16519,6 +17834,7 @@ static void drawWorld(App& a, int pass) {
     if (pass == 1 && !a.rttPass) drawVoiceHud(a);
     if (pass == 1 && !a.rttPass) drawReadyUp(a);
     if (pass == 1 && !a.rttPass) drawHandButton(a);   // (BARE HANDS: where A is asked for)
+    if (pass == 1 && !a.rttPass && !a.rpPass) drawTalkPanel(a);   // (THE TALK PANEL, THE TALK BUTTON LIT)
     if (pass == 1 && !a.rttPass && a.headSelfie && a.spectating && !isDesktop(a) && a.hsTex) {   // SELFIE: in the lower right
         const Pose& h = a.viewHead;
         const Vec3 c = h.transform({0.19f, -0.15f, -0.55f});
@@ -17021,8 +18337,8 @@ static void effortStep(App& a, float dt) {
         a.effortPlaying = false;
         return;
     }
-    if (a.effortNewMatch) {
-        a.effort.beginMatch();
+    if (a.effortNewMatch) {   // (0.3.30: with the effort level the match plays at; a lesson's, none)
+        a.effort.beginMatch(lesson ? -1 : g.tun.effortNow());
         a.effortNewMatch = false;
         a.effortInMatch = true;
         a.effortSaveAt = now + 60.0;
@@ -17329,6 +18645,8 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
         }
         fairMatchNotice(a);
         roomRulesNotice(a);   // (SIMPLE SETUP, 0.3.26: a room with its own rules says what they are)
+        hostRestartNotice(a);   // (APPLY NOW & START NEW MATCH, 0.3.30)
+        settingsOfferStep(a);   // (SEND MY SETTINGS, 0.3.30: settings someone here sent us)
         if (a.trainer.active()) {   // TRAINING: the lesson steps the game (and the coach's), paused while its menu is up mid-lesson
             using training::Phase;
             a.net.service(a.game, dt);   // (the relay session kept alive: the lesson's result goes, its leaderboard answers)
@@ -17365,6 +18683,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
     }
     a.viewing = a.spectating || a.net.localWaiting() || inLobby(a);
     updateVoice(a);
+    updateTalkPanel(a);   // (THE TALK PANEL)
     {   // team cameras shared by a teammate
         char team[17];
         std::vector<uint8_t> blob;
@@ -17377,6 +18696,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
     recordStep(a, dt);
     handleEvents(a);
     reachCue(a);   // (THE REACH ROUND THE FIST: your ball brightens in reach)
+    settleBuzz(a);   // (BUZZ BY BALL SIZE, 0.3.30)
     {   // the last 10 seconds of a timed match or round: a very soft tick each second (owner, 2026-10-27)
         const Game& g = a.game;
         const int left = g.match == MatchState::InProgress && g.tun.timed() && !g.overtime && g.roundClock > 0.f && !inLobby(a)
@@ -17538,9 +18858,20 @@ static bool renderFrame(App& a) {
     if (fs.shouldRender) {   // GRAPHICS: the frame-rate guard, FOVEATION's level, COLOR GRADING for all drawn this frame
         graphicsGuard(a, t, fs.predictedDisplayPeriod > 0 ? 1e9f / (float)fs.predictedDisplayPeriod : 0.f);
         gpuProfile(a, t);   // (developer: only with gpu_profile pushed)
+        avatarStepTest(a, t);   // (developer: only with avatar_step pushed)
         a.gfx.setCharacterLighting(a.profSkip != PROF_CHARLIGHT);   // (its step: the 0.3.27 lighting, to time the new)
+        // AVATAR LIGHT: the guard's step, never in the avatar builder; a profile running times it by its own part only
+        a.gfx.setAvatarLight(!a.builderOpen && (a.profiling ? a.profSkip == PROF_AVLIGHT : a.avLightStep));
+#ifdef __ANDROID__
+        // THE LEAN SHADER on for the arena in every headset (383: the PICO 4 ran 0.3.29 at 25-36 a second, the whole scene
+        // on one shader twice 0.3.26.1's; lean, about 51. Quest too from 0.3.30, the owner, 2026-12-12, on MOJO's copy of
+        // it beside her own: "the arena looked so good with smooth edges"; there it drew a match 1.2-1.7 ms a frame cheaper than the full
+        // shader); while a profile runs, it sets the lean programs itself. (The PC: the full shader, PA_LEAN_ENV to compare)
+        if (!a.profiling) a.gfx.setLeanEnvironment(true);
+#endif
         applyFoveation(a);
         a.gfx.setGrade(useGrade(a)); a.gfx.setGradeK(g_fx.gradeExp, g_fx.gradeSat);
+        floorBakePrep(a);   // (THE FLOOR IN ONE PASS)
     }
     if (fs.shouldRender) renderInfoPreview(a);
     if (fs.shouldRender) filmRender(a);
@@ -17659,23 +18990,27 @@ static bool renderFrame(App& a) {
         // frame (its average and slowest) and the wait on the headset, triangles per frame
         static double since = 0, worst = 0, workSum = 0, workMax = 0, waitSum = 0, stepSum = 0, drawSum = 0, postSum = 0;
         static int frames = 0;
-        static uint64_t tris0 = 0;
+        static uint64_t tris0 = 0, lean0 = 0;
         // (begun again for a new App: after QUIT GAME and a launch in the same process its triangles counted from 0
         // again and the line showed 25443784926943609 a frame, 2026-11-25)
         if (since == 0 || t < since || a.gfx.trisDrawn < tris0) {
-            since = t; tris0 = a.gfx.trisDrawn; frames = 0; worst = workSum = workMax = waitSum = stepSum = drawSum = postSum = 0;
+            since = t; tris0 = a.gfx.trisDrawn; lean0 = a.gfx.leanDrawn; frames = 0; worst = workSum = workMax = waitSum = stepSum = drawSum = postSum = 0;
         }
         ++frames;
+        avSwitchWatch(a, dt, work, g_frameWait);   // (AVATAR LIGHT's switch, measured)
         worst = std::max(worst, (double)dt);
         workSum += work; workMax = std::max(workMax, work); waitSum += g_frameWait;
         stepSum += g_frameStep; drawSum += g_frameDraw; postSum += g_framePost;
         if (t - since >= 10.0) {
             const double k = 1000.0 / std::max(1, frames);
+            char lean[48] = "";   // (THE LEAN SHADER on: how many of them went through it)
+            if (a.gfx.leanEnvironment())
+                std::snprintf(lean, sizeof lean, ", %llu of them lean", (unsigned long long)((a.gfx.leanDrawn - lean0) / (uint64_t)std::max(1, frames)));
             LOGI("perf: %.1f fps, slowest frame %.1f ms, CPU %.1f ms a frame (step %.1f, drawing %.1f, bloom %.1f; slowest %.1f), "
-                 "waited %.1f, %llu triangles per frame (both eyes)",
+                 "waited %.1f, %llu triangles per frame (both eyes)%s",
                  frames / (t - since), worst * 1000.0, workSum * k, stepSum * k, drawSum * k, postSum * k, workMax * 1000.0, waitSum * k,
-                 (unsigned long long)((a.gfx.trisDrawn - tris0) / (uint64_t)std::max(1, frames)));
-            since = t; frames = 0; worst = workSum = workMax = waitSum = stepSum = drawSum = postSum = 0; tris0 = a.gfx.trisDrawn;
+                 (unsigned long long)((a.gfx.trisDrawn - tris0) / (uint64_t)std::max(1, frames)), lean);
+            since = t; frames = 0; worst = workSum = workMax = waitSum = stepSum = drawSum = postSum = 0; tris0 = a.gfx.trisDrawn; lean0 = a.gfx.leanDrawn;
         }
     }
     return true;
@@ -17990,7 +19325,10 @@ static void saveSettings(App& a) {
     // 2026-12-05)
     const std::string tmp = f + ".tmp";
     if (FILE* fp = fopen(tmp.c_str(), "w")) {
-        fprintf(fp, "cfgver=11\n");
+        fprintf(fp, "cfgver=13\n");
+#ifdef PA_PICO   // AVATAR LIGHT's step, for this build: its later starts begin with it (a new build tries the full look)
+        if (a.avLightStep && !a.avStepTesting) fprintf(fp, "avlight=%s\n", avLightBuild().c_str());
+#endif
         fprintf(fp, "devbotwin=%d\n", a.devBotWin);   // (BOT WINS: used only in developer mode)
         fprintf(fp, "advanced=%d\nshield=%d\npitch=%.1f\nfwd=%.3f\nup=%.3f\nvolume=%d\nhand=%d\nfx=%d\nhideoutside=%d\nvoice=%d\nmutespec=%d\nmuteplayers=%d\nmuteall=%d\nonline=%d\nbotfill=%d\npassthrough=%d\nptfloor=%.2f\nptglass=%.2f\nptroom=%.2f\nptmono=%d\nptedges=%d\nptreveal=%d\nptpeek=%d\nteam=%s\nserver=%s\nstatsnotice=%d\ncrowd=%d\nshields=%d\nknuckles=%d\nmatchtime=%.0f\nroundtime=%.0f\nturn=%d\nbotlevel=%d\nbotadapt=%d\nbotmatch=%.2f\nrecord=%d\nbotmeet=%d\nroomfeel=%d\nexperimental=%d\nexproom=%d\nteams=%d\noneturns=%d\nhealth=%d\nfireballs=%d\noctplayers=%d\ndiscord=%d\nprivatetalk=%d\nheadselfie=%d\nselfie=%d\nselfiecorner=%d\nselfiesize=%d\nselfieround=%d\nselfiecam=%d\n",
                 R.advanced ? 1 : 0, a.game.tun.shieldPlacement, a.tunePitchDeg, a.tuneFwd, a.tuneUp, a.volume,
@@ -18025,6 +19363,8 @@ static void saveSettings(App& a) {
                 a.bareRelease);   // (BARE HANDS)
         fprintf(fp, "ctlup=%d\nctlfwd=%d\nctlout=%d\n", a.ctlUp, a.ctlFwd, a.ctlOut);             // (HAND POSITION, cm)
         fprintf(fp, "ballsound=%d\n", a.ballSound ? 1 : 0);   // (BALL IN FLIGHT, 0.3.24)
+        fprintf(fp, "buzzbysize=%d\n", a.buzzBySize ? 1 : 0);   // (BUZZ BY BALL SIZE, 0.3.30)
+        fprintf(fp, "ballsize=%d\n", a.ballSoundSize ? 1 : 0);   // (BALL SOUND BY SIZE, 0.3.30)
         fprintf(fp, "musicmenu=%d\nmusicgame=%d\nmusicvol=%d\n", a.musicMenu ? 1 : 0, a.musicGame ? 1 : 0, a.musicVolume);   // (MUSIC)
         fprintf(fp, "sounds=%d\n", a.soundsVolume);   // (GAME SOUNDS, 0.3.27)
         fprintf(fp, "botnew=%d\n", a.botEveryMatch ? 1 : 0);   // (NEW BOT, 0.3.23: EVERY MATCH or ON PUSH; the bot itself never)
@@ -18040,6 +19380,7 @@ static void saveSettings(App& a) {
         fprintf(fp, "dcreflect=%d\n", a.dcReflect ? 1 : 0);
         fprintf(fp, "customsetup=%d\n", a.customSetup ? 1 : 0);   // (SIMPLE SETUP, 0.3.26)
         fprintf(fp, "units=%d\n", a.usUnits ? 1 : 0);   // (UNITS, 0.3.29: 1 STANDARD)
+        fprintf(fp, "talkintro=%d\n", a.talkIntroDone ? 1 : 0);   // (THE TALK PANEL, 0.3.30: talked once, or NO THANKS)
         for (int r = 0; r < 4; ++r)   // (MY SAVES: room, slot, then the options in saveOfRules' order)
             for (int k = 0; k < 3; ++k) {
                 if (a.roomSaves[r][k].size() < kSaveFields) continue;
@@ -18080,6 +19421,13 @@ static void loadSettings(App& a) {
     if (!ext) return;
     FILE* fp = fopen((std::string(ext) + "/settings.cfg").c_str(), "r");
     if (!fp) return;
+    {   // (a file from an older game: an option it doesn't name is as that game had it, not this STANDARD's from 0.3.31;
+        // a file from before CURVE ASSIST, say, never meant it on. A file from 0.3.30 names every one of them; one from
+        // 0.3.21 or before has no WALLS (the standard walls then): the code review, 2026-12-13)
+        Tunables& t = a.game.tun;
+        t.aimAssist = -1; t.ballGrowth = 3; t.wallsLively = false; t.wallGrip = false; t.bankAssist = 0; t.curveAssist = false;
+        t.throwPower = t.knuckleReturns = 0;
+    }
     char line[96];
     while (fgets(line, sizeof line, fp)) {
         if (std::strncmp(line, "buttons=", 8) == 0) {   // BUTTONS (controls.h; one this game can't read: STANDARD)
@@ -18099,6 +19447,17 @@ static void loadSettings(App& a) {
             }
             if (vals.size() >= 2 + kSaveFields && vals[0] >= 0 && vals[0] < 4 && vals[1] >= 0 && vals[1] < 3)
                 a.roomSaves[vals[0]][vals[1]].assign(vals.begin() + 2, vals.begin() + std::min(vals.size(), 2 + kSaveFields + 8));   // (0.3.27: and any after, THE GUTTER)
+            continue;
+        }
+        if (std::strncmp(line, "avlight=", 8) == 0) {   // AVATAR LIGHT's step, kept for the build that took it (PICO)
+#ifdef PA_PICO
+            std::string v = line + 8;
+            while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
+            if (v == avLightBuild()) {
+                a.avLightStep = true;
+                LOGI("avatar light: on from the start (this build took the step before)");
+            }
+#endif
             continue;
         }
         if (std::strncmp(line, "team=", 5) == 0) {
@@ -18165,6 +19524,8 @@ static void loadSettings(App& a) {
         else if (k == "oneturns") a.game.tun.oneTurns = v != 0;
         else if (k == "crowd") a.crowdMode = std::max(0, std::min(2, (int)v));
         else if (k == "ballsound") a.ballSound = v != 0;
+        else if (k == "buzzbysize") a.buzzBySize = v != 0;   // (BUZZ BY BALL SIZE, 0.3.30)
+        else if (k == "ballsize") a.ballSoundSize = v != 0;   // (BALL SOUND BY SIZE)
         else if (k == "musicmenu") a.musicMenu = v != 0;   // (MUSIC)
         else if (k == "musicgame") a.musicGame = v != 0;
         else if (k == "musicvol") a.musicVolume = std::max(0, std::min(10, (int)v));
@@ -18226,6 +19587,7 @@ static void loadSettings(App& a) {
         else if (k == "ptreveal") a.ptEdgeReveal = v != 0;
         else if (k == "ptpeek") a.ptPeekOn = v != 0;
         else if (k == "statsnotice") a.statsNoticeSeen = v != 0;
+        else if (k == "talkintro") a.talkIntroDone = v != 0;   // (THE TALK PANEL)
         else if (k == "voice") a.voiceMode = std::max(0, std::min(2, (int)v));
         else if (k == "mutespec") a.muteSpectators = v != 0;
         else if (k == "muteplayers") a.mutePlayers = v != 0;
@@ -18321,6 +19683,27 @@ static void startUp(App& a) {
     a.audio.loadMusic("music/sc_LobbyBackground.wav");   // (MUSIC: in the background; builds without it play none)
     a.net.setBotFill(a.botFill);   // (a saved BOT FILLS IN: OFF never reached the room before 0.3.13)
     if (a.serverAddr.empty() && PA_DEFAULT_SERVER[0]) a.serverAddr = PA_DEFAULT_SERVER;   // the community server of this build
+    // (11: THE GUTTER's 12 CM the standard, 0.3.27; a test build saved OFF.) (12: LIVELY WALLS the standard, THE EFFORT
+    // CARD, 0.3.30: rules left at the standard as it was, now LESSER, move to the new STANDARD, once; rules chosen
+    // otherwise, and MY SAVES, stay as they are.) Only the walls change: LESSER and STANDARD differ in nothing else, and
+    // setEffort would also have put back a KNUCKLE RETURNS chosen while the guards were off (a level doesn't look at
+    // it then) and an AIM ASSIST chosen at the rules' own value ("as the rules say"); the code review, 2026-12-12. Before
+    // the older steps below, which save: one of them saving first wrote cfgver 12 with the walls unmoved, and a game
+    // closed before its next save kept LESSER for good
+    if (a.cfgVersion < 11 && a.game.tun.gutter == 0) a.game.tun.gutter = 1;
+    if (a.cfgVersion < 12 && a.game.tun.effortLevel() == Tunables::EFFORT_LESSER) {
+        a.game.tun.wallsLively = true;
+        LOGI("settings: the walls LIVELY, the new standard (THE EFFORT CARD's STANDARD), once");
+        saveSettings(a);
+    }
+    // (13: STANDARD from 0.3.31, the owner's save of 2026-12-13 (WALL GRIP, BANK ASSIST MEDIUM, CURVE ASSIST, AIM ASSIST
+    // LOW, BALL GROWTH QUARTER, NATURAL THROWS, PUNCH RETURNS with LIVELY WALLS): rules left at 0.3.30's STANDARD, LIVELY
+    // WALLS alone (and so the step above's), move to it, once; rules chosen otherwise, and MY SAVES, stay as they are. A
+    // KNUCKLE RETURNS chosen while the guards were off is kept: a level doesn't look at it then. Here for the same reason)
+    if (a.cfgVersion < 13 && a.game.tun.moveTo0331()) {
+        LOGI("settings: 0.3.30's STANDARD -> the new STANDARD (the owner's of 2026-12-13), once");
+        saveSettings(a);
+    }
     // settings from before 0.3.1 can hold a local test server (a developer PC on the home network, e.g. 192.168.x.x):
     // it made two headsets look for each other on different servers. Those move to this build's server, once.
     if (a.cfgVersion < 2 && PA_DEFAULT_SERVER[0] && a.serverAddr != PA_DEFAULT_SERVER && isPrivateHost(a.serverAddr)) {
@@ -18359,7 +19742,6 @@ static void startUp(App& a) {
     // page: CUSTOM SETTINGS has its switch): once, for everyone, a new install too (every older file says botmeet=0
     // unless it was turned on). Practice against the bot starts face to face in the centre; no bump in 10 s
     // (Tunables::meetTime) and the countdown starts anyway
-    if (a.cfgVersion < 11 && a.game.tun.gutter == 0) a.game.tun.gutter = 1;   // (11: THE GUTTER's 12 CM the standard, 0.3.27; a test build saved OFF)
     if (a.cfgVersion < 10 && !a.game.tun.botMeet) {
         a.game.tun.botMeet = true;
         LOGI("settings: fist bump first on (new default)");
@@ -18507,6 +19889,10 @@ struct ShotView {
     int handsTouch = -1;
     float touchGap = -1.f;
     bool noApart = false, noElbow = false, noTwist = false;   // --notwist: FOREARM TWIST off
+    bool noRest = false;        // --norest: AT REST off (an untracked hand as before: the bind pose, no glove)
+    bool noBend = false;        // --nobend: THE WRIST BENDS off (a cuff as before: fixed on the hand)
+    float wristTurn = 0.f;      // --wristturn DEG (--scene meet): the posed player's hands turned at the wrist (+: the fingers up)
+    int untracked = -1;         // --untracked 0|1|2 (--scene meet): the posed player's left, right or both hands untracked
     float elbowHang = -1.f;     // --elbowhang W: THE ARMS HANG at that share (RigTuning elbowHang)
     std::string rig;            // --rig k=v,k=v: RigTuning values for the picture (elbowHang, hangFrom, hangAt, elbowBehind,
                                 // behindFrom, behindAt, clearInCost)
@@ -18603,6 +19989,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
     a.profSkip = v.skip;   // (--skip: a part left out, as GPU PROFILE does)
     a.gfx.setFarOff(v.noFar);
     a.gfx.setGrade(useGrade(a)); a.gfx.setGradeK(g_fx.gradeExp, g_fx.gradeSat);
+    floorBakePrep(a);   // (THE FLOOR IN ONE PASS)
     msBind(a.dFrame.ms, fbo, col, W, H, useSamples(a));
     a.dResolved = false;
     glViewport(0, 0, W, H);
@@ -18615,6 +20002,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
     if (v.custom) eye = {Quat::axisAngle({0, 1, 0}, deg2rad(v.yaw)) * Quat::axisAngle({1, 0, 0}, deg2rad(v.pitch)), v.p};
     if (v.glass >= 0) { a.dcGlass = v.glass; a.shotGlass = true; }   // (--glass: ARENA GLASS)
     a.noApart = v.noApart;   // (--noapart: the hands drawn as tracked, HANDS APART off)
+    a.noRest = v.noRest;     // (--norest: AT REST off)
+    a.noBend = v.noBend;     // (--nobend: THE WRIST BENDS off)
     a.noTwist = v.noTwist;   // (--notwist: FOREARM TWIST off)
     a.shotHitboxes = v.hitboxes;   // (--hitboxes)
     a.shotKnuckles = v.knuckles;   // (--knuckles)
@@ -18844,6 +20233,16 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                         in.hand[h].grip = {q * Quat::axisAngle({0, 0, 1}, deg2rad(20.f)) * Quat::axisAngle({1, 0, 0}, deg2rad(75.f)),
                                            in.head.p + q.rotate({-0.04f - v.armsIn, 0.30f, -0.14f})};
                 }
+            if (p == v.poseWho && v.wristTurn != 0.f)   // (--wristturn: THE WRIST BENDS' pictures, about each wrist)
+                for (int h = 0; h < 2; ++h) {
+                    Pose& gp = in.hand[h].grip;
+                    const Vec3 w = gp.transform({(h ? 1.f : -1.f) * avatar::kCuffPivot.x, avatar::kCuffPivot.y, avatar::kCuffPivot.z});
+                    const Quat t = gp.q * Quat::axisAngle({1, 0, 0}, deg2rad(v.wristTurn)) * gp.q.conj();
+                    gp = {t * gp.q, w + t.rotate(gp.p - w)};
+                }
+            if (p == v.poseWho && v.untracked >= 0)   // (--untracked: AT REST's pictures)
+                for (int h = 0; h < 2; ++h)
+                    if (v.untracked == 2 || v.untracked == h) in.hand[h].tracked = false;
             a.viewIn[p] = in;
             a.viewInValid[p] = true;
             g.pl[p].in = in;
@@ -18870,6 +20269,50 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         g.events.clear();
         a.bumpFlash = a.foulFlash = a.hitFlash[0] = a.hitFlash[1] = 0;   // (the picture shows the meeting, not those events' flashes)
         LOGI("selftest: all %d event kinds handled", (int)EventType::RingClose + 1);
+    }
+    if (v.scene == "talk" || v.scene == "talkbare") {   // THE TALK PANEL: you at your end before a match, through your eyes,
+        Game& g = a.game;                                // the panel up and TALK's button lit (talkbare: bare hands); with
+        g.match = MatchState::WaitingForPlayers;         // --buttons, --ctlkind, --look gauntlet=3 and --ctlglb as given
+        a.viewing = false;
+        if (!v.buttons.empty() && !controls::load(a.btnMap, v.buttons)) LOGW("--buttons %s not read", v.buttons.c_str());
+        a.ctlKind = v.ctlKind;
+        PlayerInput in;
+        in.headTracked = true;
+        const Quat q = Quat::axisAngle({0, 1, 0}, -1.5707963f);   // (facing the court, +X)
+        in.head = {q * Quat::axisAngle({1, 0, 0}, deg2rad(-26.f)), g.tun.start[0] + Vec3{0, 1.65f, 0}};
+        in.avatar = a.myAvatar;
+        if (!v.look.empty()) { std::string t = v.look; for (char& c : t) if (c == ',') c = '\n'; avatar::fromText(t, in.avatar); }
+        a.myAvatar = in.avatar;
+        for (int h = 0; h < 2; ++h) {   // (as the tuning scene holds them: low in front, a little apart)
+            const float s = h ? 1.f : -1.f;
+            in.hand[h].tracked = true;
+            in.hand[h].grip = {q * Quat::axisAngle({1, 0, 0}, -0.35f) * Quat::axisAngle({0, 0, 1}, s * 0.30f), in.head.p + q.rotate({s * 0.20f, -0.40f, -0.38f})};
+            if (v.scene == "talkbare") {   // (the owner's hand round the controller, opened a little: as --barehands)
+                in.hand[h].bare = true;
+                a.bare[h] = true;
+                Pose J[livehand::kJoints];
+                for (int j = 0; j < livehand::kJoints; ++j) J[j] = refJoint(h, j);
+                openHand(J, 0.3f);
+                std::memcpy(a.liveJoint[h], J, sizeof J);
+                a.liveOk[h] = true;
+                a.shotBare = true;
+            }
+        }
+        a.localIn = in;
+        a.viewIn[0] = in;
+        a.viewInValid[0] = true;
+        g.pl[0].in = in;
+        g.pl[0].isBot = false;
+        a.viewHead = in.head;
+        a.shotTalk = true;
+        a.talkIntroDone = false;
+        updateTalkPanel(a);
+        if (!v.custom) {
+            eye = in.head;
+            a.gfx.beginEye(Mat4::viewFromPose(eye), Mat4::projection(-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty), 0.05f, 2000.f), eye.p);
+        }
+        const TalkLead L = talkLead(a);
+        LOGI("talk picture: \"%s%s%s\", the panel %s", L.before.c_str(), L.button.c_str(), L.after.c_str(), a.talkPanelUp ? "up" : "not up");
     }
     if (v.scene == "tuning") {   // the developer tuning tool: you in front of its mirror, hands up, the panel beside
         a.devMode = true;
@@ -19516,8 +20959,9 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             a.optAdvanced = false; a.optExperimental = v.menu == "simplecorners" || v.menu == "simpleblitz";
             a.optExpRoom = v.menu == "simpleblitz" ? ROOM_BLITZ : ROOM_CORNERS;
             if (v.menu == "simpleblitz") { a.optShields = false; a.optKnuckle = 1; }
-            if (v.menu == "simpleown") { a.optWallsLively = true; a.optThrowPower = 1; }   // (none of the presets: your own)
+            if (v.menu == "simpleown") { a.optWallGrip = false; a.optThrowPower = 2; }   // (none of the presets: your own)
             if (v.menu == "simplecorners") a.optTeams = TEAMS_2V2;
+            if (v.menu == "simplerounds") a.optAdvanced = true;   // (ROUNDS, all else standard: ALL STANDARD still lit, for the TIMER)
             if (v.menu == "roomsaves") {
                 a.roomSavesPage = true;
                 Tunables t;
@@ -19526,6 +20970,44 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 a.roomSaves[0][0] = saveOfRules(s1);
                 Tunables s3 = t; s3.shields = false; s3.wallsLively = true; s3.basicMatchTime = 300;
                 a.roomSaves[0][2] = saveOfRules(s3);
+            }
+        }
+        // SEND MY SETTINGS (0.3.30): MY SAVES with SEND, one person here (roomsavessend) or three and whom (sendpick); a
+        // guest's page (sendpage); the page that asks (sendoffer: made-up numbers, two out of range, kept as a slot is read)
+        if (v.menu == "roomsavessend" || v.menu == "sendpick" || v.menu == "sendpage" || v.menu == "sendoffer") {
+            const char* nm[3] = {"SPARKY", "QUEST7", "ZAP_ZAP"};
+            for (int i = 0; i < (v.menu == "roomsavessend" ? 1 : 3); ++i) {
+                Net::Person p; p.id = 0x1001u + i; p.role = i ? Net::VOICE_WAITING : Net::VOICE_PLAYER;
+                std::snprintf(p.name, sizeof p.name, "%s", nm[i]);
+                a.sendFake.push_back(p);
+            }
+            optionsFrom(a, a.game.tun);
+            a.optAdvanced = false; a.optExperimental = false;
+            Tunables t;
+            optionsInto(a, t);
+            Tunables s1 = t; s1.advanced = true; s1.throwPower = 2;
+            a.roomSaves[0][0] = saveOfRules(s1);
+            Tunables s3 = t; s3.shields = false; s3.wallsLively = true; s3.basicMatchTime = 300;
+            a.roomSaves[0][2] = saveOfRules(s3);
+            if (v.menu == "sendpage") a.sendOpen = true;
+            else if (v.menu == "sendoffer") {
+                Tunables s = t;
+                s.advanced = true; s.knuckleMode = 1; s.wallsClassic = true; s.curveAssist = true; s.throwPower = 3; s.knuckleReturns = 3;
+                s.ballGrowth = 1; s.aimAssist = 1;
+                std::vector<int> sent = saveOfRules(s);
+                sent[4] = 5000;   // (a round of 83 minutes: kept as 60, settings.cfg's most)
+                sent[9] = 7;      // (STRIKES 7: kept as FASTER, the most there is)
+                a.offer.from = 0x1001u;
+                std::snprintf(a.offer.name, sizeof a.offer.name, "SPARKY");
+                a.offer.room = 0;
+                a.offer.fields = sentSlot(0, sent);
+                a.offerHave = a.offerOpen = true;
+                std::string kept;
+                for (int x : a.offer.fields) kept += " " + std::to_string(x);
+                LOGI("settings: the picture's offer kept as%s", kept.c_str());
+            } else {
+                a.rulesOpen = true; a.rulesForHost = false; a.rulesStep = 1; a.customSetup = true; a.roomSavesPage = true;
+                if (v.menu == "sendpick") a.sendPick = 0;
             }
         }
         a.titleOpen = v.menu == "title" || v.menu == "titlebests";
@@ -19818,8 +21300,9 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             c.known = true; c.matches = 24; c.wins = 15; c.throws = 410; c.onTarget = 262; c.hits = 120; c.blocks = 88;
             c.faced = 160; c.catches = 31; c.returnHits = 14; c.topSpeed = 24.8f;
         }
-        if (v.menu == "effort" || v.menu == "efforttoday" || v.menu == "effortempty") {   // MY STATS > EFFORT, made up: an
-            a.statsOpen = true; a.effortView = true; a.effortSpan = v.menu == "efforttoday" ? 1 : 0;   // 8-minute match
+        if (v.menu == "effort" || v.menu == "efforttoday" || v.menu == "effortempty" || v.menu == "effortlevels") {   // MY
+            a.statsOpen = true; a.effortView = true;   // STATS > EFFORT, made up: an 8-minute match (effortlevels: BY LEVEL)
+            a.effortSpan = v.menu == "efforttoday" ? 1 : v.menu == "effortlevels" ? 3 : 0;
             a.effort.clearAll();                                                                       // (effortempty:
             if (v.menu != "effortempty") {                                                             //  nothing yet)
                 effort::Totals& s = a.effort.last;
@@ -19835,6 +21318,14 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 a.effort.today.add(s);
                 a.effort.today.matches = 3;
                 a.effort.all = a.effort.today;
+                a.effort.lastLevel = 1;
+                a.effort.level[1] = a.effort.today;   // (BY LEVEL: STANDARD the three; LESSER a lighter hour; HARDER one)
+                effort::Totals& ls = a.effort.level[0];
+                ls = s; ls.seconds = 3700; ls.kgHours = M * 3700.0 / 3600.0; ls.kcal = ls.kgHours * 3.6;
+                ls.activeKcal = ls.kcal - ls.kgHours; ls.throws = 520; ls.armWork = 31000; ls.fastestHand = 10.4f; ls.matches = 7;
+                effort::Totals& hs = a.effort.level[2];
+                hs = s; hs.kcal = hs.kgHours * 5.3; hs.activeKcal = hs.kcal - hs.kgHours; hs.throws = 47; hs.armWork = 4900;
+                hs.fastestHand = 12.6f;
             }
         }
         if (v.menu == "bug") { a.bugOpen = true; a.bugCat = 1; a.bugNote = "BALL WENT THROUGH THE WALL"; }
@@ -19963,7 +21454,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
     std::vector<uint8_t> px((size_t)W * H * 4);
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     const GLenum err = glGetError();
-    LOGI("selftest: %llu triangles drawn", (unsigned long long)a.gfx.trisDrawn);   // (what the picture cost)
+    LOGI("selftest: %llu triangles drawn, %llu of them lean", (unsigned long long)a.gfx.trisDrawn, (unsigned long long)a.gfx.leanDrawn);   // (what the picture cost)
     FILE* f = fopen(out, "wb");
     if (!f) return 3;
     fprintf(f, "P6\n%d %d\n255\n", W, H);
@@ -21693,6 +23184,7 @@ static void desktopFrame(App& a) {
     frameSize(fr, W, H);   // (the frame in sRGB textures, blitted to the window like the headset mirror)
     graphicsGuard(a, t, 0.f);   // (GRAPHICS: the PC spectator's)
     a.gfx.setGrade(useGrade(a)); a.gfx.setGradeK(g_fx.gradeExp, g_fx.gradeSat);
+    floorBakePrep(a);   // (THE FLOOR IN ONE PASS)
     msBind(fr.ms, fr.fbo, fr.col, W, H, useSamples(a));   // (SMOOTH EDGES: its own buffers bound, or the frame's)
     a.dResolved = false;
     desktopRender(a, eye, W, H, dt);
@@ -22030,6 +23522,15 @@ static int releaseCheck(App& a) {
         bool onTime = o[96].trigger == 0.f;
         for (int k = 0; k < 180; ++k) onTime = onTime && length(o[k].grip.p - swingAt(k)) < 1e-4f;
         report("a 16 m/s throw over two dropped frames (never held, let go on time)", onTime);
+        // (the game moving you, a court change at frame 90: turned round and 10.8 m on, the reading with it; never held)
+        const Pose hadT = a.trackToWorld;
+        const Pose moveT{Quat::axisAngle({0, 1, 0}, kPi), Vec3{10.f, 0, -4.f}};
+        auto movedAt = [&](int k) { return k < 90 ? P : moveT.transform(P); };
+        run([&](int k) { a.trackToWorld = k < 90 ? Pose{} : moveT; HandInput h = still(0.72f); h.grip.p = movedAt(k); return h; }, -100, o);
+        bool carried = true;
+        for (int k = 0; k < 180; ++k) carried = carried && length(o[k].grip.p - movedAt(k)) < 1e-4f;
+        report("the game moving you to another court (never held)", carried);
+        a.trackToWorld = hadT;
         a.steady[0] = a.steady[1] = App::Steady{};
         a.inputSwitchAt = -10;
     }
@@ -22374,6 +23875,10 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--handstouch") && i + 1 < argc) view.handsTouch = atoi(argv[++i]);   // (HANDS APART)
         else if (!strcmp(argv[i], "--touchgap") && i + 1 < argc) view.touchGap = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--noapart")) view.noApart = true;
+        else if (!strcmp(argv[i], "--norest")) view.noRest = true;   // (AT REST off)
+        else if (!strcmp(argv[i], "--nobend")) view.noBend = true;   // (THE WRIST BENDS off)
+        else if (!strcmp(argv[i], "--wristturn") && i + 1 < argc) view.wristTurn = (float)atof(argv[++i]);   // (THE WRIST BENDS)
+        else if (!strcmp(argv[i], "--untracked") && i + 1 < argc) view.untracked = atoi(argv[++i]);   // (AT REST)
         else if (!strcmp(argv[i], "--noelbow")) view.noElbow = true;
         else if (!strcmp(argv[i], "--elbowhang") && i + 1 < argc) view.elbowHang = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--rig") && i + 1 < argc) view.rig = argv[++i];

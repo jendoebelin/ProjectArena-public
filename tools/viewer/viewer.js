@@ -1112,7 +1112,7 @@ function partsOf(look) {
     if (has(model)) out.push(Object.assign({ model, at, field: fieldName }, extra));
   };
   // (0.3.27: the QIPAO and the POODLE SKIRT under a COUNTRY KIT of MY OUTFIT: their country versions, in the flag's colours;
-  // 0.3.28: the HOPLITE CUIRASS and CLOAK too, the bronze in the flag's main colour; the TUXEDO with the HOPLITE SKIRT: its
+  // 0.3.28: the HOPLITE CUIRASS and CLOAK too, the bronze in the flag's main colour; the TUXEDO with the HOPLITE PTERUGES: its
   // jacket to the waist, av_top_17s: avatar.h coatWithoutSkirt)
   const nation = !!nationOf(look);
   const kitted = nation && (look.suit === 19 || look.suit === 20 || look.suit === 23 || look.suit === 24);
@@ -1122,7 +1122,7 @@ function partsOf(look) {
   if (look.suit === 18 || look.suit === 19 || look.suit === 20) {}   // (the DRESS, QIPAO, POODLE SKIRT: their skirts in the LOWER BODY's place)
   // (VECTOR and NIGHTFORGE: their own shorts; the TUXEDO, 0.3.27: its own lower bodies, kept inside its coat: avatar.h ownLower)
   else if (look.lower >= 1 && ((look.lower <= 4 && (look.suit === 14 || look.suit === 15)) || (look.lower <= 6 && look.suit === 17))) add(`av_sbottom_${look.suit}_${look.lower}_${b}`, 'skin', 'LOWER BODY');
-  else if (look.lower) add(nation && look.lower === 7 ? `av_bottom_7c_${b}` : `av_bottom_${look.lower}_${b}`, 'skin', 'LOWER BODY');   // (the HOPLITE SKIRT with a country: the flag's colour)
+  else if (look.lower) add(nation && look.lower === 7 ? `av_bottom_7c_${b}` : `av_bottom_${look.lower}_${b}`, 'skin', 'LOWER BODY');   // (the HOPLITE PTERUGES with a country: the flag's colour)
   else add(`av_wfade_${b}`, 'skin', 'LOWER BODY');
   // SCARAB (HEADGEAR 11, 0.3.28) is a whole machine head: no hair, beard, face shield or mask under it (avatar.h machineHead);
   // its antennae swing as hair does. The HOPLITE HELM (12): its horsehair crest swings; with a country its shell and crest

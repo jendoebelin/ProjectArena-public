@@ -11,9 +11,12 @@ namespace icons {
 
 enum Icon : uint8_t {
     None, Rec, Bot, Replay, Save, Folder, Trophy, Stop, Back, Headset, Wide, Tall, Camera, Rewind, Play, Pause,
-    Speed, Star, Trash, Film, Prev, Next, Ball, Count
+    Speed, Star, Trash, Film, Prev, Next, Ball,
+    // (THE EFFORT CARD, 0.3.30: the owner, 2026-12-12, "images for Knuckle Guards or No Knuckle Guards, Shields or No
+    // Shields, Timer or Rounds", and the three effort levels as one, two and three bars)
+    Guard, NoGuard, Shield, NoShield, Timer, Rounds, Effort1, Effort2, Effort3, Count
 };
-constexpr int kCell = 64, kCols = 8, kRows = 4, kW = kCell * kCols, kH = kCell * kRows;
+constexpr int kCell = 64, kCols = 8, kRows = 5, kW = kCell * kCols, kH = kCell * kRows;
 
 // the icon's cell as the renderer's uv rectangle takes it: scale u, scale v, offset u, offset v (row 0 the top)
 inline void uv(int icon, float out[4]) {
@@ -128,6 +131,51 @@ inline bool inside(int icon, float x, float y) {
     case Next: return seg(x, y, -0.3f, 0.62f, 0.3f, 0, 0.14f) || seg(x, y, 0.3f, 0, -0.3f, -0.62f, 0.14f);
     case Ball:   // (a match's step - a ball, its seams)
         return circle(x, y, 0, 0, 0.78f) && !ring(x, y, -1.12f, 0, 0.78f, 0.12f) && !ring(x, y, 1.12f, 0, 0.78f, 0.12f);
+    case Guard: case NoGuard: {   // (KNUCKLE GUARDS - a fist from the front, a plate over its knuckles; NO KNUCKLE GUARDS - the bare fist)
+        // (the fist: four fingers curled, their knuckles a row of bumps on top, the thumb across them, the wrist below)
+        const bool fingers = rbox(x, y, 0, 0.2f, 0.62f, 0.34f, 0.12f) || circle(x, y, -0.465f, 0.52f, 0.155f) ||
+                             circle(x, y, -0.155f, 0.56f, 0.155f) || circle(x, y, 0.155f, 0.56f, 0.155f) || circle(x, y, 0.465f, 0.52f, 0.155f);
+        const bool gaps = (box(x, y, -0.31f, 0.36f, 0.025f, 0.34f) || box(x, y, 0, 0.38f, 0.025f, 0.34f) || box(x, y, 0.31f, 0.36f, 0.025f, 0.34f));
+        const bool thumb = rbox(x, y, -0.12f, -0.2f, 0.5f, 0.13f, 0.11f);
+        const bool palm = rbox(x, y, 0, -0.22f, 0.62f, 0.3f, 0.16f);
+        const bool wrist = box(x, y, 0.04f, -0.7f, 0.38f, 0.2f);
+        const bool thumbLine = seg(x, y, -0.62f, -0.06f, 0.38f, -0.06f, 0.03f) || seg(x, y, 0.38f, -0.06f, 0.38f, -0.34f, 0.03f);
+        bool hand = ((fingers && !gaps) || palm || wrist) && !(thumbLine && !thumb) && !box(x, y, 0.04f, -0.5f, 0.38f, 0.025f);
+        if (icon == NoGuard) return hand;
+        // (the plate: across the knuckles, proud of the fist, a gap round it so it reads as a part of its own)
+        const bool plate = rbox(x, y, 0, 0.6f, 0.84f, 0.17f, 0.1f);
+        const bool around = rbox(x, y, 0, 0.6f, 0.92f, 0.25f, 0.13f);
+        const bool ridge = box(x, y, 0, 0.6f, 0.66f, 0.025f);
+        return (plate && !ridge) || (hand && !around);
+    }
+    case Shield: case NoShield: {   // (SHIELDS - a shield; NO SHIELDS - its outline, struck through)
+        auto inShield = [&](float px, float py, float k) {   // (a heater shield, k its size: flat top, the sides curving to a point)
+            px /= k; py /= k;
+            if (py > 0.78f || py < -0.9f) return false;
+            if (py >= 0.05f) return std::fabs(px) <= 0.72f;
+            const float t = (0.05f - py) / 0.95f;
+            return std::fabs(px) <= 0.72f * std::sqrt(std::max(0.f, 1.f - t * t));
+        };
+        if (icon == Shield) return inShield(x, y, 1.f) && !(inShield(x, y, 0.8f) && !inShield(x, y, 0.62f));
+        const bool outline = inShield(x, y, 1.f) && !inShield(x, y, 0.84f);
+        const bool slash = seg(x, y, -0.86f, -0.86f, 0.86f, 0.86f, 0.1f);
+        return (outline && !seg(x, y, -0.86f, -0.86f, 0.86f, 0.86f, 0.2f)) || slash;
+    }
+    case Timer: {   // (TIMER - a stopwatch: its face, the hand at two minutes to go, the button on top)
+        const bool face = ring(x, y, 0, -0.1f, 0.74f, 0.14f);
+        const bool hand = seg(x, y, 0, -0.1f, 0, 0.38f, 0.08f) || seg(x, y, 0, -0.1f, 0.3f, -0.26f, 0.08f);
+        return face || hand || box(x, y, 0, 0.76f, 0.2f, 0.07f) || box(x, y, 0, 0.66f, 0.07f, 0.06f) || circle(x, y, 0, -0.1f, 0.1f);
+    }
+    case Rounds:   // (ROUNDS - three rounds' marks: two won, one to play)
+        return circle(x, y, -0.58f, 0, 0.26f) || circle(x, y, 0, 0, 0.26f) || ring(x, y, 0.58f, 0, 0.26f, 0.08f);
+    case Effort1: case Effort2: case Effort3: {   // (LESSER, STANDARD, HARDER - one, two, three bars lit, rising)
+        const int lit = icon - Effort1 + 1;
+        for (int k = 0; k < 3; ++k) {
+            const float cx = -0.56f + 0.56f * (float)k, top = -0.25f + 0.5f * (float)k, cy = (top - 0.8f) * 0.5f, hh = (top + 0.8f) * 0.5f;
+            if (k < lit ? box(x, y, cx, cy, 0.18f, hh) : frame(x, y, cx, cy, 0.18f, hh, 0.07f)) return true;
+        }
+        return false;
+    }
     default: return false;
     }
 }

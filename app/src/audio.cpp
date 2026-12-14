@@ -140,21 +140,21 @@ void Audio::mix(float* out, int frames) {
         const float tau = want < self->duck_ ? kDuckAttack : kDuckRelease;
         self->duck_ += (want - self->duck_) * (1.f - std::exp(-secs / tau));
     }
+    // THE BALL'S WEIGHT, HEARD (0.3.30, sound_shape.h): each clip through mixVoice, a voice without a shape sample for
+    // sample as before; the shaped ones' echo sends gathered apart, then the arena echo into the game's sounds (idle,
+    // nothing added, unless something was sent in the last 2 s)
+    if (self->echoIn_.size() < size_t(frames) * 2) self->echoIn_.resize(size_t(frames) * 2);
+    float* const ein = self->echoIn_.data();
+    std::memset(ein, 0, frames * 2 * sizeof(float));
+    bool fed = false;
     for (auto& v : self->voices_) {
         const float dk = v.duck ? self->duck_ : 1.f;
-        for (int32_t f = 0; f < frames; ++f) {
-            size_t frameCount = v.clip->samples.size() / v.clip->channels;
-            if (v.pos >= frameCount) { if (v.loop) v.pos = 0; else break; }
-            float l, r;
-            if (v.clip->channels == 2) { l = v.clip->samples[v.pos * 2]; r = v.clip->samples[v.pos * 2 + 1]; }
-            else l = r = v.clip->samples[v.pos];
-            sfx[f * 2] += l * v.gainL * dk;
-            sfx[f * 2 + 1] += r * v.gainR * dk;
-            ++v.pos;
-        }
+        fed |= mixVoice(v.clip->samples.data(), v.clip->samples.size() / v.clip->channels, v.clip->channels, v.loop, v.pos, v.sh,
+                        v.gainL, v.gainR, dk, sfx, ein, frames);
     }
     self->voices_.erase(std::remove_if(self->voices_.begin(), self->voices_.end(), [](const Voice& v) {
         return !v.loop && v.pos >= v.clip->samples.size() / v.clip->channels; }), self->voices_.end());
+    self->echo_.run(ein, sfx, frames, fed);
     {   // BALL IN FLIGHT (0.3.24): the balls coming at you, as the game last set them (not under voices: you need it)
         const float lvl = self->flightLevel_.load();
         for (FlightSynth& f : self->flights_) f.render(sfx, frames, lvl);
@@ -222,6 +222,8 @@ void Audio::loadEvents() {
 bool Audio::init() {
     warm_.set(kWarmHz, kWarmDb);   // (WARMER: the game's sounds, sound_levels.h; set before the output starts mixing)
     sfx_.resize(8192 * 2);
+    echoIn_.resize(8192 * 2);
+    echo_.prepare();   // (THE ARENA ECHO's buffers, before the output starts)
     loadEvents();
 #ifdef __ANDROID__
     AAudioStreamBuilder* b = nullptr;
@@ -289,7 +291,7 @@ void Audio::pause() { paused_ = true; }
 void Audio::resume() { paused_ = false; }
 #endif
 
-void Audio::play(const std::string& name, float gain, float pan, bool loop, bool duck) {
+void Audio::play(const std::string& name, float gain, float pan, bool loop, bool duck, const SoundShape& shape) {
     const Clip* c = get(name);
     if (!c || !outOn_) return;
     float l = gain * std::sqrt(0.5f * (1 - pan)), r = gain * std::sqrt(0.5f * (1 + pan));
@@ -298,7 +300,22 @@ void Audio::play(const std::string& name, float gain, float pan, bool loop, bool
         auto it = std::find_if(voices_.begin(), voices_.end(), [](const Voice& v) { return !v.loop; });
         voices_.erase(it != voices_.end() ? it : voices_.begin());
     }
-    voices_.push_back({c, 0, l, r, loop, duck});
+    voices_.push_back({c, 0, l, r, loop, duck, voiceShape(shape)});
+}
+
+// THE SWELL (0.3.30): made once for each of nine depths, kept as a clip of its own, played as a ball's sound
+void Audio::playSwell(float depth, float gain, float pan, float echo) {
+    const int step = (int)std::lround(std::max(0.f, std::min(1.f, depth)) * 8.f);
+    const std::string name = "~swell" + std::to_string(step);
+    if (!clips_.count(name)) {
+        Clip c;
+        makeSwell(step / 8.f, c.samples);
+        c.channels = 1;
+        clips_[name] = std::move(c);
+    }
+    SoundShape sh;
+    sh.echo = echo;
+    play(name, gain, pan, false, false, sh);
 }
 
 void Audio::setLoop(const std::string& name, float gain, bool duck) {
@@ -343,19 +360,19 @@ void Audio::setOverride(const std::string& key, const std::string& clip) {
     else override_[key] = clip;
 }
 
-bool Audio::cue(const std::string& key, float gain, float pan) {
+bool Audio::cue(const std::string& key, float gain, float pan, const SoundShape& shape) {
     const std::string* c = clipFor(key);
     if (!c) return false;
-    play(*c, gain, pan);
+    play(*c, gain, pan, false, false, shape);
     return true;
 }
 
-void Audio::onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right, bool watching) {
+void Audio::onEvent(const GameEvent& e, const Vec3& listener, bool ours, const Vec3& right, bool watching, const SoundShape& shape) {
     std::string clip;
     float gain = 0, pan = 0;
     if (!eventSound(e, listener, ours, right, watching, clip, gain, pan)) return;
     const bool duck = e.type == EventType::RoundEnd || e.type == EventType::MatchEnd;   // (the crowd's roar: under voices)
-    play(clip, gain, pan, false, duck);
+    play(clip, gain, pan, false, duck, shape);
 }
 
 bool Audio::samples(const std::string& clip, std::vector<float>& out, int& channels) {

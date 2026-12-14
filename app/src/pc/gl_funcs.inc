@@ -8,11 +8,14 @@
     X(glBindRenderbuffer, PFNGLBINDRENDERBUFFERPROC) \
     X(glBindTexture, PFNGLBINDTEXTUREPROC) \
     X(glBindVertexArray, PFNGLBINDVERTEXARRAYPROC) \
+    X(glBlendColor, PFNGLBLENDCOLORPROC) \
     X(glBlendFunc, PFNGLBLENDFUNCPROC) \
     X(glBlendFuncSeparate, PFNGLBLENDFUNCSEPARATEPROC) \
+    X(glColorMask, PFNGLCOLORMASKPROC) \
     X(glBlitFramebuffer, PFNGLBLITFRAMEBUFFERPROC) \
     X(glBufferData, PFNGLBUFFERDATAPROC) \
     X(glBufferSubData, PFNGLBUFFERSUBDATAPROC) \
+    X(glCheckFramebufferStatus, PFNGLCHECKFRAMEBUFFERSTATUSPROC) \
     X(glClear, PFNGLCLEARPROC) \
     X(glClearColor, PFNGLCLEARCOLORPROC) \
     X(glCompileShader, PFNGLCOMPILESHADERPROC) \
@@ -46,6 +49,9 @@
     X(glGetShaderiv, PFNGLGETSHADERIVPROC) \
     X(glGetString, PFNGLGETSTRINGPROC) \
     X(glGetUniformLocation, PFNGLGETUNIFORMLOCATIONPROC) \
+    X(glGetUniformiv, PFNGLGETUNIFORMIVPROC) \
+    X(glGetUniformfv, PFNGLGETUNIFORMFVPROC) \
+    X(glDeleteProgram, PFNGLDELETEPROGRAMPROC) \
     X(glLinkProgram, PFNGLLINKPROGRAMPROC) \
     X(glMapBufferRange, PFNGLMAPBUFFERRANGEPROC) \
     X(glUnmapBuffer, PFNGLUNMAPBUFFERPROC) \
@@ -71,6 +77,8 @@
     X(glViewport, PFNGLVIEWPORTPROC) \
     X(glGetError, PFNGLGETERRORPROC) \
     X(glGetIntegerv, PFNGLGETINTEGERVPROC) \
+    X(glGetBooleanv, PFNGLGETBOOLEANVPROC) \
+    X(glGetFloatv, PFNGLGETFLOATVPROC) \
     X(glReadPixels, PFNGLREADPIXELSPROC) \
     X(glFinish, PFNGLFINISHPROC) \
     X(glGenSamplers, PFNGLGENSAMPLERSPROC) \

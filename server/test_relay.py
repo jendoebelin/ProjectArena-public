@@ -67,7 +67,10 @@ async def run():
         joins = [m for m in logged if m.startswith('join')]
         check(any('WATCHER' in m and ' 0.3.11 v7' in m for m in joins), 'the log names a game\'s own version')
         check(any('HOST' in m and 'pre-0.3.11 v7' in m for m in joins), 'older games log as pre-0.3.11')
-        check(R.app_version(bytes(17) + bytes([9]) + b'0.3<x>.1;') == '0.3.1', 'the version keeps digits and dots')
+        check(R.app_version(bytes(17) + bytes([9]) + b'0.3<x>.1;') == '0.3', 'the version keeps its leading digits and dots')
+        check(R.app_version(bytes(17) + bytes([12]) + b'0.3.30-pico2') == '0.3.30' and
+              R.version_tuple(R.app_version(bytes(17) + bytes([8]) + b'0.3.30b2')) < R.STANDARD_FROM,
+              'a suffix never makes a version later (0.3.30-pico2 is 0.3.30)')
         check(R.app_version(bytes(17) + bytes([200]) + b'1' * 40) == '1' * 15, 'the version is capped at 15')
         a.send(R.BROADCAST, game_packet(b'beacon'))
         rb, rc = b.recv(), c.recv()

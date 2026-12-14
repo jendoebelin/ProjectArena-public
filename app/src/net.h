@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include "game.h"
+#include "send_settings.h"
 #include "view_smooth.h"
 
 struct LanGame {
@@ -151,8 +152,10 @@ public:
     bool sendSoundVote(const std::string& file, int vote);   // SOUND STUDIO: -1, 0 (taken back), 1; sent once online
     bool pendingSoundVote(const std::string& file, int& vote) const;   // ... one still waiting to be sent
     // host, online, two people in the tank; score = points 0, points 1, rounds 0, rounds 1 (the other player confirms)
-    // mode: Tunables::statsMode() (0 standard, 1 HOTDOG, 2 custom): careers keep each mode apart as well (0.3.8)
-    void reportMatch(int winner, const MatchStats st[2], const uint8_t score[4], int mode = 0);
+    // mode: Tunables::statsMode() (0 STANDARD, 1 HOTDOG, 2 custom, 3 LESSER, 4 HARDER): careers keep each mode apart as
+    // well (0.3.8; LESSER and HARDER from THE EFFORT CARD, 0.3.30). modeOld: Tunables::statsModeOld(), the mode as
+    // relays before 0.3.30 read it (0 the old standard, now LESSER; 1 HOTDOG; 2 anything else, STANDARD included)
+    void reportMatch(int winner, const MatchStats st[2], const uint8_t score[4], int mode = 0, int modeOld = 2);
     void confirmMatch(int winner, const uint8_t score[4]);   // a tank player who is not the host: what it saw
     void requestMyStats();            // our own career: the answer is statsFor(kMyStats) (slot 0)
     void deleteMyStats();             // erase our statistics on the server
@@ -264,6 +267,8 @@ public:
     void setIdleTimes(double away, double close) { awayAfter_ = away; idleClose_ = close; }
     void deafen(double seconds) { deafUntil_ = now_ + seconds; }   // (tests: our Wi-Fi drops; nothing arrives for a while)
     uint32_t hostSession() const { return mode_ == Mode::Host ? session_ : mode_ == Mode::Client ? peerSession_ : 0; }
+    // a client: a snapshot from the host we follow now has come in (from JOIN or a new host: none yet)
+    bool stateFromHost() const { return mode_ == Mode::Client && lastRecvSeq_ != 0; }
     int kickVotesNeeded() const;      // host: how many votes remove someone now (0 = too few people to vote)
     std::vector<Person> peopleHere() const;
     // MUTED PLAYERS (0.3.23): the community server's code for a person (by session id, as Person.id and a voice
@@ -272,6 +277,17 @@ public:
     // player without a statistics key. askMuteCodes asks the server for the ones not known (each at most every 5 s)
     uint64_t muteCode(uint32_t session) const;
     void askMuteCodes(const std::vector<uint32_t>& sessions);
+    // SEND MY SETTINGS (0.3.30; the owner, 2026-12-12: "a button that sends settings to a friend, so they can have one
+    // of their saved settings slots the same as their friend without setting each individual"; to a player in the same
+    // room, her choice over a share code): MY SAVES' numbers for a room (send_settings.h) to someone in our room, through
+    // its host (MSG_SETTINGS). Only to a game that takes them: it says so in its JOIN and the host lists who does in its
+    // HEIRS; older games say nothing, so they are never offered (and ignore the message). An offer that comes is passed
+    // on once, at most one every 3 s and one every 10 s from the same person; nothing changes on the game that gets it
+    // until its player chooses a slot or NO THANKS (main.cpp)
+    struct SettingsOffer { uint32_t from = 0; char name[17] = {}; int room = 0; std::vector<int> fields; };
+    std::vector<Person> settingsTakers() const;   // the others in our room whose game takes them (names as the room has them)
+    bool sendSettings(uint32_t to, int room, const std::vector<int>& fields);   // false: not to them, or not now
+    bool takeSettings(SettingsOffer& out);        // an offer for us (each taken once)
     std::string hereName() const;     // that room's name (its host's name; empty: none)
     bool peerConnected() const { return peerSeen_ > 0 && (now_ - peerSeen_) < 3.0; }
     Mode mode() const { return mode_; }
@@ -307,6 +323,8 @@ private:
         double clockOff = 0, clockAt = 0, sampleAt = -1;
         bool clockSet = false;
         int ver = 0;                  // their game's version (0.3.20 = 3020; 0: before 0.3.20, which don't say)
+        bool takes = false;           // SEND MY SETTINGS: their game takes them (their JOIN says so; 0.3.30)
+        double settingsAt = -100;     // ... when we last passed on an offer from them (one every 2 s)
     };
     struct Heir { uint32_t id = 0, ip = 0; char name[17] = {}; };
     void sendHeirs(uint32_t first = 0);
@@ -324,6 +342,14 @@ private:
     std::map<uint32_t, uint32_t> addrOf_;     // online: each session's virtual address (from its packets; MUTECODE)
     std::map<uint32_t, uint64_t> muteCodes_;  // MUTECODE's answers, by virtual address
     std::map<uint32_t, double> muteAsked_;    // when each virtual address was last asked
+    // SEND MY SETTINGS: who takes them (client: our host's HEIRS; the host: its members' JOINs), the offer that came for
+    // us (until taken), the limits on offers coming in, and when we last sent one
+    std::vector<uint32_t> takers_;
+    SettingsOffer offerIn_;
+    bool offerFresh_ = false;
+    sendset::Gate offerGate_;
+    double lastOfferSent_ = -100;
+    void offerCame(const sendset::Offer& o);
     void learnAddrs(const RoomInfo& ri);      // addrOf_ from a host's ROOM (its people's virtual addresses, 0.3.24)
     uint8_t heirFlags_ = 0;               // 1 bot fills in, 2 private talk, 4 THE ONE takes turns, 8 THE ONE fixed
     char heirRoom_[17] = {};              // the room's name
@@ -410,6 +436,10 @@ private:
     void countSeq(uint32_t seq) {
         if (lastRecvSeq_ && seq > lastRecvSeq_ + 1) statLost_ += seq - lastRecvSeq_ - 1;
         ++statRecv_; lastRecvSeq_ = seq;
+    }
+    void countSeqOf(uint32_t seq, uint32_t prev) {   // host: a player's input, against that player's last number
+        if (prev && seq > prev + 1) statLost_ += seq - prev - 1;
+        ++statRecv_;
     }
     uint32_t session_ = 0;
     std::vector<Member> members_;         // host

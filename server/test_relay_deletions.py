@@ -105,6 +105,21 @@ def main():
         st.db.close()
         check(rows(path, bob) == (1, 1, 1, 1), 'and the player it named keeps their statistics')
 
+        # a backup from before 0.3.30 (THE EFFORT CARD's move not made in it) restored: at the start its standard rows
+        # become LESSER's and the deletion is applied again as well
+        db = sqlite3.connect(path + '.backup')
+        db.execute('DROP TABLE meta')
+        db.commit()
+        db.close()
+        shutil.copy(path + '.backup', path)
+        lines.clear()
+        st = open_stats(path, lines)
+        lesser = st.db.execute('SELECT mode FROM player_modes WHERE key = ?', (bob,)).fetchall()
+        st.db.close()
+        check(rows(path, alice) == (0, 0, 0, 0) and rows(path, bob) == (1, 1, 1, 1) and lesser == [(R.MODE_LESSER,)] and
+              any('THE EFFORT CARD: 2 players' in l for l in lines) and any('1 deletions applied again' in l for l in lines),
+              'a restored copy from before 0.3.30: its standard rows moved to LESSER, the deletion applied again')
+
         os.remove(path + '.deletions')
         lines.clear()
         st = open_stats(path, lines)

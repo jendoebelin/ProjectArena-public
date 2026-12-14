@@ -71,7 +71,8 @@ went against the player it was thrown at and how open the hand was; and, when PO
 - MY STATS → EFFORT estimates what your body did while you played.
 - It's worked out on your device from how the headset and controllers move and the height it reads. It never asks
   your weight.
-- Only the totals are kept: last match, today and all time.
+- Only the totals are kept: last match, today and all time, and from version 0.3.30 all time by the effort level
+  each match was played at.
 - They're never sent: not to our server, not in replays, clips or score cards, not in a bug report.
 - They're estimates, not medical measurements. ERASE MY EFFORT clears them.
 
@@ -159,14 +160,19 @@ When you play online or on your local network, other players in the same arena r
 - your player name and avatar look;
 - your head and hand positions;
 - game events;
+- from version 0.3.30, only when you press SEND (MY SAVES, or SEND MY SETTINGS in a room): the match settings you
+  chose, sent through the room's host to the other players in your room (never to spectators). Each of them decides
+  whether to save them in one of their own MY SAVES slots; nothing is kept unless they do. The community server only
+  passes them on and keeps nothing of them.
 
 They can also hear your **voice** while you talk, if voice chat is on and you are in a room with them:
 - push-to-talk is the default;
 - open mic is optional;
 - you can mute spectators, other players or everyone.
 
-Voice is streamed live and is **never recorded or stored** by the game or by the community server. The game asks
-for microphone permission the first time you enter a room; you can refuse it and still play.
+Voice is streamed live and is **never recorded or stored** by the game or by the community server. The headset asks
+for microphone permission the first time you press TALK in a room (from version 0.3.30 a panel shows TALK's button the
+first time you are in a room with someone; NO THANKS puts it away); you can refuse it and still play.
 
 ## Player statistics (online matches against another player)
 
@@ -174,7 +180,8 @@ When you play an online match against another person (never the practice bot), t
 statistics: matches, wins, throws and throws on target, hits, blocks and balls faced, catches, your top throw speed,
 the player name you used, and when you were first and last seen. From version 0.3.8 the same numbers are also kept
 for each kind of match (standard rules, HOTDOG matches without shields, and other custom match options), next to the
-overall total.
+overall total. From version 0.3.30 the kinds include THE EFFORT CARD's levels: LESSER (the standard rules as they were
+up to 0.3.29, so the standard matches kept before then count as LESSER), STANDARD and HARDER.
 From version 0.3.9 the server also keeps how many of your hits came from balls you blocked or punched back (FROM
 RETURNS); those no longer count toward your throw accuracy.
 - They are kept under your game's private player key. The server stores only a scrambled form of that key (a salted

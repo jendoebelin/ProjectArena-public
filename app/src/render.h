@@ -35,6 +35,7 @@ struct Model {
     std::vector<Material> mats;
     Vec3 bmin, bmax;
     std::vector<Vec3> secMin, secMax;   // each section's bounds (model space; the court's foul lines are found by them)
+    std::vector<Section> sideSections;   // the floor's: each section's upright faces (THE FLOOR IN ONE PASS; loadModel)
     bool skinned = false;   // v3 model: per-vertex bone indices / weights (avatar bodies)
     // FAR AWAY (0.3.22; <model>.lod, tools/make_lods.cpp): the same vertices, about a quarter of the triangles, each
     // section's own; DrawParams::distant draws them. lodType: GL_UNSIGNED_SHORT or GL_UNSIGNED_INT; 0: none
@@ -106,6 +107,9 @@ struct DrawParams {
     GLuint shapeTex = 0;
     float shapeMin[3] = {0, 0, 0}, shapeInv[3] = {0, 0, 0};
     float blink = 0.f;   // BLINKING (0.3.28): how far the eyelids are closed, 0 open .. 1 shut (main.cpp blinkAt)
+    // THE FLOOR IN ONE PASS (0.3.30; lean only, lightmap sections: main.cpp floorBakeReady): 2 the floor being baked
+    // (Renderer::floorBakeBegin), 1 the floor drawn from its bake (in the blended pass, over what is there, no depth written)
+    int floorBake = 0;
 };
 
 class Renderer {
@@ -115,6 +119,13 @@ public:
     // own code, which makes its own DrawParams); 0 0 after
     float reflFadeAll[2] = {0, 0};
     // a BUILD's grid (<name>.grd, tools/bake_build_shapes.py) as a 3D texture; its box's corner and 1 / size; 0 if missing
+    GLuint makeEnvCube();   // (the stadium's reflection: kFS's arenaEnvRough as a cube, render.cpp)
+    // THE FLOOR IN ONE PASS (0.3.30, the PICO 4 at 72 with the look kept): the court's floor as its layers came out through
+    // the blending, seen from straight above, made into a texture: floorBakeBegin, the floor drawn (DrawParams::floorBake
+    // 2, its own blending), floorBakeEnd. box: x0 x1 z0 z1, the texture's edges. Lean programs only. false: can't
+    bool floorBakeBegin(int w, int h, const float box[4]);
+    void floorBakeEnd();
+    GLuint floorBakeTexture() const { return floorBake_.tex; }
     GLuint loadShapeGrid(const char* name, float mn[3], float inv[3]);
     bool init();
     bool hasArenaReflection() const { return arenaCube_ != 0; }
@@ -160,6 +171,12 @@ public:
     void drawSprite(const Vec3& c, float size, const float rgba[4], const Vec3& viewer, int tex = 0, float roll = 0.f);
     // flat sprite lying in the plane with normal `n` (e.g. a glow on the floor)
     void drawSpriteFlat(const Vec3& c, float size, const float rgba[4], const Vec3& n, int tex = 0);
+    // a row of n flat sprites' soft blobs (size across, `spacing` apart along the pose's x, blob i weighted w[i], the first
+    // at -x; flipX: at +x) drawn as one additive quad: their sum made once into a texture of its own (`slot`, 0..3; made
+    // again if the row changes). The same light as the n sprites, one layer of blending where they were up to three
+    // (THE TEAM ACCENTS, 2026-12-12: 96 sprites a frame, 8 rows now; the PICO 4's blending is dear)
+    void drawGlowRow(int slot, const Pose& pose, bool flipX, int n, float size, float spacing, const float* w,
+                     const float rgba[4]);
     // a soft dark blob lying in the plane with normal `n`, darkening what's under it by up to `alpha` (contact shadows)
     void drawShadowFlat(const Vec3& c, float size, float alpha, const Vec3& n);
     GLuint softTexture(int kind);   // the sprites' soft blob (0) or soft ring (1), for blended marks
@@ -199,6 +216,28 @@ public:
     // to measure: gpu_profile)
     void setCharacterLighting(bool pbr) { charPBR_ = pbr; }
     bool characterLighting() const { return charPBR_; }
+    // AVATAR LIGHT (2026-12-11, the owner's choice for the PICO 4: "Yes, that one"): on, every draw of a player (one with
+    // the team's rim light) goes through a second main program, made from the same shaders with PA_AVLIGHT: the avatars
+    // in 0.3.28's lighting (the 0.3.27 one) and without blinking, nothing else changed; half the main program's cost
+    // per pixel. Made the first time it is asked for. Only for this headset's own picture: the others see their own
+    void setAvatarLight(bool on) { avLight_ = on || avForce_; }   // (avForce_: PA_AVLIGHT_ENV=1, the PC's pictures)
+    bool avatarLight() const { return avLight_; }
+    // AVATAR LIGHT made now and warmed: the next players' draws (a dozen) each drawn once more through it with nothing
+    // written to the picture, so the driver has built all it needs before the guard's step (the owner, 2026-12-12: "this
+    // should be seamless"; Adreno builds a program's code at its first draws)
+    void prepareAvatarLight() { if (!avProg_ && !avTried_) initAvLight(); avWarmLeft_ = avProg_ ? 12 : 0; }
+    // THE LEAN SHADER (2026-12-11, the PICO 4's frame rate: GRAPHICS TEST 382 found every big surface about twice as dear
+    // as in 0.3.26.1, none on its own the cause, as the one shader everything is drawn with has nearly doubled since):
+    // on, a draw with nothing of the avatars' (no skinning, prints, patterns, designs, eyes, lids, rim, shape or tuck)
+    // goes through a second program, the same kVS and kFS with PA_LEAN defined, everything only the avatars use left
+    // out. The same picture (pixel for pixel on the PC); off (the default until a headset shows it helps), as before
+    void setLeanEnvironment(bool on) { leanOn_ = on && leanReady_; }
+    bool leanEnvironment() const { return leanOn_; }
+    void setLeanSplit(bool on) { leanSplit_ = on; }   // (off: 383's one lean program for every kind; GPU PROFILE "lean")
+    void setLeanNoGloss(bool on) { leanNoGloss_ = on; }   // (off: lit draws without gloss in the lit program; GPU PROFILE)
+    void setLeanEnvMath(bool on) { leanEnvMath_ = on; }   // (on: the lightmap's reflection worked out, not looked up; GPU PROFILE)
+    uint64_t leanDrawn = 0;
+    uint64_t avDrawn = 0;     // (draws through AVATAR LIGHT's program: the game sees the first frame drawn with it)   // (of trisDrawn, the triangles drawn through the lean program)
     // a mesh of the game's own making (v: position, normal, uv a vertex; one section, one material: set m.mats[0])
     void buildMesh(Model& m, const std::vector<float>& v, const std::vector<uint32_t>& idx) { buildPrimitive(m, v, idx); }
     // BLOOM: the bright parts of a finished frame (`src`, an sRGB texture w x h) blurred and their light added to
@@ -214,7 +253,7 @@ public:
 
 private:
     GLuint loadTexture(const std::string& rel, bool srgb);
-    GLuint floorHex_ = 0, arenaCube_ = 0;   // arena_reflection.cube and the end zones' hex: the floor's baked reflection
+    GLuint floorHex_ = 0, arenaCube_ = 0, envCube_ = 0;   // arena_reflection.cube and the end zones' hex: the floor's baked reflection
     GLuint prog_ = 0;
     GLuint depthProg_ = 0, alphaProg_ = 0;
     bool sidesOn_ = false, customSides_ = false;
@@ -265,7 +304,59 @@ private:
     // through su*(); matrices, which change from draw to draw, go to GL as they are
     struct UVal { int n = 0; bool isInt = false; float f[4] = {0, 0, 0, 0}; int i = 0; };
     static constexpr int kUCache = 256;
-    UVal ucache_[kUCache];
+    UVal ucacheAll_[2][kUCache];      // (one for each main program: the standard one and AVATAR LIGHT's)
+    UVal* ucache_ = ucacheAll_[0];    // (the bound one's)
+    // AVATAR LIGHT: the second main program, and both programs' uniform places. The members (uTint_ and the rest, and
+    // g_uUVRect) hold the bound program's; useMain() puts the other's in, so draw() and su*() work on either unchanged
+    static constexpr int kMainU = 112;
+    GLint* mainPtr_[kMainU] = {};
+    const char* mainName_[kMainU] = {};
+    GLint mainLoc_[2][kMainU] = {};
+    int mainN_ = 0, mainCur_ = 0;
+    struct GlowRow { GLuint tex = 0; int n = 0; float size = 0, spacing = 0, w[16] = {}, peak = 1.f; };   // (drawGlowRow)
+    GlowRow glowRows_[4];
+    GLuint avProg_ = 0;
+    bool avLight_ = false, avTried_ = false, avForce_ = false, avWarming_ = false;
+    int avWarmLeft_ = 0;
+    unsigned avGen_ = 0;
+    float arenaMaxLod_ = 0.f;   // (the arena cube's last mip: a main program made later needs it)
+    void mainLoc(GLint& l, const char* name);
+    void mainDefaults(GLuint p);
+    bool initAvLight();
+    void useMain(int which);
+    // THE LEAN SHADER: its programs, one for each kind of surface (PA_SH: only that kind's code, so each pixel holds the
+    // registers its own kind needs; SH_TRANSLUCENT shares SH_LIT's), their uniforms' places (the main program's draw()
+    // values copied over: leanSync) and their values as last set
+    bool leanReady_ = false, leanOn_ = false, leanSplit_ = true, leanNoGloss_ = true, leanEnvMath_ = false;
+    enum { LU_MVP, LU_MODEL, LU_SHADER, LU_TINT, LU_EMISSIVE, LU_UV, LU_UVRECT, LU_HASDIFFUSE, LU_HASMASK, LU_VCOLFADE,
+           LU_VCOLTINT, LU_UVOFF, LU_ERODE, LU_SOFTLINE, LU_EYEM, LU_REFL, LU_EYE, LU_SOFTMIN, LU_LIGHTDIR, LU_TEAM0, LU_TEAM1,
+           LU_GRADE, LU_GRADEK, LU_CUTN, LU_CUT, LU_CUTY, LU_ROOF, LU_FLOORBAKE, kLeanU };
+    static constexpr int kLeanVars = 7;
+    struct LeanVar { GLuint prog = 0; GLint loc[kLeanU] = {}; UVal val[kLeanU]; unsigned gen = 0; };
+    LeanVar lean_[kLeanVars + 3];   // (then: no PA_SH, every kind's code, as in 383: setLeanSplit(false); then the lightmap
+                                    //  with its reflection worked out: setLeanEnvMath(true); then THE FLOOR IN ONE PASS's)
+    struct FloorBake {   // (THE FLOOR IN ONE PASS: the texture, and what floorBakeBegin keeps to put back)
+        GLuint tex = 0, fbo = 0;
+        GLenum fmt = 0;
+        int w = 0, h = 0;
+        GLint fboWas[2] = {}, viewport[4] = {}, blendFn[4] = {};
+        GLfloat clearWas[4] = {};
+        bool depthWas = false, blendWas = false, cullWas = false, scissorWas = false, maskWas = true, srgbWas = false;
+        bool gradeWas = false;
+        Mat4 view, proj;
+        Vec3 eye;
+        int cutN = 0;
+        float cut[4][4] = {}, cutY[3] = {}, roof[4] = {};
+    } floorBake_;
+    static int leanVar(uint32_t sh, float gloss) {   // (lit and translucent with no gloss: the last, without its code)
+        static const int k[7] = {0, 1, 2, 3, 0, 4, 5};
+        return (sh == SH_LIT || sh == SH_TRANSLUCENT) && gloss <= 0.f ? kLeanVars - 1 : sh < 7 ? k[sh] : 0;
+    }
+    void leanSync(LeanVar& v, const Mat4& mvp, const Mat4& model);
+    void initLean();
+    unsigned globalsGen_ = 0;   // (beginEye's and setCut's calls; each lean program's gen: the last it has)
+    float softMin_ = 0.f, cut_[4][4] = {}, cutY_[3] = {0, 0, 0}, roof_[4] = {0, 0, 0, 0};
+    int cutN_ = 0;
     void su1i(GLint l, int v);
     void suf(GLint l, int n, const float* v);
     void su1f(GLint l, float a) { suf(l, 1, &a); }

@@ -25,7 +25,7 @@ const char* kSuit[] = {"GRID RUNNER", "ARENA JERSEY", "VANGUARD", "STREET JACKET
                                                               // cloak too; older versions: GRID RUNNER)
 const char* kLower[] = {"NONE", "ATHLETIC SHORTS", "CIRCUIT SHORTS", "BIKE SHORTS",
                         "LONG SHORTS", "TENNIS SKIRT", "KILT",   // 4-6: PR #25 (the skirts sway; older versions: NONE)
-                        "HOPLITE SKIRT"};   // 7: PR #32's strips, 0.3.28 (tools/import_hoplite.py; they sway; older: NONE)
+                        "HOPLITE PTERUGES"};   // 7: PR #32's strips, 0.3.28 (tools/import_hoplite.py; they sway; older: NONE)
 const char* kBody[] = {"MASCULINE", "FEMININE"};
 const char* kGauntlet[] = {"STRIKER", "TITAN", "PHANTOM", "CONTROLLER",
                            "GRAPPLER", "ARC CLAW", "REGALIA"};   // 4-6: the trigger opens them (older versions: STRIKER)
@@ -777,6 +777,37 @@ Pose cuffPose(bool left) {
     return {q, piv + Vec3{s * T.cuffPos.x, T.cuffPos.y, T.cuffPos.z} - q.rotate(piv)};
 }
 
+Quat cuffTurn(const Vec3& straight, const Vec3& fore) {
+    const float ls = length(straight), lf = length(fore);
+    if (!(ls > 1e-6f) || !(lf > 1e-6f)) return Quat{};
+    const Vec3 s = straight / ls, f = fore / lf;
+    const float angle = std::acos(clampf(dot(s, f), -1.f, 1.f));
+    const Vec3 axis = cross(s, f);
+    const float la = length(axis);
+    if (angle < 1e-4f || !(la > 1e-6f)) return Quat{};   // (straight, or straight back along itself: no one way to turn)
+    return Quat::axisAngle(axis / la, std::min(angle, deg2rad(kWristMostDeg)));
+}
+
+void noteArms(RigState& st, const Rig& r, const PlayerInput& in) {
+    for (int k = 0; k < 2; ++k) {
+        const Vec3 fore = r.fore[k].a - r.fore[k].b;
+        st.foreKnown[k] = r.arm[k] && in.hand[k].tracked && length(fore) > 1e-4f;
+        if (!st.foreKnown[k]) continue;
+        const Quat inv = in.hand[k].grip.q.conj();
+        st.foreDir[k] = inv.rotate(fore / length(fore));
+        st.foreEnd[k] = inv.rotate(r.wrist[k] - in.hand[k].grip.p);
+    }
+}
+
+Pose cuffBend(const RigState& st, int h) {
+    const int s = h & 1;
+    if (!st.foreKnown[s]) return Pose{};
+    const float x = s == 0 ? -1.f : 1.f;   // (the left's own frame -> the one it is drawn in, mirrored)
+    const Vec3 at{x * st.foreEnd[s].x, st.foreEnd[s].y, st.foreEnd[s].z};
+    const Quat q = cuffTurn(kStraightWrist, {x * st.foreDir[s].x, st.foreDir[s].y, st.foreDir[s].z});
+    return {q, at - q.rotate(at)};
+}
+
 Pose fistPose() {
     // turned 30 degrees about the knuckle bumper (game.h Tunables::knuckleOffset, as it stands by default), so the
     // knuckle glass and the ball stay on it; then 2 cm toward the thumb and 2.5 cm back into the cuff's opening
@@ -1155,6 +1186,7 @@ struct RigFrame {
     Vec3 scale, neckTop;
     float headHeading = 0, restOffset = 0;   // the head's heading; the torso's at rest, against it (toward the hands)
     bool tracked[2];
+    bool resting[2];   // AT REST: tracked as drawn only (restingHands): it never turns, leans or sizes the body
     Vec3 W[2];   // where each forearm reaches for: inside the gauntlet's cuff
     float natural[2];   // each arm's length (tuned, not sized)
 };
@@ -1179,7 +1211,7 @@ RigFrame frameOf(const PlayerInput& in, const AvatarDesc& d) {
     Vec3 mid{0, 0, 0};
     int nt = 0;
     for (int k = 0; k < 2; ++k)
-        if (in.hand[k].tracked) { mid += in.hand[k].grip.p; ++nt; }
+        if (in.hand[k].tracked && !in.hand[k].resting) { mid += in.hand[k].grip.p; ++nt; }
     if (nt) {
         Vec3 th = mid / float(nt) - base0;
         th.y = 0;
@@ -1196,6 +1228,7 @@ RigFrame frameOf(const PlayerInput& in, const AvatarDesc& d) {
     for (int k = 0; k < 2; ++k) {
         const float side = k == 1 ? 1.f : -1.f;
         F.tracked[k] = in.hand[k].tracked;
+        F.resting[k] = in.hand[k].tracked && in.hand[k].resting;
         // the forearm ends inside the gauntlet's bracer or cuff (RigTuning forearmEnd, carried with the cuff when the
         // tuning tool moves it; the classic lancer's wrist ring, tools/blender/make_props.py)
         const Vec3 fe{side * T.forearmEnd.x, T.forearmEnd.y, T.forearmEnd.z};
@@ -1297,7 +1330,7 @@ Shoulder shoulderOf(const RigFrame& F, int k, const Pose& torso, const Mat4& tor
 
 // how far arm k falls short of its hand with the torso at a (0: it reaches)
 float shortfall(const RigFrame& F, int k, const Vec3& a, float armScale, const Vec3* slide) {
-    if (!F.tracked[k]) return 0.f;
+    if (!F.tracked[k] || F.resting[k]) return 0.f;   // (AT REST: the arm hangs from wherever the torso goes)
     const Pose torso = torsoAt(F, a);
     const float total = F.natural[k] * armScale;
     const Shoulder s = shoulderOf(F, k, torso, Mat4::fromPose(torso, F.scale), total, slide);
@@ -1395,7 +1428,7 @@ Rig solveWith(const RigFrame& F, const PlayerInput& in, const AvatarDesc& d, con
             const Shoulder sh = shoulderOf(F, k, r.torso, r.skin[BONE_TORSO], L1t + L2t, slides ? &slides[k] : nullptr);
             r.skin[BONE_CLAV_L + k] = sh.clav;
             const Vec3 S = sh.S, W = F.W[k];
-            const Vec3 back = hi.grip.q.rotate(normalize(Vec3{0, -0.047f, 1.f}));
+            const Vec3 back = hi.grip.q.rotate(normalize(kStraightWrist));
             // elbow: where a straight wrist would put it, nudged down / out / back so the IK stays stable; a hand raised
             // above the shoulder turns it out to the side instead of hanging down (owner's report 2026-10-27: arms
             // raised to the ceiling folded the shoulders in)
@@ -1447,6 +1480,7 @@ Rig solveWith(const RigFrame& F, const PlayerInput& in, const AvatarDesc& d, con
             }
             const Vec3 Wd = S + dir * clampf(dist, std::fabs(Lu - Lf) + 1e-3f, Lu + Lf - 2e-4f);
             r.reachGap[k] = length(W - Wd);
+            r.wrist[k] = W;   // (THE WRIST BENDS: the cuff turns about it)
             Vec3 E = elbowIK(S, Wd, Lu, Lf, pole);
             // ELBOWS OUT OF THE BODY (owner, 2026-11-16): swung out round the shoulder-to-wrist line, only as far as
             // keeps the upper arm and forearm out of the torso (hands together at the chest put them inside it)
@@ -1612,6 +1646,93 @@ Rig solveRig(const PlayerInput& in, const AvatarDesc& d, const RigState* st) {
     return solveWith(F, in, d, targetPosture(F, scale), nullptr, scale);
 }
 
+// AT REST: the frame a hand last seen is kept in: the head's place and heading (so a hand held a moment moves with
+// the player, not left behind in the room)
+static Pose seenFrame(const RigFrame& F, const PlayerInput& in) {
+    return {Quat::axisAngle({0, 1, 0}, F.headHeading), in.head.p};
+}
+
+PlayerInput restingHands(const PlayerInput& in, const RigState* st, double now, int heldHand) {
+    if (in.hand[0].tracked && in.hand[1].tracked) return in;
+    // the wrist 95% of the arm's reach out from the shoulder at rest: the elbow a little bent, never out of reach (THE
+    // REACH would draw the shoulder after it, or leave a gap between the sleeve and the glove)
+    constexpr float kRestReach = 0.95f;
+    // a hand lost a moment (out of view in a wind-up, a flicker): held where it was last seen, then eased to its side
+    constexpr double kHold = 0.25, kEase = 0.45;
+    PlayerInput out = in;
+    const RigFrame F = frameOf(in, in.avatar);
+    const RigTuning& T = *F.T;
+    const BodyBind& K = *F.K;
+    const float scale = st ? st->armScale : 1.f;
+    const Vec3 a = st && st->started ? constrain(F, {wrapAngle(st->torso.x - F.headHeading), st->torso.y, st->torso.z})
+                                     : targetPosture(F, scale);   // (the posture solveRig draws, as near as it knows)
+    const Pose torso = torsoAt(F, a);
+    const Quat up = Quat::axisAngle({0, 1, 0}, F.headHeading + a.x);   // (the torso's heading: the arm hangs plumb)
+    const Pose here = seenFrame(F, in);
+    for (int k = 0; k < 2; ++k) {
+        HandInput& h = out.hand[k];
+        if (h.tracked) continue;
+        const bool seen = st && st->seenAt[k] >= 0.0 && now >= st->seenAt[k];
+        // (its look as last seen: bare, or round its controller, if seen in the last 30 s; else the other hand's, a
+        // player's hands being alike; else as last seen at all. An untracked hand arrives from the network never bare.
+        // A rig's state outlives a match and a room: a place once held by a player on bare hands, and now by one with a
+        // controller asleep, had its resting hand drawn bare beside a controller; the code review, 2026-12-12)
+        constexpr double kLookFresh = 30.0;
+        const bool bare = seen && now - st->seenAt[k] < kLookFresh ? st->seen[k].bare
+                          : in.hand[1 - k].tracked                 ? in.hand[1 - k].bare
+                          : seen                                   ? st->seen[k].bare
+                                                                   : h.bare;
+        if (k == heldHand) {   // (the ball in it: the hand where the game holds the ball, as it was last sent)
+            h.bare = bare;
+            h.tracked = h.resting = true;
+            continue;
+        }
+        const float side = k == 1 ? 1.f : -1.f;
+        const Vec3 S = torso.transform({K.shoulder[k].x * F.scale.x + side * T.shoulder.x, K.shoulder[k].y + T.shoulder.y,
+                                        K.shoulder[k].z * F.scale.z + T.shoulder.z});
+        // down, a little forward, and out from the hips: the woman's further (her hips wider), a broad build's further
+        // still (every body and build looked at from behind, 2026-12-08: the glove clear of the hip)
+        const float outward = (bodyType(in.avatar) == 1 ? 0.22f : 0.15f) + 0.3f * (F.scale.x - 1.f);
+        const Vec3 W = S + up.rotate(normalize(Vec3{side * outward, -1.f, -0.10f})) * (kRestReach * F.natural[k] * scale);
+        HandInput r = h;
+        r.bare = bare;
+        // turned as real players hold a hanging hand: 125,356 tracked moments of 43 recorded matches (hands well below the
+        // head, near the body and nearly still; the left mirrored onto the right), their average turn in the heading's
+        // frame: the controller pointing 49 degrees down and 19 out. So every glove style rests as a real hand there is drawn
+        r.grip.q = up * (k == 1 ? Quat{-0.4354f, -0.0082f, 0.2291f, 0.8706f} : Quat{-0.4354f, 0.0082f, -0.2291f, 0.8706f});
+        r.grip.p = {0, 0, 0};
+        PlayerInput one = in;   // (where this glove's forearm ends, its grip at the origin: frameOf's W, the cuff's own)
+        one.hand[k] = r;
+        one.hand[k].tracked = one.hand[k].resting = true;
+        r.grip.p = W - frameOf(one, in.avatar).W[k];
+        r.angVel = {0, 0, 0};
+        r.swing = false;
+        r.trigger = 0.f;
+        r.squeeze = 1.f;   // (a closed fist)
+        const double gone = seen ? now - st->seenAt[k] : 1e9;
+        if (gone < kHold + kEase) {   // (lost a moment ago: from where it was, carried with the player since)
+            const HandInput& s = st->seen[k];
+            const Pose was = here * s.grip;
+            float u = clampf(float((gone - kHold) / kEase), 0.f, 1.f);
+            u = u * u * (3.f - 2.f * u);
+            r.grip = {nlerp(was.q, r.grip.q, u), lerp(was.p, r.grip.p, u)};
+            r.trigger = s.trigger * (1.f - u);
+            r.squeeze = s.squeeze + (1.f - s.squeeze) * u;
+            // (no further from the shoulder than the arm reaches: a resting hand never leans the body after it, so a
+            // hand lost at full stretch would have left a gap between the sleeve and the glove)
+            PlayerInput two = in;
+            two.hand[k] = r;
+            two.hand[k].tracked = two.hand[k].resting = true;
+            const Vec3 Wr = frameOf(two, in.avatar).W[k], d = Wr - S;
+            const float most = kRestReach * F.natural[k] * scale;
+            if (length(d) > most) r.grip.p = r.grip.p + (S + normalize(d) * most - Wr);
+        }
+        r.tracked = r.resting = true;
+        h = r;
+    }
+    return out;
+}
+
 // The bot already takes a real step with its head and hands. Transfer a little weight below the waist with
 // that step rather than starting another idle oscillator. Hands, shoulders and hit geometry stay where they are.
 void poseBotHips(Rig& r, const PlayerInput& in, int slot, float sideMetres) {
@@ -1653,7 +1774,7 @@ const SwishStyle kSwish[5] = {{11.f, 0.61f, 0.065f, 0.23f, 0.025f, 0.007f, 0.10f
                               // needs to swish way more"): it trails further and slower, swings back past the middle
                               // before it settles, and twirls behind a turn
                               {6.5f, 0.38f, 0.17f, 0.55f, 0.070f, 0.020f, 0.28f},
-                              // HOPLITE SKIRT (PR #32): its leather strips, stiff (a little swing, quick to settle)
+                              // HOPLITE PTERUGES (PR #32): its leather strips, stiff (a little swing, quick to settle)
                               {9.f, 0.55f, 0.045f, 0.12f, 0.020f, 0.008f, 0.10f},
                               // HOPLITE CLOAK: loose cloth from the shoulders (the owner, 2026-11-30: "the cape doesn't
                               // sway enough, really make it flowy"): it trails well behind a run, swings slowly back past
@@ -1839,6 +1960,13 @@ void stepRig(RigState& st, const PlayerInput& in, const AvatarDesc& d, double no
         return;
     }
     const RigFrame F = frameOf(in, d);
+    for (int k = 0; k < 2; ++k)   // (AT REST: each hand as last seen, in the head's frame; restingHands)
+        if (F.tracked[k] && !F.resting[k]) {
+            const Pose f = seenFrame(F, in);
+            st.seen[k] = in.hand[k];
+            st.seen[k].grip = Pose{f.q.conj(), f.q.conj().rotate(-f.p)} * in.hand[k].grip;
+            st.seenAt[k] = now;
+        }
     const float dt = st.started ? clampf(float(now - st.time), 0.f, 0.1f) : 0.f;
     const Vec3 target = targetPosture(F, st.armScale);
     Vec3 posture = target;
@@ -1908,7 +2036,7 @@ void stepRig(RigState& st, const PlayerInput& in, const AvatarDesc& d, double no
     const Mat4 restSkin = Mat4::fromPose(restTorso, F.scale);
     float peakNow = 0.f;   // (this frame's longest reach, either hand)
     for (int k = 0; k < 2; ++k) {
-        if (!F.tracked[k]) { st.handSeen[k] = false; continue; }
+        if (!F.tracked[k] || F.resting[k]) { st.handSeen[k] = false; continue; }   // (AT REST: no reach of the player's)
         const Shoulder sh = shoulderOf(F, k, restTorso, restSkin, F.natural[k] * st.armScale, nullptr);
         const float ratio = length(F.W[k] - sh.S) / std::max(0.1f, F.natural[k]);
         const bool jumped = st.handSeen[k] && length(F.W[k] - st.lastW[k]) > 8.f * std::max(dt, 1.f / 90.f);
@@ -2038,7 +2166,7 @@ void drawList(const Rig& r, const PlayerInput& in, const AvatarDesc& din, std::v
     if (fullDress(d.suit)) {}   // PELURU LAYERED DRESS, QIPAO, POODLE SKIRT: their skirts in the LOWER BODY's place (nothing under it)
     else if (ownLower(d.suit, d.lower))   // VECTOR and NIGHTFORGE: their own shorts; the TUXEDO: its own lower bodies
         { std::snprintf(name, sizeof name, "av_sbottom_%d_%d_%c", d.suit, d.lower, bk); add(name, I, false, PART_SKINNED); }
-    else if (d.lower) {   // (the HOPLITE SKIRT with a country: its leather in the flag's main colour)
+    else if (d.lower) {   // (the HOPLITE PTERUGES with a country: its leather in the flag's main colour)
         std::snprintf(name, sizeof name, nationOf(d) && d.lower == kLowerHoplite ? "av_bottom_%dc_%c" : "av_bottom_%d_%c", d.lower, bk);
         add(name, I, false, PART_SKINNED);
     }

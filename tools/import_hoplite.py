@@ -9,7 +9,7 @@ of the suit. The tail on the helmet clips into the body and the items on the Moh
                     the torso over a lining under the armholes (armour_weights: no stretch under the arms)
   av_top_24_m/f     SUIT 24 HOPLITE CLOAK: hoplite_cloak_<b>.glb without its strips; its cloak sways (.swish, kind 4,
                     the most a point moves raised from 14 to CAPE_REACH cm: the game's sway style 4 is loose and slow)
-  av_bottom_7_m/f   LOWER BODY 7 HOPLITE SKIRT: the cuirass's two layers of leather strips and their gilt studs (they
+  av_bottom_7_m/f   LOWER BODY 7 HOPLITE PTERUGES: the cuirass's two layers of leather strips and their gilt studs (they
                     sway: .swish, kind 3), over the KILT's own hips, thighs and hem ring (av_bottom_6: what any skirt
                     has under it); snug at the belt, out over the hips (refit_strips: tapered, not a barrel), its top
                     edge in to the waist round the back (hug_belt)

@@ -157,7 +157,10 @@ State poll() {
                 g_upName = name ? name : "";
                 g_upSize = verSize ? verSize(v) : 0;
                 g_up = latest > cur ? Update::Available : Update::UpToDate;
-                LOGI("store update: installed %d, latest %d (%s, %lld bytes)", cur, latest, g_upName.c_str(), g_upSize);
+                if (latest > cur)
+                    LOGI("store update: installed %d, latest %d (%s, %lld bytes)", cur, latest, g_upName.c_str(), g_upSize);
+                else   // (no update: the store's size for it is meaningless; 2026-12-13 logged -5476376637937214071 bytes)
+                    LOGI("store update: installed %d, latest %d (%s)", cur, latest, g_upName.c_str());
             }
         } else if (isType(t, "Application_StartAppDownload", 0)) {   // (answers when the download is done)
             if (isErr(m)) upFail("the download didn't finish: " + errorOf(m));

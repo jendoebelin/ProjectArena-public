@@ -2227,12 +2227,31 @@ int Game::botTry(int p, int k, int owner, int plan, int h, const Pose& grip, con
     // (while the ball is still far off, nothing of the bot can touch it: it follows the flight already read, so only
     // the part near the bot is played out; the read is from this step, in the same steps)
     const bool skip = botSkillOf(p).readsFlight && !path.empty() && std::fabs(path[0].t - (now - lastDt)) < 1e-5f;
+    // (the other ball coming at it meanwhile, its own coming home or an attack, played out too: a plan for one mustn't
+    // step into the other. Until 0.3.31 it wasn't: with WALL GRIP, the STANDARD from then, its own ball comes home off
+    // the far back wall and up off the floor in front of it at nearly full speed, and a block of an attack put it in
+    // that ball's way. A plan the other ball gets is one that fails: it costs the point the same. (Counted as one that
+    // only half works, as a strike does, it was taken over a strike: CHAMPION was hit by its own ball 70 times in 1200
+    // in Advanced, not 5, and UNBEATABLE 64 times in all, not 3; measured 2026-12-13)
+    const PlayerState::BotRead& ro = pl[p].botRead[1 - k];
+    const BallState os = ro.owner >= 0 ? pl[ro.owner].ball.state : BallState::Dead;
+    int other = ro.mode != 0 && ro.owner >= 0 && ro.owner != owner && (os == BallState::Flying || os == BallState::Returning) ? ro.owner : -1;
     int step = 0;
     for (float t = 0; t < 3.f; t += lastDt) {
         if (step++ > 0) g.now += lastDt;   // (the first: the rest of this step, as the bot's own goes on from here)
         g.events.clear();
         g.stepBot(p, lastDt);
         g.stepPlayer(p, lastDt);
+        if (other >= 0) {
+            g.stepBall(other, lastDt);
+            for (const GameEvent& e : g.events)
+                if (e.type == EventType::HitPlayer && e.player == p && e.ball == other) return 0;
+            // (done with it once it stops, or is on its way off and 8 m away, as with this one below: a tryout costs less)
+            const Ball& ob = g.pl[std::max(0, other)].ball;
+            if (other >= 0 && ((ob.state != BallState::Flying && ob.state != BallState::Returning) ||
+                               (dot(ob.vel, ob.pos - stand) > 0 && length(ob.pos - stand) > 8.f)))
+                other = -1;
+        }
         if (!near && skip && step < (int)path.size() && length(path[step].pos - stand) > 3.f) {
             b = path[step].ball;
             continue;
@@ -2242,6 +2261,7 @@ int Game::botTry(int p, int k, int owner, int plan, int h, const Pose& grip, con
         if (dot(b.vel, b.pos - stand) > 0 && length(b.pos - stand) > 8.f) break;
         g.stepBall(owner, lastDt);
         for (const GameEvent& e : g.events) {
+            if (e.ball != owner) continue;   // (the other ball's hit, strikes and blocks: not this one's)
             if (e.type == EventType::HitPlayer && e.player == p) return 0;
             if (e.type == EventType::Strike && e.player == p) result = 1;
             touched |= (e.type == EventType::ShieldBlock || e.type == EventType::KnuckleBlock) && e.player == p;
@@ -2315,6 +2335,31 @@ void Game::botWatch(int p, int k, const BotSkill& sk) {
         return;
     }
     r.hands = hands;
+    // (its own ball coming at it while an attack is in the air too: the attack has its body and maybe a hand, so its plan
+    // for its own ball may come to nothing, or its body is no longer where that plan starts. Once the attack is over, a
+    // bot that tries its answers out (the best) tries that plan from where it is now, and if the ball would hit it, plans
+    // again from there. Until 0.3.31 none did, and the ball hit them: rarely, until WALL GRIP became the STANDARD; a
+    // ball coming home off the far back wall then kicks up off the floor in front of it at nearly full speed, and
+    // UNBEATABLE was hit by its own ball 157 times in 1200 throws, not once)
+    if (k == 1 && s.botRead[0].mode) {
+        r.otherBusy = true;
+    } else if (!fresh && k == 1 && r.otherBusy && sk.planShots && !sk.guardsStrikes) {
+        // (ALL-STAR, which doesn't try its answers out: it plans again from where it is. Until 0.3.31 it didn't, and was
+        // hit by its own ball 157 times in 1200 throws under the STANDARD from then, 17 under 0.3.30's)
+        r.otherBusy = false;
+        r.again = true;
+        r.tried.clear();
+        r.body = s.botBody + s.botBodyVel * (length(s.botBodyVel) / (2.f * sk.bodyAccel));
+    } else if (!fresh && k == 1 && r.otherBusy && sk.guardsStrikes) {
+        const int v = r.plan == BOT_NONE ? (r.hitT >= now ? 0 : 2)
+                                         : botTry(p, k, p, r.plan, r.hand, {r.gripQ, r.grip}, r.body, r.tuck, r.turn);
+        if (v >= 0) r.otherBusy = false;   // (no tryout left this step: the next)
+        if (v == 0) {
+            r.again = true;
+            r.tried.clear();
+            r.body = s.botBody + s.botBodyVel * (length(s.botBodyVel) / (2.f * sk.bodyAccel));
+        }
+    }
     if (!fresh && !r.again) return;
     if (!fresh) {   // the rest of a plan, the read unchanged
         r.again = false;
@@ -2389,17 +2434,28 @@ void Game::botPlan(int p, int k, const BotSkill& sk) {
     // steps, leans and ducks): only those can touch it. (The whole stretch between two points read: a fast ball moves
     // 15 cm or more between two.)
     std::vector<int> near;
-    {
-        const Vec3 mid = tun.start[p] + Vec3{0, 1.2f, 0};
-        const float reach = length(tun.botBodyRange) + 0.5f * tun.torsoBottom + tun.torsoRadius + br + 0.1f;
-        for (size_t i = 1; i < r.path.size(); ++i) {
-            if (r.path[i].t < now) continue;
-            if (segSegDist(r.path[i - 1].pos, r.path[i].pos, mid, mid) < reach) near.push_back((int)i);
-            if (strikeT < 0 && r.path[i].strike) strikeT = r.path[i].t;
-        }
+    const Vec3 mid = tun.start[p] + Vec3{0, 1.2f, 0};
+    const float reach = length(tun.botBodyRange) + 0.5f * tun.torsoBottom + tun.torsoRadius + br + 0.1f;
+    for (size_t i = 1; i < r.path.size(); ++i) {
+        if (r.path[i].t < now) continue;
+        if (segSegDist(r.path[i - 1].pos, r.path[i].pos, mid, mid) < reach) near.push_back((int)i);
+        if (strikeT < 0 && r.path[i].strike) strikeT = r.path[i].t;
     }
     for (int i : near)
         if (bodyTouchesPath(head, r.path[i - 1].pos, r.path[i].pos, br + 0.06f)) { r.hitT = r.path[i].t; break; }
+    // (an attack's dodge, at the levels that plan their throws: clear of its own ball too, where that comes back at it
+    // while the dodge holds. Until 0.3.31 it wasn't: with WALL GRIP, the STANDARD from then, its own ball comes home
+    // off the far back wall at nearly full speed, and ALL-STAR, dodging a throw as its own ball came, was hit by it 32
+    // times in 1200 throws in Advanced, 19 under 0.3.30's STANDARD; measured 2026-12-13)
+    const PlayerState::BotRead& ro = s.botRead[1];
+    std::vector<int> nearOwn;
+    const float bro = tun.projectileRadius * pl[p].ball.scale;
+    if (k == 0 && sk.planShots && ro.mode == 2 && ro.owner == p) {
+        const float until = (r.hitT >= 0 ? r.hitT : now + 1.f) + 0.4f;
+        for (size_t i = 1; i < ro.path.size() && ro.path[i - 1].t <= until; ++i)
+            if (ro.path[i].t >= now && segSegDist(ro.path[i - 1].pos, ro.path[i].pos, mid, mid) < reach + bro - br)
+                nearOwn.push_back((int)i);
+    }
     if (!r.act && !r.catchIt) return;
     const int owner = k == 0 ? (s.botRead[0].owner >= 0 ? s.botRead[0].owner : botThreat(p)) : p;
     const bool tries = sk.guardsStrikes;   // (the best try their answer out first)
@@ -2427,6 +2483,10 @@ void Game::botPlan(int p, int k, const BotSkill& sk) {
         for (int i : near) {
             const Vec3 &x0 = r.path[i - 1].pos, &x1 = r.path[i].pos;
             g = std::min(g, std::min(segSegDist(x0, x1, hd, hd) - tun.headRadius, segSegDist(x0, x1, a, b2) - tun.torsoRadius) - br);
+        }
+        for (int i : nearOwn) {
+            const Vec3 &x0 = ro.path[i - 1].pos, &x1 = ro.path[i].pos;
+            g = std::min(g, std::min(segSegDist(x0, x1, hd, hd) - tun.headRadius, segSegDist(x0, x1, a, b2) - tun.torsoRadius) - bro);
         }
         return g;
     };
@@ -2598,8 +2658,13 @@ void Game::botPlan(int p, int k, const BotSkill& sk) {
     float d;
     if (r.mode == 2) {   // a ball of its own coming back: catch it (only its own ball), or step out of its way
         if (k == 1 && r.catchIt && either(BOT_CATCH, r.hitT >= 0 ? r.hitT - 0.02f : 1e9f, 2)) return;
-        // (a ball coming at it decides where its body goes: only then may it step out of its own ball's way)
-        if (r.act && r.hitT >= 0 && (k == 0 || !s.botRead[0].mode) && !dodge(2)) dodge(1);
+        // (a ball coming at it decides where its body goes: only then may it step out of its own ball's way. The top three
+        // levels, those that plan their throws, step out of its way when they meant to catch it and no hand gets there in
+        // time, as they'd have done had they meant to do something about it. Until 0.3.31 they didn't: with WALL GRIP,
+        // the STANDARD from then, a ball home off the far back wall comes up off the floor in front of them at nearly
+        // full speed, too fast to catch more often, and CHAMPION was hit by its own ball 60 times in 1200 throws, not 1)
+        const bool meant = r.act || (r.catchIt && sk.planShots);
+        if (meant && r.hitT >= 0 && (k == 0 || !s.botRead[0].mode) && !dodge(2)) dodge(1);
         return;
     }
     // its own ball sent back at it (punched or blocked: the opponent touched it last): it catches it, as its level

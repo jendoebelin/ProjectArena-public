@@ -17,7 +17,7 @@ skirt's vent and the gaps between its panels, not through the cloth. tools/line_
 then this, which keeps each LOWER BODY inside the lining too, DEEP inside it from DEEP_OVER above the hem.)
 
 And av_top_17s_<m|f>: the TUXEDO without its coat skirt (its tails and their lining: the sections wholly below
-SKIRT_TOP), the jacket ending at the waist. The game draws it with the HOPLITE SKIRT, whose leather strips are a skirt
+SKIRT_TOP), the jacket ending at the waist. The game draws it with the HOPLITE PTERUGES, whose leather strips are a skirt
 of their own (the owner, 2026-11-30: "The tuxedo outer part just looks odd when we add other lower bottoms, can we
 maybe remove it with the hoplite skirt?").
 

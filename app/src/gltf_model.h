@@ -26,6 +26,13 @@ struct GltfRig {
     };
     Joint joint[8];
     int count = 0;   // (none: the model is drawn still)
+    // THE TALK BUTTON LIT (0.3.30): what each bone slot carries, by its joint's name (PART_*; slot 0, the still rest of
+    // the model, none), and the middle of the vertices on it at rest, in the model's space (hasCentre: it carries some),
+    // so one part can be drawn alone over the rest (gltfPartBones)
+    enum { PART_NONE, PART_TRIGGER, PART_GRIP, PART_A, PART_B, PART_X, PART_Y, PART_STICK, PART_MENU, PART_SYSTEM };
+    uint8_t part[9] = {};
+    bool hasCentre[9] = {};
+    Vec3 centre[9];
 };
 
 // glb: the whole file; name: for the log. false (and out untouched) when the file can't be read as glTF 2.0 binary.
@@ -36,3 +43,12 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
 
 // the 9 bone matrices for a rigged model (DrawParams::bones): trigger and squeeze 0..1, each part pressed that far
 void gltfRigBones(const GltfRig& rig, float trigger, float squeeze, Mat4 bones[9]);
+
+// THE TALK BUTTON LIT (0.3.30): the bones that draw one part (GltfRig::PART_*) alone, as gltfRigBones places it, grown
+// `grow` times about its own middle; every other slot, the still rest of the model with them, shrunk to a point inside it
+// (their triangles nothing). centre: the part's middle as placed, in the model's space. false: the rig has no such part
+bool gltfPartBones(const GltfRig& rig, float trigger, float squeeze, int part, float grow, Mat4 bones[9], Vec3* centre);
+
+// a joint's part by its name (GltfRig::PART_*): the headset's own models ("b_trigger_grip", "b_button_y",
+// "b_thumbstick") and the WebXR ones ("xr_standard_squeeze...", "a_button...")
+int gltfPartOfName(const std::string& name);
