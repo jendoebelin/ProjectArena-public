@@ -17,3 +17,11 @@ cl /nologo /std:c++17 /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fe"%ROOT%\build\t
 "%ROOT%\build\tests\test_packed.exe" "%ROOT%\build\tests\packed" || exit /b 1
 rem the floor's baked reflection (0.3.29, astrobleem): its shader's numbers still the court's, its cube whole
 python -I "%ROOT%\tools\check_arena_reflection.py" || exit /b 1
+rem Quest view configuration and stereo fallback use only the OpenXR headers from the Android build
+set "XR_INC=%ROOT%\third_party\openxr_aar\prefab\modules\headers\include"
+if exist "%XR_INC%\openxr\openxr.h" (
+    cl /nologo /std:c++17 /O2 /EHsc /W3 /I"%XR_INC%" /Fe"%ROOT%\build\tests\test_headset_views.exe" /Fo"%ROOT%\build\tests\\" "%ROOT%\app\tests\test_headset_views.cpp" || exit /b 1
+    "%ROOT%\build\tests\test_headset_views.exe" || exit /b 1
+) else (
+    echo Skipping Quest view tests because the OpenXR SDK headers are missing.
+)
