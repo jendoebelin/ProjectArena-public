@@ -324,7 +324,7 @@ HALO_Z = (8.98, 9.17, 9.36)       # its underside, its waist (the widest), its t
 HALO_OUT = (11.15, 6.20, 1.65)    # its outside at the waist: half length, half width, corner radius
 HALO_IN = (10.25, 5.30, 1.15)     # its inside at the waist
 HALO_COVE = 0.12                  # the cove's depth up into its underside
-WIRE_TOP = 15.2                   # where the ring's wires and the pod's pole end, up in the dark
+WIRE_TOP = 15.2                   # (where the ring's wires and the pod's pole ended, up in the dark, until 2026-12-17)
 # the screen pod: the game draws the live board (main.cpp drawJumbotron) on four faces 1.712 m out round (0, 0, 8),
 # 3.15 x 1.55 m; the pod's faces stand just behind it, square across the board's width (corners cut 8 cm), with the
 # screen 5 mm in front of them as before, so nothing of the pod comes between the board and anyone looking at it.
@@ -535,12 +535,7 @@ def build_ceiling(b):
     tube_ends(b, rrect(ox + 0.004, oy + 0.004, orad + 0.004), zm, 0.016)
     soft_line(b, 'line_ice', rrect(ix + 0.088, iy + 0.088, irad + 0.028), zb + 0.014)   # (what the game draws)
     soft_line_ends(b, rrect(ox + 0.004, oy + 0.004, orad + 0.004), zm)
-    # four wires from its corners up into the dark
-    for qx, qy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
-        ca = math.atan2(qy, qx)
-        rr = ((orad - 0.04) + (irad + 0.03)) / 2
-        cc = Vector((qx * ((ox + ix) / 2 - 0.005 - rr), qy * ((oy + iy) / 2 - 0.005 - rr), 0)) + Vector((math.cos(ca), math.sin(ca), 0)) * rr
-        b.cylinder('halo_trim', (cc.x, cc.y, (zt + WIRE_TOP) / 2), 0.02, WIRE_TOP - zt, segs=8)
+    # (no wires up into the dark: the owner, 2026-12-17, "those wouldn't be necessary")
 
     # ---- the screen pod over centre court
     z0, z1, z2, z3 = POD_Z
@@ -562,7 +557,7 @@ def build_ceiling(b):
     tube_ends(b, chamfered(0.96, 0.24), z0 - 0.02, 0.015)
     soft_line_ends(b, chamfered(POD_FACE + 0.004, POD_CUT), z1)   # (what the game draws)
     soft_line_ends(b, chamfered(0.96, 0.24), z0 - 0.02)
-    b.cylinder('halo_trim', (0, 0, (z3 + WIRE_TOP) / 2), 0.035, WIRE_TOP - z3, segs=8)
+    # (no pole up into the dark either: 2026-12-17)
 
 
 def flip_sky_normals(objs):

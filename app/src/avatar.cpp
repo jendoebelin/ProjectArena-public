@@ -28,7 +28,8 @@ const char* kLower[] = {"NONE", "ATHLETIC SHORTS", "CIRCUIT SHORTS", "BIKE SHORT
                         "HOPLITE PTERUGES"};   // 7: PR #32's strips, 0.3.28 (tools/import_hoplite.py; they sway; older: NONE)
 const char* kBody[] = {"MASCULINE", "FEMININE"};
 const char* kGauntlet[] = {"STRIKER", "TITAN", "PHANTOM", "CONTROLLER",
-                           "GRAPPLER", "ARC CLAW", "REGALIA"};   // 4-6: the trigger opens them (older versions: STRIKER)
+                           "GRAPPLER", "ARC CLAW", "REGALIA",   // 4-6: the trigger opens them (older versions: STRIKER)
+                           "CLASSIC"};   // 7 (0.3.32): a grapple gauntlet too, three ray nozzles in its fist (older: STRIKER)
 const char* kFace[] = {"FACE 1", "FACE 2", "FACE 3", "FACE 4",   // tools/blender/make_body.py FACES (FACE 1 = the base)
                        "FACE 5", "FACE 6"};   // 4, 5: 0.3.27's four characters (masculine FACE 5, 6; feminine FACE 5, 6)
 const char* kBuild[] = {"SLIM", "STANDARD", "BROAD", "ATHLETIC",
@@ -189,7 +190,7 @@ int fieldCount(Field f) {
     case F_GLOW: return count(kGlowCol);       case F_HAIR: return count(kHair);       case F_HAIRCOLOR: return count(kHairCol);
     case F_HEADGEAR: return count(kHeadgear);  case F_VISOR: return count(kVisor);     case F_VISORTINT: return count(kTint);
     case F_MASK: return count(kMask);          case F_SKIN: return count(kSkin);       case F_LOWER: return count(kLower);    case F_BODY: return count(kBody);
-    case F_GAUNTLET: return count(kGauntlet);
+    case F_GAUNTLET: return kGauntletChoices;   // (CLASSIC out: kGauntletChoices)
     case F_FACE: return kFaces;
     case F_NATION: return nationCount() + 1;
     case F_FACIALHAIR: return count(kFacialHair);
@@ -302,6 +303,10 @@ void sanitize(AvatarDesc& d) {
         uint8_t* v = ref(d, (Field)f);
         if (*v >= fieldCount((Field)f)) *v = 0;
     }
+    // LOWER BODY NONE (the body ending at the waist in a fade) gone (the owner, 2026-12-15: "remove the option to have no
+    // lower body"): every avatar has legs, so outfits and CODE RAIN fit to them; an old NONE (a saved look, an older
+    // version's, a preset) is ATHLETIC SHORTS
+    if (d.lower == 0) d.lower = 1;
     int n = rawNationOf(d), face = ((d.body >> 1) & 3) | (faceHigh ? 4 : 0);
     if (n > nationCount() && (n < kSideBase || n >= kSideBase + count(kSideCol) - 1)) n = 0;   // (a country, or a SIDE COLOR)
     if (face >= kFaces) face = 0;   // a face out of range: FACE 1
@@ -462,7 +467,11 @@ AvatarDesc leaveCountry(const AvatarDesc& in) {
 
 int presetCount() { return count(kPresets); }
 const char* presetName(int i) { return kPresets[((i % presetCount()) + presetCount()) % presetCount()].name; }
-AvatarDesc preset(int i) { return kPresets[((i % presetCount()) + presetCount()) % presetCount()].d; }
+AvatarDesc preset(int i) {
+    AvatarDesc d = kPresets[((i % presetCount()) + presetCount()) % presetCount()].d;
+    if (d.lower == 0) d.lower = 1;   // (LOWER BODY NONE gone, 2026-12-15: ATHLETIC SHORTS)
+    return d;
+}
 
 AvatarDesc randomLook(uint32_t seed) {
     uint32_t s = seed * 2654435761u + 0x9E3779B9u;
@@ -493,7 +502,7 @@ AvatarDesc randomLook(uint32_t seed) {
     d.visorTint = (uint8_t)pick(s, count(kTint));   // (FACE's third bit set below, with the face)
     d.mask = (uint8_t)(pick(s, 10) < 6 ? 0 : pick(s, count(kMask)));
     d.skin = (uint8_t)(pick(s, 10) == 0 ? 8 + pick(s, 4) : pick(s, 8));
-    d.lower = (uint8_t)(pick(s, 2) == 0 ? 0 : 1 + pick(s, count(kLower) - 1));
+    d.lower = (uint8_t)(pick(s, 2) == 0 ? 1 : 1 + pick(s, count(kLower) - 1));   // (NONE gone: ATHLETIC SHORTS)
     d.body = (uint8_t)pick(s, 2);
     set(d, F_FACE, pick(s, kFaces));
     d.gauntlet = (uint8_t)pick(s, 3);
@@ -512,7 +521,7 @@ AvatarDesc randomLook(uint32_t seed) {
         d.primary = (uint8_t)(pick(s, 3) ? 13 : 0);
         d.secondary = (uint8_t)(pick(s, 3) ? 1 : 2);
         d.skin = (uint8_t)(pick(s, 3) ? 11 : 8);
-        d.lower = 0;
+        d.lower = 1;   // (once waist up; LOWER BODY NONE gone, 2026-12-15)
     }
     return d;
 }
@@ -548,6 +557,11 @@ bool neonHair(const AvatarDesc& d) { return d.hairColor == kNeonHair; }
 int stepOption(Field f, int cur, int dir) {
     const uint8_t* order = f == F_HAIRCOLOR ? kHairOrder : f == F_SKIN ? kSkinOrder : nullptr;
     const int n = f == F_HAIRCOLOR ? count(kHairOrder) : f == F_SKIN ? count(kSkinOrder) : fieldCount(f);
+    if (f == F_LOWER) {   // (NONE skipped: LOWER BODY 1 on)
+        int v = ((cur + dir) % n + n) % n;
+        if (v == 0) v = ((v + dir) % n + n) % n;
+        return v;
+    }
     if (!order) return ((cur + dir) % n + n) % n;
     int at = 0;
     for (int i = 0; i < n; ++i) if (order[i] == cur) at = i;
@@ -777,7 +791,7 @@ Pose cuffPose(bool left) {
     return {q, piv + Vec3{s * T.cuffPos.x, T.cuffPos.y, T.cuffPos.z} - q.rotate(piv)};
 }
 
-Quat cuffTurn(const Vec3& straight, const Vec3& fore) {
+Quat cuffTurn(const Vec3& straight, const Vec3& fore, float mostDeg) {
     const float ls = length(straight), lf = length(fore);
     if (!(ls > 1e-6f) || !(lf > 1e-6f)) return Quat{};
     const Vec3 s = straight / ls, f = fore / lf;
@@ -785,18 +799,116 @@ Quat cuffTurn(const Vec3& straight, const Vec3& fore) {
     const Vec3 axis = cross(s, f);
     const float la = length(axis);
     if (angle < 1e-4f || !(la > 1e-6f)) return Quat{};   // (straight, or straight back along itself: no one way to turn)
-    return Quat::axisAngle(axis / la, std::min(angle, deg2rad(kWristMostDeg)));
+    return Quat::axisAngle(axis / la, std::min(angle, deg2rad(mostDeg)));
 }
 
 void noteArms(RigState& st, const Rig& r, const PlayerInput& in) {
+    // (THE WRIST MEETS THE ARM: eased by stepRig's clock, so every draw of one frame agrees)
+    const bool first = st.shiftAt < 0.0;
+    const float dt = first ? 0.f : clampf(float(st.time - st.shiftAt), 0.f, 0.1f);
+    st.shiftAt = st.time;
     for (int k = 0; k < 2; ++k) {
         const Vec3 fore = r.fore[k].a - r.fore[k].b;
         st.foreKnown[k] = r.arm[k] && in.hand[k].tracked && length(fore) > 1e-4f;
-        if (!st.foreKnown[k]) continue;
+        const bool holding = in.hand[k].holding;
+        const float want = holding ? 0.f : 1.f;
+        st.freeWeight[k] = first ? want : st.freeWeight[k] + clampf(want - st.freeWeight[k], -dt / kHandFreeEase, dt / kHandFreeEase);
+        if (!st.foreKnown[k]) { st.handShift[k] = {0, 0, 0}; st.shiftSlack[k] = 0.f; continue; }
         const Quat inv = in.hand[k].grip.q.conj();
         st.foreDir[k] = inv.rotate(fore / length(fore));
-        st.foreEnd[k] = inv.rotate(r.wrist[k] - in.hand[k].grip.p);
+        st.foreEnd[k] = inv.rotate(r.pivot[k] - in.hand[k].grip.p);   // (THE WRIST JOINT: where the cuff turns)
+        st.foreLine[k] = inv.rotate(r.foreLine[k]);
+        st.foreTurnTo[k] = inv.rotate(r.foreTo[k]);
+        st.pivotWeight[k] = r.pivotWeight[k];
+        st.foreElbow[k] = inv.rotate(r.fore[k].a - in.hand[k].grip.p);
+        Vec3 gap = r.fore[k].b - r.wrist[k];
+        float gl = length(gap);
+        if (gl > kHandShiftMost) { gap = gap * (kHandShiftMost / gl); gl = kHandShiftMost; }
+        // the gap left showing: all of it while the hand holds the ball, closed (or opened again) no faster than
+        // kHandShiftSpeed, so the gauntlet never jumps; never more than the gap itself
+        const float step = kHandShiftSpeed * dt;
+        float slack = first ? (holding ? gl : 0.f) : (holding ? std::min(gl, st.shiftSlack[k] + step) : std::max(0.f, st.shiftSlack[k] - step));
+        slack = std::min(slack, gl);
+        st.shiftSlack[k] = slack;
+        st.handShift[k] = gl > 1e-6f ? inv.rotate(gap) * (1.f - slack / gl) : Vec3{0, 0, 0};
     }
+}
+
+Vec3 handShift(const RigState& st, int h) {
+    const int s = h & 1;
+    if (!st.foreKnown[s]) return {0, 0, 0};
+    const Vec3 v = st.handShift[s];
+    return {s == 0 ? -v.x : v.x, v.y, v.z};
+}
+
+// each plate cuff's two rims' centres (gauntlet_<k>_cuff.mdl's trim rings, in grip space before cuffPose: the wrist's,
+// then the elbow's; tools/blender/make_props.py); the CONTROLLER (3) has no cuff
+static const Vec3 kCuffRims[kGauntletStyles][2] = {
+    {{0.0166f, 0.0271f, 0.0525f}, {0.0289f, 0.0356f, 0.1160f}},   // STRIKER
+    {{0.0233f, 0.0348f, 0.0501f}, {0.0203f, 0.0251f, 0.1150f}},   // TITAN
+    {{0.0189f, 0.0143f, 0.0421f}, {0.0270f, 0.0308f, 0.1000f}},   // PHANTOM
+    {{0, 0, 0}, {0, 0, 0}},
+    {{0.0233f, 0.0348f, 0.0501f}, {0.0203f, 0.0251f, 0.1150f}},   // (TITAN's, dressed)
+    {{0.0189f, 0.0143f, 0.0421f}, {0.0270f, 0.0308f, 0.1000f}},   // (PHANTOM's, dressed)
+    {{0.0206f, 0.0174f, 0.0413f}, {0.0270f, 0.0284f, 0.1014f}},
+    {{0, 0, 0}, {0, 0, 0}},   // (CLASSIC: made round the straight wrist's line itself, from the forearm's end)
+};
+static bool hasRims(int style) {
+    return style >= 0 && style < kGauntletStyles && length(kCuffRims[style][1] - kCuffRims[style][0]) > 1e-4f;
+}
+
+Vec3 cuffRingAxis(int style) {
+    return hasRims(style) ? normalize(kCuffRims[style][1] - kCuffRims[style][0]) : normalize(kStraightWrist);
+}
+
+// the hand's own line (the drawn frame): a plate cuff's rim to rim at rest (it was fitted in line with the fist), else
+// the straight wrist's
+static Vec3 handLine(int style) {
+    return hasRims(style) ? cuffPose(false).q.rotate(cuffRingAxis(style)) : normalize(kStraightWrist);
+}
+
+Pose handPose(const RigState& st, int h, int style) {
+    const int s = h & 1;
+    if (!st.foreKnown[s]) return Pose{};
+    const float x = s == 0 ? -1.f : 1.f;   // (the left's own frame -> the one it is drawn in, mirrored)
+    const Vec3 S = handShift(st, h);
+    const Vec3 at{x * st.foreEnd[s].x, st.foreEnd[s].y, st.foreEnd[s].z};
+    const Vec3 E = Vec3{x * st.foreElbow[s].x, st.foreElbow[s].y, st.foreElbow[s].z} - S;   // (the elbow, the hand moved)
+    const Vec3 line = handLine(style), to = E - at;
+    Quat q{};
+    const float lt = length(to);
+    if (lt > 1e-4f) {
+        const float bend = rad2deg(std::acos(clampf(dot(line, to / lt), -1.f, 1.f)));
+        const float over = (bend - kWristBendMost) * clampf(st.freeWeight[s], 0.f, 1.f);
+        const Vec3 axis = cross(line, to / lt);
+        if (over > 0.f && length(axis) > 1e-6f) q = Quat::axisAngle(normalize(axis), deg2rad(over));
+    }
+    return {q, S + at - q.rotate(at)};
+}
+
+// THE WRIST JOINT: the cuff turned with the forearm all the way once the joint has taken over (from a third of the way:
+// the forearm comes into it from the elbow whatever the bend, the cuff on it, never off it), no further than
+// kWristMostDeg before
+static float wristMost(const RigState& st, int s) {
+    const float w = clampf(st.pivotWeight[s] / 0.3f, 0.f, 1.f);
+    return kWristMostDeg + (180.f - kWristMostDeg) * w * w * (3.f - 2.f * w);
+}
+
+Pose cuffBendFor(const RigState& st, int h, int style, bool moved) {
+    // (ARM GAP, the owner on MOJO, 2026-12-14 night: "a huge gap in my forearm and elbow": the plate cuffs had been turned
+    // so their two rims' centres ran to the elbow, which tilted them some 20 degrees off the fit they were built and tuned
+    // in (tools/blender/make_props.py: the wrist pieces along kStraightWrist), the elbow rim cutting across the bracer
+    // and the cuff standing off the arm, her reflection's included. Every cuff now turns as THE WRIST BENDS turned it,
+    // kStraightWrist onto the forearm about the forearm's end, in the moved hand's frame)
+    const int s = h & 1;
+    if (!st.foreKnown[s]) return Pose{};
+    const float x = s == 0 ? -1.f : 1.f;
+    const Pose hp = moved ? handPose(st, h, style) : Pose{};
+    const Quat hi = hp.q.conj();
+    const Vec3 at = hi.rotate(Vec3{x * st.foreEnd[s].x, st.foreEnd[s].y, st.foreEnd[s].z} - hp.p);   // (in the hand's frame)
+    const Quat q = cuffTurn(Vec3{x * st.foreLine[s].x, st.foreLine[s].y, st.foreLine[s].z},   // (the line: the hand's own)
+                            hi.rotate(Vec3{x * st.foreTurnTo[s].x, st.foreTurnTo[s].y, st.foreTurnTo[s].z}), wristMost(st, s));
+    return {q, at - q.rotate(at)};
 }
 
 Pose cuffBend(const RigState& st, int h) {
@@ -804,7 +916,8 @@ Pose cuffBend(const RigState& st, int h) {
     if (!st.foreKnown[s]) return Pose{};
     const float x = s == 0 ? -1.f : 1.f;   // (the left's own frame -> the one it is drawn in, mirrored)
     const Vec3 at{x * st.foreEnd[s].x, st.foreEnd[s].y, st.foreEnd[s].z};
-    const Quat q = cuffTurn(kStraightWrist, {x * st.foreDir[s].x, st.foreDir[s].y, st.foreDir[s].z});
+    const Quat q = cuffTurn({x * st.foreLine[s].x, st.foreLine[s].y, st.foreLine[s].z},
+                            {x * st.foreTurnTo[s].x, st.foreTurnTo[s].y, st.foreTurnTo[s].z}, wristMost(st, s));
     return {q, at - q.rotate(at)};
 }
 
@@ -1188,6 +1301,8 @@ struct RigFrame {
     bool tracked[2];
     bool resting[2];   // AT REST: tracked as drawn only (restingHands): it never turns, leans or sizes the body
     Vec3 W[2];   // where each forearm reaches for: inside the gauntlet's cuff
+    Vec3 J[2];   // THE WRIST JOINT: the cuff's joint, as cuffPose places it (a plate gauntlet's: joint[k])
+    bool joint[2] = {false, false};
     float natural[2];   // each arm's length (tuned, not sized)
 };
 
@@ -1240,7 +1355,12 @@ RigFrame frameOf(const PlayerInput& in, const AvatarDesc& d) {
         // (THE LIVE HAND: yours, where it is posed; never a CONTROLLER drawn as its old fist, with no controller model:
         // its forearm ends in that fist, review 2026-12-03)
         if ((gk == 3 && g_ctlWristOn[k]) || round) liveWristOf(k, in.hand[k].grip, fw);
+        // (every plate gauntlet's arm alike, CLASSIC's too: its cuff is drawn where this forearm ends, main.cpp
+        // plateCuffAt. 381d136 had ended CLASSIC's at a point of its own with no wrist joint: its arm moved with the
+        // hand, the elbow up to 35 cm off GRAPPLER's on the owner's motion log, 2026-12-16)
         F.W[k] = in.hand[k].grip.transform(plateGauntlet(gk) && !round ? cuffPose(k == 0).transform(fe) : fw);
+        F.joint[k] = plateGauntlet(gk) && !round;
+        F.J[k] = in.hand[k].grip.transform(cuffPose(k == 0).transform({side * kCuffPivot.x, kCuffPivot.y, kCuffPivot.z}));
         F.natural[k] = length(K.elbow[k] - K.shoulder[k]) * T.upperLen + length(K.wrist[k] - K.elbow[k]) * T.foreLen;
     }
     return F;
@@ -1478,7 +1598,7 @@ Rig solveWith(const RigFrame& F, const PlayerInput& in, const AvatarDesc& d, con
                     Lf *= f;
                 }
             }
-            const Vec3 Wd = S + dir * clampf(dist, std::fabs(Lu - Lf) + 1e-3f, Lu + Lf - 2e-4f);
+            Vec3 Wd = S + dir * clampf(dist, std::fabs(Lu - Lf) + 1e-3f, Lu + Lf - 2e-4f);
             r.reachGap[k] = length(W - Wd);
             r.wrist[k] = W;   // (THE WRIST BENDS: the cuff turns about it)
             Vec3 E = elbowIK(S, Wd, Lu, Lf, pole);
@@ -1487,12 +1607,64 @@ Rig solveWith(const RigFrame& F, const PlayerInput& in, const AvatarDesc& d, con
             const TorsoShape& TS = kTorsoShape[bodyType(d)];
             const float thick = B.arm * T.armThick * T.armClearShare;
             E = elbowClear(TS, r.torso, F.scale, side, S, Wd, E, TS.upperArm * thick, TS.foreArm * thick, T.elbowAllow);
+            // THE WRIST JOINT (the owner's MOTION LOG, 2026-12-15, take 1 at 72-80 s: forearms crossed at the chest, the
+            // right controller pointing up toward its own shoulder): the forearm ended at a point fixed 13 cm back in the
+            // gauntlet along the straight wrist's line, so a hand the elbow can't get behind had its forearm run past the
+            // hand to that point and in from the far side, the wrist bent 156 degrees, the cuff (turned at most 90) an
+            // empty cup off the arm. A real forearm turns about the wrist's joint: from the elbow to the joint is a
+            // fixed length (the forearm and the joint's offset, p, in the straight wrist's frame), so the IK reaches for
+            // the joint and the forearm's end goes round it with the bend (o, turned as p is). Taken over from pivotFrom
+            // degrees of the straight wrist's bend: the joint moves from the forearm's end to the cuff's joint (no jump)
+            r.pivot[k] = W;
+            r.foreLine[k] = back;
+            r.pivotWeight[k] = 0.f;
+            Vec3 aim = Wd;   // (what the IK reached for: the shoulder-to-wrist line the elbow swings round)
+            float L2j = Lf;
+            Vec3 jo{0, 0, 0}, jline = back;   // (the joint's offset to the forearm's end, the elbow's way at a straight wrist)
+            if (T.wristPivot && F.joint[k] && length(E - Wd) > 1e-5f) {
+                const float b0 = rad2deg(std::acos(clampf(dot(normalize(E - Wd), back), -1.f, 1.f)));
+                // (an arm reaching out keeps its elbow straight, as FULL REACH draws it, and its reach: none from
+                // pivotReach of the arm's length, to the forearm's end or to the joint, whichever is further)
+                const Vec3 pf = W - F.J[k] + back * Lf;
+                const float extJ = length(F.J[k] - S) / (Lu + length(pf)), extW = dist / (Lu + Lf);
+                const float front = dot(W - S, fwd);
+                float wj = smooth01((b0 - T.pivotFrom) / std::max(1e-3f, T.pivotAt - T.pivotFrom)) *
+                           (1.f - smooth01((std::max(extJ, extW) - T.pivotReach[0]) / std::max(1e-3f, T.pivotReach[1] - T.pivotReach[0]))) *
+                           smooth01((front - T.pivotFront[0]) / std::max(1e-3f, T.pivotFront[1] - T.pivotFront[0]));
+                if (swing) {   // (eased: from where it was at the last tick of the rig's clock; every draw of a tick agrees)
+                    if (swing->time != swing->pivotNowAt[k]) {
+                        swing->pivotBase[k] = swing->pivotNowAt[k] < 0.0 ? wj : swing->pivotNow[k];
+                        swing->pivotBaseAt[k] = swing->pivotNowAt[k] < 0.0 ? swing->time : swing->pivotNowAt[k];
+                        swing->pivotNowAt[k] = swing->time;
+                    }
+                    const float most = T.pivotRate * clampf(float(swing->time - swing->pivotBaseAt[k]), 0.f, 0.1f);
+                    wj = swing->pivotBase[k] + clampf(wj - swing->pivotBase[k], -most, most);
+                    swing->pivotNow[k] = wj;
+                }
+                if (wj > 0.f) {
+                    const Vec3 Jw = lerp(W, F.J[k], wj);
+                    jo = W - Jw;
+                    const Vec3 p = jo + back * Lf;
+                    L2j = length(p);
+                    jline = p / L2j;
+                    const Vec3 SJ = Jw - S;
+                    const float dj = length(SJ);
+                    const Vec3 dirJ = dj > 1e-5f ? SJ / dj : dir;
+                    aim = S + dirJ * clampf(dj, std::fabs(Lu - L2j) + 1e-3f, Lu + L2j - 2e-4f);
+                    E = elbowIK(S, aim, Lu, L2j, pole);
+                    E = elbowClear(TS, r.torso, F.scale, side, S, aim, E, TS.upperArm * thick, TS.foreArm * thick, T.elbowAllow);
+                    r.reachGap[k] = length(Jw - aim);
+                    r.pivot[k] = Jw;
+                    r.foreLine[k] = jline;
+                    r.pivotWeight[k] = wj;
+                }
+            }
             // ELBOW SWING (the jump rope's MOTION LOG, 2026-11-27): where the elbow wants to be round the shoulder-to-
             // wrist line, for stepRig (r.elbowWant, torso space); and where it is, from the state: it swings round that
             // line no faster than RigTuning elbowSwing. Every rule above that picks the elbow's side (the straight wrist,
             // the hang, out behind, out of the body) can flip at some hand: a real elbow swings there, it doesn't jump
             {
-                const Vec3 sw = Wd - S;
+                const Vec3 sw = aim - S;
                 const float sl = length(sw);
                 if (sl > 1e-4f) {
                     const Vec3 n = sw / sl, C = S + n * dot(E - S, n), u = E - C;
@@ -1511,13 +1683,25 @@ Rig solveWith(const RigFrame& F, const PlayerInput& in, const AvatarDesc& d, con
                             // from where it is. Where it's going may itself not clear, the hand inside the body)
                             if (T.swingClear && length(E - Et) > 0.002f) {
                                 const float ur = TS.upperArm * thick, fr = TS.foreArm * thick;
-                                const float dE = armInTorso(TS, r.torso, F.scale, S, E, Wd, ur, fr);
-                                if (dE > std::max(T.elbowAllow, armInTorso(TS, r.torso, F.scale, S, Et, Wd, ur, fr)) + 0.002f)
-                                    E = elbowClear(TS, r.torso, F.scale, side, S, Wd, E, ur, fr, T.elbowAllow);
+                                const float dE = armInTorso(TS, r.torso, F.scale, S, E, aim, ur, fr);
+                                if (dE > std::max(T.elbowAllow, armInTorso(TS, r.torso, F.scale, S, Et, aim, ur, fr)) + 0.002f)
+                                    E = elbowClear(TS, r.torso, F.scale, side, S, aim, E, ur, fr, T.elbowAllow);
                             }
                         }
                     }
                 }
+            }
+            // THE WRIST JOINT: the forearm's end, round the joint with the bend (the elbow where it is now)
+            {
+                const Vec3 to = E - aim;
+                const Vec3 f = length(to) > 1e-5f ? to / length(to) : jline;
+                if (r.pivotWeight[k] > 0.f) {
+                    const Quat R = fromTo(jline, f);
+                    Wd = aim + R.rotate(jo);
+                    r.wrist[k] = r.pivot[k] + R.rotate(jo);
+                }
+                r.foreTo[k] = f;
+                r.wristBend[k] = rad2deg(std::acos(clampf(dot(f, r.foreLine[k]), -1.f, 1.f)));
             }
             // INSIDE OUT (the owner, 2026-11-27, arm circles in the builder's mirror: "at a specific point in the rotation
             // the elbows flip inside out"; the owner's MOTION LOG take, at the bottom of each circle):
@@ -1531,7 +1715,7 @@ Rig solveWith(const RigFrame& F, const PlayerInput& in, const AvatarDesc& d, con
             //   elbow, a few millimetres off the line, turned it any way in a frame, 100 degrees and more)
             Vec3 inner = fwd;
             {
-                const Vec3 sw = Wd - S;
+                const Vec3 sw = aim - S;
                 const float sl = length(sw);
                 if (sl > 1e-4f) {
                     const Vec3 n = sw / sl, u = E - (S + n * dot(E - S, n));
@@ -1584,7 +1768,10 @@ Rig solveWith(const RigFrame& F, const PlayerInput& in, const AvatarDesc& d, con
         const float neutral = side * 1.0471976f, rel = wrapAngle(roll - neutral);
         roll = neutral + rel;
         r.roll[k] = roll;
-        const float fade = 1.f - smooth01((std::fabs(rel) - 2.356194f) / (kPi - 2.356194f));
+        // (THE WRIST JOINT: none once the joint has taken over. The hand's turn is the joint's and the cuff's then: her
+        // 98.05 s, the forearm turned 30-90 degrees off the controller's line, its skin twisted at the elbow by the
+        // controller's top opened the forearm's end there to the camera, a cut rim between the bracer and the upper arm)
+        const float fade = (1.f - smooth01((std::fabs(rel) - 2.356194f) / (kPi - 2.356194f))) * (1.f - r.pivotWeight[k]);
         float* t = r.twist;
         const float v[4][4] = {{K.elbow[k].x, K.elbow[k].y, K.elbow[k].z, 1.f / (0.96f * std::max(1e-8f, dot(dv, dv)))},
                                {dv.x, dv.y, dv.z, roll * fade},
@@ -2102,7 +2289,7 @@ void stepRig(RigState& st, const PlayerInput& in, const AvatarDesc& d, double no
                 };
                 const float other = ang > 0.f ? ang - 2.f * kPi : ang + 2.f * kPi;
                 const float dShort = deepest(ang);
-                if (T.swingLong && dShort > T.elbowAllow + 0.01f && deepest(other) < dShort - 0.01f) ang = other;
+                if ((T.swingLong || want.pivotWeight[k] > 0.f) && dShort > T.elbowAllow + 0.01f && deepest(other) < dShort - 0.01f) ang = other;
             }
             ang = clampf(ang, -most, most);
             st.elbowDir[k] = p * std::cos(ang) + v * std::sin(ang);
@@ -2166,11 +2353,10 @@ void drawList(const Rig& r, const PlayerInput& in, const AvatarDesc& din, std::v
     if (fullDress(d.suit)) {}   // PELURU LAYERED DRESS, QIPAO, POODLE SKIRT: their skirts in the LOWER BODY's place (nothing under it)
     else if (ownLower(d.suit, d.lower))   // VECTOR and NIGHTFORGE: their own shorts; the TUXEDO: its own lower bodies
         { std::snprintf(name, sizeof name, "av_sbottom_%d_%d_%c", d.suit, d.lower, bk); add(name, I, false, PART_SKINNED); }
-    else if (d.lower) {   // (the HOPLITE PTERUGES with a country: its leather in the flag's main colour)
+    else {   // (the HOPLITE PTERUGES with a country: its leather in the flag's main colour; never NONE: sanitize)
         std::snprintf(name, sizeof name, nationOf(d) && d.lower == kLowerHoplite ? "av_bottom_%dc_%c" : "av_bottom_%d_%c", d.lower, bk);
         add(name, I, false, PART_SKINNED);
     }
-    else { std::snprintf(name, sizeof name, "av_wfade_%c", bk); add(name, I, false, PART_SKINNED); }
     const bool kitGear = nationOf(d) && d.headgear == kGearHoplite;   // (the HOPLITE HELM with a country: its shell the flag's)
     if (d.headgear) { std::snprintf(name, sizeof name, kitGear ? "av_gear_%dc_%c" : "av_gear_%d_%c", d.headgear, bk); add(name, head, false); }
     if (d.headgear == kGearScarab && !lod) {   // SCARAB: its antennae, which swing as hair does

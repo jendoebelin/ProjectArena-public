@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Project Arena FAQ</title>
+<meta name="claude:search" content="A player FAQ for the VR game Project Arena. Each question gives the path through the in-game menu as a row of button-shaped steps and shows the real menu page with the button to press lit. Covers voice chat, rules and effort levels, hosting and joining rooms, saved settings, stats, replays, controls and reports.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Inter:wght@400;600;700&display=swap">
+<style>
+:root{color-scheme:dark;--bg:#07111c;--panel:#0f2133;--btn:#2a3848;--ink:#e6f1fa;--dim:#9bb3c7;--cyan:#3ba7e1;--glow:#7fd8ff;--line:#1d3a55;--orange:#f08a2c}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+html{scroll-padding-top:64px}
+a{color:var(--glow)}
+.wrap{max-width:1100px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+header{background:radial-gradient(ellipse at 70% 0%,#123a5c 0%,var(--bg) 70%);padding-block:max(28px,env(safe-area-inset-top,0px)) 8px}
+.hero{display:grid;gap:20px}
+h1{font:400 clamp(36px,6vw,52px)/1.05 "Share Tech Mono",monospace;color:var(--glow);margin:0 0 12px;text-shadow:0 0 18px #3ba7e166}
+.lead{font-size:17px;color:var(--ink);margin:0 0 10px;max-width:34em}
+.note{font-size:14px;color:var(--dim);margin:0}
+.hero img{width:100%;height:auto;max-width:1100px;border-radius:8px;border:2px solid var(--cyan);box-shadow:0 0 30px #3ba7e144}
+nav.toc{position:sticky;top:env(safe-area-inset-top,0px);z-index:5;background:#07111cee;backdrop-filter:blur(6px);border-bottom:1px solid var(--line);margin-top:20px}
+nav.toc .wrap{display:flex;gap:8px;overflow-x:auto;padding-block:10px}
+nav.toc a{flex:none;font:15px "Share Tech Mono",monospace;text-decoration:none;color:var(--ink);background:var(--btn);padding:8px 12px;border-radius:4px}
+nav.toc a:hover,nav.toc a:focus-visible{background:var(--cyan);outline:none}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);background:var(--bg);z-index:10}
+main{padding-block:12px 60px}
+h2{font:400 30px/1.1 "Share Tech Mono",monospace;color:var(--glow);margin:48px 0 6px;padding-top:8px;border-top:1px solid var(--line)}
+.q{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:18px 18px 14px;margin:16px 0}
+h3{margin:0 0 8px;font-size:19px;line-height:1.3;text-wrap:balance}
+.q p,.q ul{margin:0 0 10px;max-width:70ch}
+.q ul{padding-left:1.2em}
+.trail{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0 12px}
+.trail span{font:15px/1 "Share Tech Mono",monospace;background:var(--btn);color:var(--ink);padding:8px 10px;border-radius:3px;white-space:nowrap}
+.trail span:last-child{background:var(--cyan);color:#fff}
+.trail i{color:var(--dim);font-style:normal}
+.shots{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;padding-bottom:6px}
+figure{margin:0;flex:0 0 min(100%,520px);scroll-snap-align:start}
+.shots figure:only-child{flex-basis:min(100%,640px)}
+figure img{width:100%;height:auto;display:block;border-radius:6px;border:1px solid var(--line)}
+figcaption{font-size:14px;color:var(--dim);padding-top:4px}
+.ver{display:inline-block;font:13px "Share Tech Mono",monospace;color:var(--orange);border:1px solid var(--orange);border-radius:3px;padding:1px 6px;margin-left:6px;vertical-align:2px}
+kbd{font:14px "Share Tech Mono",monospace;background:var(--btn);padding:2px 6px;border-radius:3px}
+footer{color:var(--dim);font-size:14px;border-top:1px solid var(--line);padding-block:20px 40px}
+
+</style>
+</head>
+<body>
+<header>
+ <div class="wrap hero">
+  <div>
+   <h1>Project Arena FAQ</h1>
+   <p class="lead">Where everything lives. Each answer shows the path through the menu, then the real page with the button to press lit up.</p>
+   <p class="note">Written for version 0.3.31 on Quest and PC. PICO's store copy is still 0.3.26.1 until its update is approved, so answers marked <span class="ver">0.3.30+</span> aren't on PICO yet.</p>
+  </div>
+  <img src="img/title.jpg" alt="The Project Arena main menu, with the side menu on the left and the player's avatar on the right" width="1280" height="720">
+ </div>
+ <nav class="toc" aria-label="Sections"><div class="wrap">
+  <a href="#around">Getting around</a><a href="#rules">Rules and rooms</a><a href="#others">Playing with others</a><a href="#voice">Voice</a><a href="#yours">Your settings and stats</a><a href="#practice">Practice and replays</a><a href="#comfort">Comfort and controls</a><a href="#help">Help</a>
+ </div></nav>
+</header>
+
+<main class="wrap">
+
+<h2 id="around">Getting around</h2>
+
+<div class="q">
+ <h3>How do I open the menu?</h3>
+ <ul>
+  <li><b>Quest and PICO controllers:</b> press the menu button on the left controller. Point with your pointer hand and pull the trigger to pick.</li>
+  <li><b>Bare hands:</b> the headset's menu pinch on your left palm. Your hand points at the menu too.</li>
+  <li><b>PC VR:</b> Index: left <kbd>B</kbd>. Vive, Windows Mixed Reality and Quest over Link: the left menu button.</li>
+ </ul>
+ <p>The game starts in the lobby, on a balcony over the practice court. Point at the court to play the bot straight away.</p>
+</div>
+
+<div class="q">
+ <h3>What's on the side menu?</h3>
+ <p>It's always on the left of the menu: <b>LOBBY</b> takes you back to the balcony, <b>MAIN MENU</b>, <b>PRACTICE</b>, <b>MULTIPLAYER</b>, <b>SPECTATE</b>, <b>AVATAR</b>, <b>MY STATS</b>, <b>SETTINGS</b>, <b>REPORT PLAYER</b>, <b>REPORT BUG</b>, <b>HOW TO PLAY</b> and <b>QUIT GAME</b> (press it twice). The page you're on is lit. Greyed-out buttons can't be used right now: SPECTATE while you're in a room, for example, or REPORT PLAYER when nobody else is around.</p>
+ <div class="shots"><figure><img src="img/title_multi.jpg" alt="Main menu with the side menu on the left" loading="lazy" width="1280" height="720"><figcaption>The side menu, left. MY BESTS, your training scores, folds out beside it.</figcaption></figure></div>
+</div>
+
+<div class="q">
+ <h3>How do I see other players' names?</h3>
+ <p><b>Click the left thumbstick</b> to turn names over players' heads on or off. The game tells you <b>PLAYERS' NAMES ON</b> or <b>OFF</b>. They start off each time you play. While you wait in a room the same click shows the queue screen. The click can be moved to another button (see <a href="#buttons">changing buttons</a>).</p>
+ <p>You don't need names on to see who you're playing: <b>the arena's big screen always shows both players' names</b> above the score.</p>
+ <p>A bot is always labelled <b>BOT</b>, on the big screen and over its head. Nothing stops a person from naming themselves BOT, though. If a "bot" talks back, it probably isn't one.</p>
+ <div class="shots">
+  <figure><img src="img/nametag.jpg" alt="An orange player with the name MOJO floating over their head" loading="lazy" width="1200" height="800"><figcaption>A name over a player's head, after a click of the left stick.</figcaption></figure>
+  <figure><img src="img/bigscreen.jpg" alt="The arena's big screen showing PLAYER 3, MOJO 2" loading="lazy" width="1440" height="810"><figcaption>The big screen above the court: both names, always.</figcaption></figure>
+  <figure><img src="img/help.jpg" alt="The HOW TO PLAY page listing left stick click: players' names" loading="lazy" width="1280" height="720"><figcaption>HOW TO PLAY lists the buttons, names included.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>How do I re-centre my view?</h3>
+ <p><kbd>B</kbd> or a click of the right thumbstick. On PICO, <kbd>B</kbd> or hold the Home button.</p>
+</div>
+
+<h2 id="rules">Rules and rooms</h2>
+
+<div class="q">
+ <h3>What's the difference between the simple and the full setup, and how do I switch?</h3>
+ <p>Every room's page has two tabs at the top. <b>SIMPLE SETUP</b> is a few ready-made matches: three cards to pick (knuckle guards, shields, and a timer or rounds) and one effort level. <b>CUSTOM SETTINGS</b> is every option, one by one. Press the other tab to switch. The game remembers which one you used last.</p>
+ <div class="trail"><span>MAIN MENU</span><i>›</i><span>PLAY PRACTICE</span><i>›</i><span>pick a room</span><i>›</i><span>CUSTOM SETTINGS</span></div>
+ <p>For a room you host, it's the same page: <b>MULTIPLAYER › HOST A ROOM</b>.</p>
+ <div class="shots">
+  <figure><img src="img/card_custom.jpg" alt="SQUARE's simple setup page, the CUSTOM SETTINGS tab lit" loading="lazy" width="1280" height="720"><figcaption>SIMPLE SETUP: the CUSTOM SETTINGS tab is at the top.</figcaption></figure>
+  <figure><img src="img/custom_simple.jpg" alt="SQUARE's custom settings page, the SIMPLE SETUP tab lit" loading="lazy" width="1280" height="720"><figcaption>CUSTOM SETTINGS: SIMPLE SETUP takes you back.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>What do LESSER, STANDARD and HARDER change? <span class="ver">0.3.30+</span></h3>
+ <p>The effort level sets how the ball plays. It never changes the knuckle guards, the shields or the clock.</p>
+ <ul>
+  <li><b>LESSER:</b> the walls take more of the ball's speed. This was the standard up to 0.3.29.</li>
+  <li><b>STANDARD:</b> lively walls with grip, help with banks and curves, natural throws, a little aim assist.</li>
+  <li><b>HARDER:</b> firmer throws, full-effort punches, classic walls, faster strikes, less ball growth, low aim assist.</li>
+ </ul>
+ <p>If you've changed these on CUSTOM SETTINGS, none of the three is lit. <b>ALL STANDARD</b> puts everything back as the rules have it. FIREBALL BLITZ has no effort card: its simple page has TEAMS, FIREBALLS and HEALTH instead.</p>
+ <div class="shots"><figure><img src="img/card_effort.jpg" alt="The effort buttons LESSER, STANDARD, HARDER on the simple setup page" loading="lazy" width="1280" height="720"><figcaption>The effort row, under the three cards. The bar at the foot says what the lit one does.</figcaption></figure></div>
+</div>
+
+<div class="q">
+ <h3>How do I turn knuckle guards on or off?</h3>
+ <div class="trail"><span>PLAY PRACTICE</span><i>›</i><span>pick a room</span><i>›</i><span>KNUCKLE GUARDS</span></div>
+ <p>On SIMPLE SETUP it's the first card: press it to flip between <b>KNUCKLE GUARDS</b> and <b>NO KNUCKLE GUARDS</b>. On CUSTOM SETTINGS it's <b>KNUCKLES: ON / OFF</b>. Then <b>START PRACTICE</b>, or <b>OPEN MY ARENA</b> when you host. In someone else's room, the host decides (see <a href="#change-room">changing rules in a room</a>).</p>
+ <div class="shots">
+  <figure><img src="img/card_knuckle.jpg" alt="The KNUCKLE GUARDS card lit" loading="lazy" width="1280" height="720"><figcaption>SIMPLE SETUP: the KNUCKLE GUARDS card.</figcaption></figure>
+  <figure><img src="img/custom_knuckles.jpg" alt="KNUCKLES: ON lit on custom settings" loading="lazy" width="1280" height="720"><figcaption>CUSTOM SETTINGS: KNUCKLES: ON / OFF.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>How do shields work, and how do I change them?</h3>
+ <p>The second card: <b>SHIELDS</b> (hold a charged ball to raise one), <b>NO SHIELDS</b>, or <b>SHIELDS: MAIDEN</b> (up whenever you hold your ball). CUSTOM SETTINGS names them <b>SHIELDS: ON</b>, <b>OFF (HOTDOG)</b> and <b>ALWAYS (MAIDEN)</b>, and adds <b>SHIELD SIZE</b>.</p>
+ <div class="shots"><figure><img src="img/card_shields.jpg" alt="The SHIELDS card lit" loading="lazy" width="1280" height="720"><figcaption>The SHIELDS card.</figcaption></figure></div>
+</div>
+
+<div class="q">
+ <h3>What are the rooms, and how do I pick one?</h3>
+ <p><b>SQUARE</b> and <b>DIAMOND</b> are for two players, <b>FOUR CORNERS</b> for four, and <b>FIREBALL BLITZ</b> for up to four. PLAY PRACTICE or HOST A ROOM opens <b>CHOOSE A ROOM</b>. From a room's page, <b>OTHER ROOM</b> takes you back to the choice.</p>
+ <div class="shots"><figure><img src="img/choose_room.jpg" alt="CHOOSE A ROOM with four room pictures" loading="lazy" width="1280" height="720"><figcaption>CHOOSE A ROOM.</figcaption></figure></div>
+</div>
+
+<div class="q">
+ <h3>What are BALL FEEL and BOUNCES &amp; POWER?</h3>
+ <p>Both are on CUSTOM SETTINGS. <b>BALL FEEL</b> changes only how the ball looks (core, glow, spin, weight); it never changes play. <b>BOUNCES &amp; POWER</b> holds the walls, wall grip, bank and curve assist, throw power, knuckle returns and the gutter. It tells you which effort level your choices match, or CUSTOM. <b>BACK TO STANDARD</b> on either page undoes your changes.</p>
+</div>
+
+<h2 id="others">Playing with others</h2>
+
+<div class="q">
+ <h3>How do I host a room?</h3>
+ <div class="trail"><span>MULTIPLAYER</span><i>›</i><span>HOST A ROOM</span><i>›</i><span>pick a room</span><i>›</i><span>OPEN MY ARENA</span></div>
+ <p>With <b>SETTINGS › BOT FILLS IN: ON</b>, a bot plays you until someone joins.</p>
+ <div class="shots">
+  <figure><img src="img/rooms_host.jpg" alt="The MULTIPLAYER page, HOST A ROOM lit" loading="lazy" width="1280" height="720"><figcaption>MULTIPLAYER: HOST A ROOM.</figcaption></figure>
+  <figure><img src="img/settings_botfill.jpg" alt="SETTINGS, BOT FILLS IN lit" loading="lazy" width="1280" height="720"><figcaption>SETTINGS: BOT FILLS IN.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>How do I join a room?</h3>
+ <div class="trail"><span>MULTIPLAYER</span><i>›</i><span>JOIN &lt;host's name&gt;</span><i>›</i><span>JOIN QUEUE</span></div>
+ <p>The open rooms are listed on the right of the MULTIPLAYER page, each with its rules. Joining puts you in the waiting area. Press the red <b>JOIN QUEUE</b> button to play. <b>ONLINE: ON</b> is the community server, where Quest, PICO and PC players meet. <b>ONLINE: OFF (LAN)</b> only finds games on your own network. A match between two people starts when you bump fists (hold the trigger), or after 10 seconds.</p>
+</div>
+
+<div class="q" id="change-room">
+ <h3>Do I have to leave the room to change the rules or the room?</h3>
+ <p><b>The host doesn't.</b> Open the room's page from either path:</p>
+ <div class="trail"><span>MULTIPLAYER</span><i>›</i><span>CHANGE ROOM</span></div>
+ <div class="trail"><span>SETTINGS</span><i>›</i><span>ROOM: …</span></div>
+ <p>Everything can change there: the room itself (<b>OTHER ROOM</b>), timed match or rounds, knuckle guards, shields, the effort level and every custom option. With no match on, <b>APPLY</b> takes effect at once. During a match you choose:</p>
+ <ul>
+  <li><b>APPLY TO NEXT MATCH:</b> this match plays on.</li>
+  <li><b>APPLY NOW &amp; START NEW MATCH:</b> this match ends with no result, and a new one starts.</li>
+ </ul>
+ <p><b>A guest can't change a room's rules</b>: ROOM is greyed out for guests. Ask the host, or send them your settings (next question). Your own voice, graphics, controller and passthrough settings work anywhere.</p>
+ <p>The host can also hand the room over: <b>MULTIPLAYER › HAND OFF HOST › MAKE &lt;name&gt; HOST</b>.</p>
+ <div class="shots"><figure><img src="img/settings_room.jpg" alt="SETTINGS, the ROOM button lit" loading="lazy" width="1280" height="720"><figcaption>SETTINGS: ROOM opens your room's page.</figcaption></figure></div>
+</div>
+
+<div class="q">
+ <h3>Can I send my settings to a friend? <span class="ver">0.3.30+</span></h3>
+ <p>Yes, one of your MY SAVES. A guest uses <b>MULTIPLAYER › SEND MY SETTINGS</b>. A host or practice player uses <b>SEND</b> beside a slot on MY SAVES. The other player's game asks first: <b>SAVE AS 1, 2, 3</b> or <b>NO THANKS</b>. The settings go into their MY SAVES and change nothing until they load them. Both of you need 0.3.30 or later.</p>
+ <div class="shots">
+  <figure><img src="img/saves_send.jpg" alt="MY SAVES with SEND beside each slot" loading="lazy" width="1280" height="720"><figcaption>MY SAVES: SEND beside each slot.</figcaption></figure>
+  <figure><img src="img/send_offer.jpg" alt="The page a player sees when settings are sent to them" loading="lazy" width="1280" height="720"><figcaption>What your friend sees.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>How do I watch a match without playing?</h3>
+ <div class="trail"><span>SPECTATE</span><i>›</i><span>pick a game</span></div>
+ <p>From the side menu, or <b>MULTIPLAYER › SPECTATE GAMES</b>. Fly with one stick and turn with the other. <b>DIRECTOR TOOLS</b> lets you place your own cameras. <b>JOIN THIS ARENA</b> joins the game you're watching. SPECTATE is greyed out while you're in a room.</p>
+ <div class="shots"><figure><img src="img/spectate.jpg" alt="The spectate page" loading="lazy" width="1280" height="720"><figcaption>SPECTATE.</figcaption></figure></div>
+</div>
+
+<h2 id="voice">Voice</h2>
+
+<div class="q">
+ <h3>I don't like push to talk. Can my mic be always on?</h3>
+ <div class="trail"><span>SETTINGS</span><i>›</i><span>VOICE AND MUTES</span><i>›</i><span>VOICE: OPEN MIC</span></div>
+ <p>Press <b>VOICE: PUSH TO TALK</b> until it reads <b>VOICE: OPEN MIC</b>. Press again for <b>VOICE: OFF</b>. Only people at your arena can hear you. With push to talk on bare hands, point one finger out to talk, or hold your hand like a phone.</p>
+ <div class="shots">
+  <figure><img src="img/settings_voice.jpg" alt="SETTINGS, VOICE AND MUTES lit" loading="lazy" width="1280" height="720"><figcaption>Step 1: SETTINGS › VOICE AND MUTES.</figcaption></figure>
+  <figure><img src="img/voice_mode.jpg" alt="VOICE CHAT page, VOICE: PUSH TO TALK lit" loading="lazy" width="1280" height="720"><figcaption>Step 2: press VOICE until it reads OPEN MIC.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>How do I change my talk button?</h3>
+ <div class="trail"><span>SETTINGS</span><i>›</i><span>VOICE AND MUTES</span><i>›</i><span>TALK BUTTON</span></div>
+ <p>It's the left grip at first. <b>TALK BUTTON</b> opens the BUTTONS page, where you give the TALK job to any button.</p>
+ <div class="shots"><figure><img src="img/voice_talkbtn.jpg" alt="TALK BUTTON: LEFT GRIP lit" loading="lazy" width="1280" height="720"><figcaption>TALK BUTTON.</figcaption></figure></div>
+</div>
+
+<div class="q">
+ <h3>How do I mute someone?</h3>
+ <div class="trail"><span>REPORT PLAYER</span><i>›</i><span>pick them</span><i>›</i><span>MUTE</span></div>
+ <p>Muting doesn't send a report, unless you press SEND REPORT as well. To unmute, use <b>SETTINGS › VOICE AND MUTES › MUTED PLAYERS</b>. The VOICE AND MUTES page also has <b>MUTE ALL</b> and separate switches for <b>SPECTATORS</b> and <b>OTHER PLAYERS</b>. A host's <b>ROOM TALK: PRIVATE</b> keeps spectators from hearing the room.</p>
+ <div class="shots">
+  <figure><img src="img/voice_muted.jpg" alt="MUTED PLAYERS lit" loading="lazy" width="1280" height="720"><figcaption>MUTED PLAYERS: unmute here.</figcaption></figure>
+  <figure><img src="img/voice_muteall.jpg" alt="MUTE ALL lit" loading="lazy" width="1280" height="720"><figcaption>MUTE ALL.</figcaption></figure>
+ </div>
+</div>
+
+<h2 id="yours">Your settings and stats</h2>
+
+<div class="q">
+ <h3>How do I save my custom settings?</h3>
+ <p><b>Your settings save themselves</b> as you change them, and they're still there next time you play. SAVE AND BACK just leaves the page.</p>
+ <p>To keep a few setups to switch between, use <b>MY SAVES</b>, top right of any room's page. Each room has 3 slots: <b>SAVE HERE</b> stores what you have now, and <b>LOAD SAVE</b> brings it back. A loaded save starts with your next START or APPLY.</p>
+ <div class="trail"><span>PLAY PRACTICE</span><i>›</i><span>pick a room</span><i>›</i><span>MY SAVES</span><i>›</i><span>SAVE HERE</span></div>
+ <div class="shots">
+  <figure><img src="img/card_saves.jpg" alt="The room page, MY SAVES lit" loading="lazy" width="1280" height="720"><figcaption>Step 1: MY SAVES, top right.</figcaption></figure>
+  <figure><img src="img/saves.jpg" alt="MY SAVES page, SAVE HERE lit" loading="lazy" width="1280" height="720"><figcaption>Step 2: SAVE HERE, or LOAD SAVE.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>How do I put everything back to normal?</h3>
+ <p>Each settings page has <b>DEFAULTS</b>. Press it twice. It resets that page only, and never touches your name, avatar or stats. For a room's rules, use <b>ALL STANDARD</b> on SIMPLE SETUP or <b>DEFAULTS</b> on CUSTOM SETTINGS.</p>
+ <div class="shots"><figure><img src="img/settings_defaults.jpg" alt="SETTINGS, DEFAULTS lit" loading="lazy" width="1280" height="720"><figcaption>DEFAULTS, bottom right of each page.</figcaption></figure></div>
+</div>
+
+<div class="q">
+ <h3>Where do I see my stats?</h3>
+ <div class="trail"><span>MY STATS</span><i>›</i><span>CAREER</span><i>/</i><span>EFFORT</span></div>
+ <ul>
+  <li><b>CAREER:</b> your online matches against people: win rate, throw accuracy, blocks, top throw speed. Other players can see these in the game. DELETE MY STATS removes them.</li>
+  <li><b>EFFORT</b> <span class="ver">0.3.29+</span>: what your body did while you played, with a heat map of the parts that worked hardest, for LAST MATCH, TODAY, ALL TIME or BY LEVEL. It's kept on your headset only.</li>
+ </ul>
+ <p>Metric or standard units are switched on this page.</p>
+ <div class="shots">
+  <figure><img src="img/title_stats.jpg" alt="Side menu, MY STATS lit" loading="lazy" width="1280" height="720"><figcaption>Step 1: MY STATS on the side menu.</figcaption></figure>
+  <figure><img src="img/stats.jpg" alt="MY STATS CAREER dashboard" loading="lazy" width="1280" height="720"><figcaption>CAREER (sample numbers).</figcaption></figure>
+  <figure><img src="img/effort.jpg" alt="MY STATS EFFORT with a body heat map" loading="lazy" width="1280" height="720"><figcaption>EFFORT (sample numbers).</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>How do I change my avatar or my name?</h3>
+ <div class="trail"><span>MAIN MENU</span><i>›</i><span>CUSTOMIZE AVATAR</span></div>
+ <div class="trail"><span>MAIN MENU</span><i>›</i><span>CHANGE NAME</span></div>
+ <p>Either can be done only outside a room: leave the room first. The avatar builder has country flags and team kits, body, suit, colours and more. Your <b>SIDE COLOR</b> sets the colour of your end and your ball. <b>MY LOOKS</b> keeps 3 outfits to switch between.</p>
+ <div class="shots">
+  <figure><img src="img/title_avatar.jpg" alt="Main menu, CUSTOMIZE AVATAR lit" loading="lazy" width="1280" height="720"><figcaption>CUSTOMIZE AVATAR.</figcaption></figure>
+  <figure><img src="img/title_name.jpg" alt="Main menu, CHANGE NAME lit" loading="lazy" width="1280" height="720"><figcaption>CHANGE NAME.</figcaption></figure>
+ </div>
+</div>
+
+<h2 id="practice">Practice and replays</h2>
+
+<div class="q">
+ <h3>How do I practise against a bot?</h3>
+ <div class="trail"><span>MAIN MENU</span><i>›</i><span>PLAY PRACTICE</span><i>›</i><span>pick a room</span><i>›</i><span>START PRACTICE</span></div>
+ <p>The bot row on the room's page sets its level. <b>MATCH MY LEVEL</b> lets the game choose. From the lobby you can also just point at the court.</p>
+ <div class="shots"><figure><img src="img/title.jpg" alt="Main menu, PLAY PRACTICE lit" loading="lazy" width="1280" height="720"><figcaption>PLAY PRACTICE.</figcaption></figure></div>
+</div>
+
+<div class="q">
+ <h3>Are there lessons?</h3>
+ <div class="trail"><span>MAIN MENU</span><i>›</i><span>TRAINING</span></div>
+ <p>Three tracks: throwing, blocking and dodging. Pass a lesson to open the next in its track. Lessons have videos (SHOW ME HOW) and a leaderboard on your headset. Training works offline only.</p>
+ <div class="shots">
+  <figure><img src="img/title_training.jpg" alt="Main menu, TRAINING lit" loading="lazy" width="1280" height="720"><figcaption>TRAINING.</figcaption></figure>
+  <figure><img src="img/trainlist.jpg" alt="The training lesson list" loading="lazy" width="1280" height="720"><figcaption>The lessons.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>How do I save a replay or a clip?</h3>
+ <div class="trail"><span>MULTIPLAYER</span><i>›</i><span>REPLAYS</span><i>›</i><span>SAVE THIS MATCH</span></div>
+ <p>With <b>REPLAYS: ON</b>, your last match is kept on your headset. <b>SAVE THIS MATCH</b> keeps it in <b>MY REPLAYS</b>, which holds 5; star one so it isn't pushed out. While watching, <b>SAVE CLIP TO HEADSET</b> makes a 30-second video, wide or tall, in the headset's Movies › Project Arena folder. <b>SAVE SCORE CARD</b> puts a picture of the result in Pictures. Replays never include voices.</p>
+ <div class="shots">
+  <figure><img src="img/replays.jpg" alt="REPLAYS page, SAVE THIS MATCH lit" loading="lazy" width="1280" height="720"><figcaption>REPLAYS: SAVE THIS MATCH.</figcaption></figure>
+  <figure><img src="img/myreplays.jpg" alt="MY REPLAYS list" loading="lazy" width="1280" height="720"><figcaption>MY REPLAYS.</figcaption></figure>
+  <figure><img src="img/myclips.jpg" alt="MY REPLAYS clips tab" loading="lazy" width="1280" height="720"><figcaption>CLIPS, with how to get them off the headset.</figcaption></figure>
+ </div>
+</div>
+
+<h2 id="comfort">Comfort and controls</h2>
+
+<div class="q" id="buttons">
+ <h3>Can I change what the buttons do?</h3>
+ <div class="trail"><span>SETTINGS</span><i>›</i><span>CONTROLLERS</span><i>›</i><span>BUTTONS</span></div>
+ <p>Press any button on the list to give it another job (talk, names, re-centre, peek and more). <b>LEFT-HANDED</b> swaps everything over. <b>POINTER</b> on the CONTROLLERS page picks which hand points at menus.</p>
+ <div class="shots">
+  <figure><img src="img/ctl_buttons.jpg" alt="CONTROLLERS page, BUTTONS lit" loading="lazy" width="1280" height="720"><figcaption>Step 1: CONTROLLERS › BUTTONS.</figcaption></figure>
+  <figure><img src="img/buttons.jpg" alt="The BUTTONS page" loading="lazy" width="1280" height="720"><figcaption>Step 2: each button's job.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>Can I play with bare hands?</h3>
+ <div class="trail"><span>SETTINGS</span><i>›</i><span>CONTROLLERS</span><i>›</i><span>HANDS</span></div>
+ <p>On Quest, yes. <b>HANDS: GRAB</b> catches with a closed hand and <b>PINCH</b> with a pinch. <b>OFF</b> leaves your hands for the menus only. <b>HAND SETTINGS</b> has faster tracking, how a throw lets go, and <b>HAND + CONTROLLER</b>: one bare hand beside a controller, which can switch on by itself when a controller's battery dies. These buttons are greyed out on headsets without hand tracking.</p>
+ <div class="shots">
+  <figure><img src="img/ctl_hands.jpg" alt="CONTROLLERS page, HANDS lit" loading="lazy" width="1280" height="720"><figcaption>HANDS.</figcaption></figure>
+  <figure><img src="img/hands.jpg" alt="The HAND SETTINGS page" loading="lazy" width="1280" height="720"><figcaption>HAND SETTINGS.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>The game looks choppy, or the flashes bother my eyes. What helps?</h3>
+ <div class="trail"><span>SETTINGS</span><i>›</i><span>GRAPHICS AND VIEW</span></div>
+ <p><b>HIT EFFECTS: SOFT</b> or <b>LOW</b> makes hits gentler for players sensitive to light. For a steadier frame rate, set <b>SMOOTH EDGES</b> lower or <b>FOVEATION</b> higher; both cost a little sharpness. The field of view can be narrowed too.</p>
+ <div class="shots">
+  <figure><img src="img/settings_gfx.jpg" alt="SETTINGS, GRAPHICS AND VIEW lit" loading="lazy" width="1280" height="720"><figcaption>Step 1: GRAPHICS AND VIEW.</figcaption></figure>
+  <figure><img src="img/graphics.jpg" alt="GRAPHICS AND VIEW page, HIT EFFECTS lit" loading="lazy" width="1280" height="720"><figcaption>Step 2: HIT EFFECTS.</figcaption></figure>
+ </div>
+</div>
+
+<div class="q">
+ <h3>Can I see my room while I play?</h3>
+ <div class="trail"><span>SETTINGS</span><i>›</i><span>PASSTHROUGH</span></div>
+ <p>On Quest and PICO: <b>ARENA</b>, <b>WINDOW</b> or <b>OUTLINE</b> show your room in different ways, with indoor and outdoor presets. <b>PEEK</b> shows the room while you hold a button.</p>
+ <div class="shots"><figure><img src="img/passthrough.jpg" alt="The PASSTHROUGH page" loading="lazy" width="1280" height="720"><figcaption>PASSTHROUGH.</figcaption></figure></div>
+</div>
+
+<h2 id="help">Help</h2>
+
+<div class="q">
+ <h3>How do I report a player or a bug?</h3>
+ <p><b>REPORT PLAYER</b> works when other people are around: pick the person and a reason, add a note if you like, and SEND REPORT. A host can <b>REMOVE FROM ARENA</b>. Guests can <b>VOTE TO REMOVE</b>, and it takes more than half the room.</p>
+ <p><b>REPORT BUG</b>: pick what kind of problem it is, add a note, and SEND REPORT. The game's recent log goes with it, so report it right after it happens.</p>
+ <div class="shots"><figure><img src="img/bug.jpg" alt="The REPORT A BUG page" loading="lazy" width="1280" height="720"><figcaption>REPORT BUG.</figcaption></figure></div>
+</div>
+
+<div class="q">
+ <h3>How do I get the newest version?</h3>
+ <p>When a newer version is out, an <b>UPDATE NOW</b> button appears on the main menu.</p>
+</div>
+
+</main>
+<footer><div class="wrap">Project Arena by CrossGenGaming. Pictures are drawn by the game itself, version 0.3.31; names and numbers in them are samples.</div></footer>
+</body>
+</html>

@@ -16,6 +16,10 @@
 #include "../src/effort.h"
 #include "../src/body_map.h"
 #include "../src/units.h"
+#include "../src/passthrough_look.h"
+#include "../src/code_rain.h"
+#include "../src/gauntlet_fx.h"
+#include "../src/buzz_feel.h"
 #include <chrono>
 #include <functional>
 #include <string>
@@ -342,6 +346,121 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
               "no arm reaching that hand: its cuff as before");
     }
     {
+        // THE WRIST JOINT (the owner's MOTION LOG ml_1215, take 1, 2026-12-15: forearms crossed at the chest in the builder's
+        // mirror, "big gaps in the wrists"): her frames as recorded, the look she wore (HOPLITE, masculine, STRONG, STRIKER)
+        std::printf("[avatar: THE WRIST JOINT, the owner's crossed forearms]\n");
+        avatar::RigTuning& T = avatar::rigTuning();
+        AvatarDesc d;
+        CHECK(avatar::fromText("suit=24,build=4,pattern=0,primary=10,secondary=8,glow=2,hair=0,haircolor=0,headgear=12,visor=0,"
+                               "visortint=0,mask=0,skin=4,lower=7,body=0,gauntlet=0,face=0,nation=0,facialhair=0,sidecolor=0,eyecolor=0", d),
+              "(test setup: her look at 77 s)");
+        struct Frame { float h[7], l[7], r[7]; };
+        const Frame f77 = {{-0.2379f, 3.9563f, 4.8660f, -0.20054f, -0.00578f, -0.09606f, -0.97495f},
+                           {-0.3134f, 3.5950f, 4.7171f, -0.09280f, -0.11625f, 0.49648f, 0.85521f},
+                           {-0.2707f, 3.5932f, 4.7255f, -0.17877f, 0.65934f, -0.28189f, -0.67368f}};
+        auto inputOf = [&](const Frame& f) {
+            PlayerInput in;
+            in.headTracked = true;
+            in.head = {Quat(f.h[3], f.h[4], f.h[5], f.h[6]), {f.h[0], f.h[1], f.h[2]}};
+            const float* hs[2] = {f.l, f.r};
+            for (int k = 0; k < 2; ++k) {
+                in.hand[k].tracked = true;
+                in.hand[k].grip = {Quat(hs[k][3], hs[k][4], hs[k][5], hs[k][6]), {hs[k][0], hs[k][1], hs[k][2]}};
+            }
+            in.avatar = d;
+            return in;
+        };
+        struct Drawn { avatar::Rig r; avatar::RigState st; };
+        auto drawn = [&](const PlayerInput& in, bool joint) {
+            const avatar::RigTuning keep = T;
+            T.wristPivot = joint;
+            Drawn o;
+            for (int i = 0; i < 180; ++i) {   // (two seconds held: the torso, the shoulders and the arms' sizing settled)
+                avatar::stepRig(o.st, in, d, 50.0 + i / 90.0);
+                o.r = avatar::solveRig(in, d, &o.st);
+                avatar::noteArms(o.st, o.r, in);
+            }
+            T = keep;
+            return o;
+        };
+        auto ang = [](Vec3 a, Vec3 b) { return rad2deg(std::acos(clampf(dot(normalize(a), normalize(b)), -1.f, 1.f))); };
+        // how far the right cuff, as drawn on your reflection's hand (unmoved), lies off its forearm, and how far the forearm's
+        // end it carries (the cuff's fit, frameOf's) is from the forearm's drawn end
+        auto cuffOff = [&](const Drawn& o, const PlayerInput& in, int h, float& gap) {
+            const Pose& g = in.hand[h].grip;
+            const float mx = h ? 1.f : -1.f;
+            auto toWorld = [&](const Vec3& v) { return g.q.rotate({mx * v.x, v.y, v.z}); };
+            const Pose b = avatar::cuffBend(o.st, h);
+            const Vec3 fit = avatar::cuffPose(h == 0).transform({mx * avatar::rigTuning().forearmEnd.x, avatar::rigTuning().forearmEnd.y,
+                                                                avatar::rigTuning().forearmEnd.z});
+            const Vec3 fitDrawn{mx * fit.x, fit.y, fit.z};
+            gap = length(g.p + toWorld(b.transform(fitDrawn)) - o.r.fore[h].b) - o.r.reachGap[h];
+            const Vec3 line = toWorld(b.q.rotate(Vec3{mx * o.st.foreLine[h].x, o.st.foreLine[h].y, o.st.foreLine[h].z}));
+            return ang(line, o.r.fore[h].a - o.r.pivot[h]);
+        };
+        const PlayerInput in = inputOf(f77);
+        const Drawn was = drawn(in, false), now = drawn(in, true);
+        float gapWas, gapNow;
+        const float offWas = cuffOff(was, in, 1, gapWas), offNow = cuffOff(now, in, 1, gapNow);
+        std::printf("       (77 s, the right arm: the wrist bent %.0f deg, its cuff %.0f deg off the forearm, %.0f mm in the body; "
+                    "now %.0f deg about the joint, the cuff %.1f deg off, its end %.1f mm from the forearm's, %.0f mm in)\n",
+                    was.r.wristBend[1], offWas, avatar::armInBody(was.r, d, 1) * 1000, now.r.wristBend[1], offNow, gapNow * 1000,
+                    avatar::armInBody(now.r, d, 1) * 1000);
+        CHECK(was.r.wristBend[1] > 120.f && offWas > 45.f,
+              "her 77 s as it was: the right wrist bent past any wrist, its cuff an empty cup off the forearm (the test sees it)");
+        CHECK(offNow < 1.f && gapNow < 0.003f, "now: the right cuff on its forearm, turned with it about the wrist's joint, no gap");
+        CHECK(avatar::armInBody(now.r, d, 1) < 0.035f && avatar::armInBody(now.r, d, 1) < avatar::armInBody(was.r, d, 1),
+              "...the arm no deeper in the body than it was (ELBOWS OUT OF THE BODY)");
+        CHECK(now.r.pivotWeight[0] == 0.f && length(now.r.upper[0].b - was.r.upper[0].b) < 1e-4f &&
+                  length(now.r.fore[0].b - was.r.fore[0].b) < 1e-4f,
+              "...the left arm, its wrist bent 43 deg, drawn exactly as before");
+        // her 82.7 s (forearms crossed, the left hand across in front of the right side of the chest): a wrist the
+        // controller lets bend believably, the straight wrist's elbow had bent it near 100 degrees (held still here; 64 in
+        // her take's own replay)
+        const Frame f827 = {{-0.2504f, 3.9090f, 4.8564f, 0.01844f, 0.05879f, -0.01015f, -0.99805f},
+                            {-0.0724f, 3.5709f, 4.6744f, 0.10103f, -0.11630f, 0.14018f, 0.97807f},
+                            {-0.0353f, 3.5408f, 4.6783f, -0.12976f, 0.69524f, 0.07541f, -0.70293f}};
+        const PlayerInput in2 = inputOf(f827);
+        const Drawn was2 = drawn(in2, false), now2 = drawn(in2, true);
+        float g2;
+        const float off2 = cuffOff(now2, in2, 0, g2);
+        std::printf("       (82.7 s, the left arm: the wrist bent %.0f deg, now %.0f; the cuff %.1f deg off, %.1f mm; %.0f mm in the body)\n",
+                    was2.r.wristBend[0], now2.r.wristBend[0], off2, g2 * 1000, avatar::armInBody(now2.r, d, 0) * 1000);
+        CHECK(was2.r.wristBend[0] > 90.f && now2.r.wristBend[0] < 80.f && off2 < 1.f && g2 < 0.003f &&
+                  avatar::armInBody(now2.r, d, 0) < 0.015f,
+              "crossed forearms the controller allows: the wrist bent under 80 deg, the cuff on the forearm, the arm out of the body");
+        // her 98.05 s (hands together at the waist, the right wrist bent): the forearm turned by the joint keeps its
+        // elbow closed: no FOREARM TWIST from the controller's top once the joint has taken over (the owner, 2026-12-16:
+        // a cut rim had opened between the bracer and the upper arm)
+        const Frame f98 = {{-0.0081f, 3.8986f, 5.1326f, 0.04074f, -0.10188f, 0.00500f, -0.99395f},
+                           {-0.4328f, 3.5104f, 5.0009f, 0.15063f, 0.60427f, -0.21421f, 0.75252f},
+                           {-0.2351f, 3.5405f, 4.9099f, -0.26986f, -0.25444f, -0.02559f, -0.92832f}};
+        const PlayerInput in3 = inputOf(f98);
+        const Drawn now3 = drawn(in3, true);
+        const float tw3 = now3.r.twist[(2 + 1) * 4 + 3];
+        std::printf("       (98.05 s, the right arm: the joint %.2f of the way, the wrist %.0f deg, the forearm's twist %.1f deg of %.1f)\n",
+                    now3.r.pivotWeight[1], now3.r.wristBend[1], rad2deg(tw3), rad2deg(now3.r.roll[1]));
+        CHECK(now3.r.pivotWeight[1] > 0.f && std::fabs(tw3) <= std::fabs(now3.r.roll[1]) * (1.f - now3.r.pivotWeight[1]) + 1e-4f,
+              "...the forearm's twist given up as the joint takes over (the elbow end closed)");
+        // a straight arm reaching out, the wrist bent (the hand turned up 70 degrees): FULL REACH's straight elbow, untouched
+        PlayerInput reach;
+        reach.headTracked = true;
+        reach.head = {Quat{}, {0, 1.65f, 0}};
+        for (int k = 0; k < 2; ++k) {
+            reach.hand[k].tracked = true;
+            reach.hand[k].grip = {Quat::axisAngle({1, 0, 0}, deg2rad(70.f)), {k ? 0.20f : -0.20f, 1.40f, -0.62f}};
+        }
+        reach.avatar = d;
+        const Drawn rw = drawn(reach, false), rn = drawn(reach, true);
+        bool same = true;
+        for (int k = 0; k < 2; ++k)
+            same = same && rn.r.pivotWeight[k] == 0.f && length(rn.r.upper[k].b - rw.r.upper[k].b) < 1e-4f &&
+                   length(rn.r.fore[k].b - rw.r.fore[k].b) < 1e-4f;
+        const Vec3 S = rn.r.upper[1].a, E = rn.r.upper[1].b, W = rn.r.fore[1].b;
+        std::printf("       (a straight reach, the hand turned up: the elbow %.0f deg, the wrist %.0f)\n", ang(S - E, W - E), rn.r.wristBend[1]);
+        CHECK(same && ang(S - E, W - E) > 165.f, "a straight arm reaching out, its wrist bent: drawn exactly as before, the elbow straight");
+    }
+    {
         std::printf("[tuning: the shield's back-of-hand pose]\n");
         Game g;
         g.tun.shieldPlacement = 1;
@@ -376,6 +495,7 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         CHECK(avatar::get(bad, avatar::F_FACE) < avatar::kFaces && avatar::get(bad, avatar::F_BODY) == 1, "a bad face from the network is repaired");
         // FACE 5 and 6 (0.3.27): the face's third bit in VISOR TINT's top bit
         AvatarDesc f6;
+        f6.lower = 1;   // (a look as sent: LOWER BODY NONE gone, 2026-12-15)
         avatar::set(f6, avatar::F_BODY, 1);
         avatar::set(f6, avatar::F_VISORTINT, 3);
         avatar::set(f6, avatar::F_FACE, 5);
@@ -418,6 +538,7 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         CHECK(top && head && shorts && hair, "FACE 5: its own head, the standard tank top and shorts (its body is a BUILD, for any face)");
         {   // FACIAL HAIR (0.3.27): in VISOR TINT's bits 3-5, beside the tint (0-2) and FACE's third bit (7)
             AvatarDesc fh;
+            fh.lower = 1;   // (LOWER BODY NONE gone, 2026-12-15)
             avatar::set(fh, avatar::F_BODY, 0);
             avatar::set(fh, avatar::F_FACE, 5);
             avatar::set(fh, avatar::F_VISORTINT, 4);
@@ -601,9 +722,22 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         CHECK(avatar::ownKit(mine) && avatar::get(mine, avatar::F_PATTERN) == 1, "changing the pattern keeps MY OUTFIT");
         avatar::set(mine, avatar::F_PATTERN, avatar::preset(2).pattern);
         const AvatarDesc mu = avatar::uniform(mine);
-        CHECK(mu.suit == 2 && mu.pattern == avatar::preset(2).pattern && mu.lower == 0 && avatar::nationOf(mu) == 7,
+        CHECK(mu.suit == 2 && mu.pattern == avatar::preset(2).pattern && mu.lower == 1 && avatar::nationOf(mu) == 7,
               "MY OUTFIT is drawn in your own suit, pattern and lower body");
         CHECK(mu.primary == u.primary && mu.secondary == u.secondary && mu.glow == u.glow, "... in the country's colours");
+        {   // LOWER BODY NONE gone (the owner, 2026-12-15): an old NONE is ATHLETIC SHORTS, the builder never steps onto it
+            AvatarDesc o = avatar::preset(0);
+            o.lower = 0;
+            avatar::sanitize(o);
+            bool never = true;
+            for (int v = 1; v < avatar::fieldCount(avatar::F_LOWER); ++v)
+                never = never && avatar::stepOption(avatar::F_LOWER, v, 1) != 0 && avatar::stepOption(avatar::F_LOWER, v, -1) != 0;
+            bool presets = true;
+            for (int i = 0; i < avatar::presetCount(); ++i) presets = presets && avatar::preset(i).lower != 0;
+            bool randoms = true;
+            for (uint32_t k = 1; k < 400; ++k) randoms = randoms && avatar::randomLook(k).lower != 0;
+            CHECK(o.lower == 1 && never && presets && randoms, "LOWER BODY: no NONE (old looks in shorts, never stepped onto, presets and random looks with legs)");
+        }
         AvatarDesc mt;
         CHECK(avatar::fromText(avatar::toText(mine), mt) && avatar::ownKit(mt) && mt.suit == 2, "avatar.cfg keeps MY OUTFIT");
         std::string jersey = avatar::toText(mine);
@@ -780,15 +914,31 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
             tails &= n == 11;
         }
         CHECK(tails, "the bandana's tails are a swinging part of their own, and its point swings too, on every face");
-        bool grapples = avatar::fieldCount(avatar::F_GAUNTLET) == avatar::kGauntletStyles;
-        for (int k = 4; k < avatar::kGauntletStyles; ++k) {   // GRAPPLER, ARC CLAW, REGALIA: kept, and drawn as plate gauntlets
+        bool grapples = avatar::fieldCount(avatar::F_GAUNTLET) == avatar::kGauntletChoices;
+        for (int k = 4; k < avatar::kGauntletChoices; ++k) {   // GRAPPLER, ARC CLAW, REGALIA: kept, drawn as plate gauntlets
             AvatarDesc d;
             d.gauntlet = (uint8_t)k;
             avatar::sanitize(d);
             grapples &= avatar::gauntletOf(d) == k && avatar::plateGauntlet(k) && avatar::grappleGauntlet(k);
         }
         grapples &= !avatar::plateGauntlet(3) && !avatar::grappleGauntlet(2);   // (the CONTROLLER is no plate gauntlet)
-        CHECK(grapples, "the grapple gauntlets are GAUNTLET 4-6, plate gauntlets that open");
+        CHECK(grapples, "the grapple gauntlets a player picks are GAUNTLET 4-6, plate gauntlets that open");
+        {   // CLASSIC (0.3.32): GAUNTLET 7, a grapple gauntlet; a game that doesn't know a number (0.3.31 and older, as
+            // with 4-6 before them) draws it as STRIKER, its country kept (the country's high bits share the byte)
+            AvatarDesc d;
+            d.gauntlet = 7;
+            avatar::sanitize(d);
+            CHECK(avatar::kGauntletStyles == 8 && avatar::kGauntletChoices == 7 && d.gauntlet == 0 &&
+                      avatar::grappleGauntlet(7) && avatar::plateGauntlet(7),
+                  "CLASSIC (GAUNTLET 7) taken out (the owner, 2026-12-18): a 7 is STRIKER, its drawing kept");
+            AvatarDesc u;
+            const int n = std::min(40, avatar::nationCount());
+            avatar::setNation(u, n);
+            u.gauntlet = (uint8_t)((u.gauntlet & ~31) | avatar::kGauntletStyles);   // (a gauntlet from a later version)
+            avatar::sanitize(u);
+            CHECK(avatar::gauntletOf(u) == 0 && avatar::nationOf(u) == n,
+                  "a gauntlet number a game doesn't know is STRIKER there, the country kept (how 0.3.31 sees CLASSIC)");
+        }
         {   // RONIN WRAP (PR #27, 0.3.22): suit 16, its own top over the usual shorts (none of its own, unlike 14 and 15)
             AvatarDesc d;
             d.suit = 16;
@@ -807,7 +957,7 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
             CHECK(top && shorts && !own, "RONIN WRAP: its own top over the usual shorts");
         }
         {   // PELURU TUXEDO (0.3.27; the owner, 2026-11-28: "this tuxedo overlaps some lower body outfits and clips into the
-            // jacket"): each LOWER BODY its own, kept inside the coat (av_sbottom_17_*), on both bodies; NONE the waist fade
+            // jacket"): each LOWER BODY its own, kept inside the coat (av_sbottom_17_*), on both bodies
             bool own = true;
             for (int body = 0; body < 2; ++body)
                 for (int low = 0; low <= 6; ++low) {
@@ -819,13 +969,12 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
                     std::vector<avatar::PartDraw> list;
                     avatar::drawList(avatar::solveRig(in, d), in, d, list);
                     char want[32];
-                    if (low) std::snprintf(want, sizeof want, "av_sbottom_17_%d_%c", low, body ? 'f' : 'm');
-                    else std::snprintf(want, sizeof want, "av_wfade_%c", body ? 'f' : 'm');
+                    std::snprintf(want, sizeof want, "av_sbottom_17_%d_%c", low ? low : 1, body ? 'f' : 'm');   // (an old NONE: shorts, 2026-12-15)
                     int n = 0, plain = 0;
                     for (const avatar::PartDraw& p : list) { n += !std::strcmp(p.model, want); plain += !std::strncmp(p.model, "av_bottom_", 10); }
                     own &= n == 1 && plain == 0;
                 }
-            CHECK(own, "PELURU TUXEDO: every LOWER BODY its own, kept inside the coat (both bodies; NONE as ever)");
+            CHECK(own, "PELURU TUXEDO: every LOWER BODY its own, kept inside the coat (both bodies; an old NONE its shorts)");
             bool open = true;   // (the HOPLITE PTERUGES: the coat without its skirt, the strips as ever; in a country's too)
             for (int body = 0; body < 2; ++body)
                 for (int nat = 0; nat < 2; ++nat) {
@@ -1624,6 +1773,36 @@ static void botTests(const std::vector<CollisionTri>& tris) {
             CHECK(hits[0] > hits[1] && hits[1] > hits[2], msg);
         }
     }
+    {   // RETURNS: HOMING, the rule in every 0.3.32 match from 2026-12-17: every level catches or deals with its own homing
+        // return about as well as a straight one (no step clears a ball that follows it: it catches it). The first try at
+        // homing always on, before the bots read it: own-ball hits in 1200 throws CHAMPION 1 -> 346, ALL-STAR 12 -> 212.
+        // Measured with these fixes (PA_HOMING_MEASURE, 3 seeds x 72 and 90 Hz, STRAIGHT -> HOMING): Basic ROOKIE 138 ->
+        // 120, AMATEUR 129 -> 98, PRO 29 -> 32, ALL-STAR 12 -> 2, CHAMPION 1 -> 0, UNBEATABLE 1 -> 0; Advanced 57 -> 42,
+        // 52 -> 20, 23 -> 26, 5 -> 2, 1 -> 0, 0 -> 0
+        std::printf("[practice bots: their own homing returns, every level (RETURNS: HOMING, 0.3.32)]\n");
+        bool within = true, champ = true;
+        for (int level = 0; level < kBotLevels; ++level) {
+            int own[2] = {0, 0}, hits[2] = {0, 0};
+            for (int hm = 0; hm < 2; ++hm) {
+                Game g; g.setArena(tris); g.tun.basicMatchTime = 0; g.tun.meetTime = 0;
+                g.tun.botLevel = level; g.tun.botIdle = false; g.tun.returnsHoming = hm == 1; g.reset(true);
+                for (uint32_t seed : {99u, 1234u}) {
+                    Game g2 = g;
+                    const Attack a = attackBot(g2, 200, 72.f, seed);
+                    own[hm] += a.ownHits; hits[hm] += a.points;
+                }
+            }
+            std::printf("       %s: its own ball got it %d times in 400 STRAIGHT, %d HOMING (hit %d and %d in all)\n", botSkill(level).name,
+                        own[0], own[1], hits[0], hits[1]);
+            within = within && own[1] <= 15;
+            if (level >= kBotLevels - 2) champ = champ && own[1] <= 2;
+        }
+        // (2026-12-19, the owner: "I would like rookie and amateur to have lower numbers": every level goes for its own
+        // ball's catch every time and reads its own return's real flight with half its misread. Over six seeds, 1200
+        // throws, HOMING: ROOKIE 22 (55 in 400 before), AMATEUR 31 (38), PRO 20, ALL-STAR 2, CHAMPION 0, UNBEATABLE 0)
+        CHECK(within, "own ball: every level catches its own return as a person would (it gets it 15 times in 400 throws at most)");
+        CHECK(champ, "HOMING: CHAMPION and UNBEATABLE catch their own homing returns (2 in 400 at most)");
+    }
     {   // (a player's report, 2026-11-17: "on unbeatable ... it can really only be hit by its own ball, so I just
         // switched to only hitting its ball back and it was an ez win") Each time the bot's ball comes, the player's right
         // fist meets it half a metre in front, punching it back at the bot; and (or not) they throw their own ball at its
@@ -1985,7 +2164,7 @@ static void matchLevelTests(const std::vector<CollisionTri>& tris) {
         PlayerInput in[2] = {standing(g, 0), {}};
         for (HandInput& h : in[0].hand) h.tracked = false;   // (no hands up: still fists would knock its throws back at it)
         std::vector<GameEvent> log;
-        run(g, in, 400.f, &log);
+        run(g, in, 600.f, &log);   // (ten minutes: its low levels' curves and banks mostly pass a player standing still)
         int pts = 0, own = 0;
         for (const GameEvent& e : log) { pts += e.type == EventType::HitPlayer && e.player == 0; own += e.type == EventType::HitPlayer && e.player == 1; }
         std::printf("       a player who doesn't play: the bot scored %d (hit by its own ball %d), its level %.2f\n", pts, own, g.tun.botMatch);
@@ -3528,6 +3707,287 @@ static void testEffort() {
     }
 }
 
+// CODE RAIN (the owner, 2026-12-14): settings.cfg coderain on by default and read back as saved, an older file (no
+// line) ON; full detail up close, nothing across the court; the frame-rate guard's first step takes it
+static void testCodeRain() {
+    std::printf("[code rain]\n");
+    using namespace coderain;
+    CHECK(toCfg(true) == 1 && toCfg(false) == 0 && fromCfg(1.f) && !fromCfg(0.f),
+          "coderain=1 / 0 reads back as ON / OFF");
+    CHECK(fromCfg(2.f) && fromCfg(-1.f), "any other coderain value reads as ON, the default");
+    CHECK(fade(0.f) == 1.f && fade(kNear) == 1.f && fade(kFar) == 0.f && fade(13.7f) == 0.f,
+          "full within 3 m (the mirror, a player near you), nothing from 8 m (play distance 13.7 m: nothing drawn)");
+    bool down = true;
+    for (float d = kNear; d < kFar; d += 0.25f) down = down && fade(d + 0.25f) <= fade(d);
+    CHECK(down && fade(5.5f) > 0.2f && fade(5.5f) < 0.8f, "between 3 and 8 m it fades smoothly, never back up");
+    CHECK(active(true, 0, false) && !active(false, 0, false) && !active(true, 1, false) && !active(true, 0, true),
+          "drawn when on; off with the setting, at the frame-rate guard's first step, or AVATAR LIGHT's step");
+}
+
+// GAUNTLET FX (0.3.32, gauntlet_fx.h): the CLASSIC gauntlet's alone, settings.cfg's old line ignored, the armed hand
+// as the game's catch has it, the catch's glide (0.2 s, eased), the rays' flicker and the held ball's sparks within
+// their bounds
+static void testGauntletFx(const std::vector<CollisionTri>& tris) {
+    std::printf("[gauntlet fx: the CLASSIC gauntlet's]\n");
+    using namespace gauntletfx;
+    bool others = true;
+    for (int k = -1; k <= avatar::kGauntletStyles; ++k) others = others && (shows(k) == (k == 7));
+    CHECK(shows(7) && kClassicGauntlet == 7 && others, "the rays, rings, flare and glide are the CLASSIC gauntlet's (7) alone: every other style none");
+    CHECK(retiredCfgKey("gauntletfx") && !retiredCfgKey("buzzclassic") && !retiredCfgKey("") && !retiredCfgKey(nullptr),
+          "an older settings.cfg's gauntletfx= line is read past (no setting now), and only that line");
+    CHECK(armed(true, 0.9f, false) && !armed(true, 0.9f, true) && !armed(false, 0.9f, false) && !armed(true, kArmTrigger, false),
+          "armed: tracked, the trigger past the catch threshold and the ball in no hand");
+    {   // (the game's own catch agrees: a ball at the catcher, the trigger just past the threshold or just short of it)
+        bool agree = true;
+        for (float trig : {kArmTrigger + 0.05f, kArmTrigger - 0.05f}) {
+            PlayerInput in[2]; Game g = makeGame(tris, in);
+            in[0].hand[1].trigger = trig;
+            run(g, in, 0.05f);
+            Ball& b = g.pl[0].ball;
+            b.state = BallState::Flying; b.vel = {0.f, 0.f, 0.f}; b.scored = false; b.instigator = 1;
+            b.pos = g.catcherPoint(0, 1);
+            const bool arm = armed(in[0].hand[1].tracked, trig, false);
+            PlayerInput tmp[2] = {in[0], in[1]};
+            g.step(1.f / 72, tmp);
+            const bool caught = b.state == BallState::Held && b.heldHand == 1;
+            std::printf("       (trigger %.2f: armed %d, caught %d)\n", trig, arm, caught);
+            agree = agree && arm == caught;
+        }
+        CHECK(agree, "armed exactly when the game takes a catch in that hand");
+    }
+    CHECK(glide(0.f) == 0.f && glide(kGlideTime) == 1.f && glide(1.f) == 1.f && glide(-1.f) == 1.f,
+          "the glide: where it was caught at the catch, in the hand from 0.2 s (and with no catch to glide)");
+    bool up = true;
+    for (float t = 0.f; t < kGlideTime; t += 0.01f) up = up && glide(t + 0.01f) >= glide(t);
+    CHECK(up && glide(0.1f) > 0.75f && glide(0.1f) < 0.95f, "eased out: never back, most of the way by half time (fast first, settling in)");
+    CHECK(gliding(0.f) && gliding(0.19f) && !gliding(kGlideTime) && !gliding(-0.01f), "gliding only in the 0.2 s after a catch");
+    float lo = 9.f, hi = -9.f;
+    for (int k = 0; k < 24; ++k)
+        for (float t = 0.f; t < 20.f; t += 0.013f) { lo = std::min(lo, flicker(t, k)); hi = std::max(hi, flicker(t, k)); }
+    CHECK(lo >= 0.6f && hi <= 1.f && hi - lo > 0.2f, "the rays flicker gently, between 0.6 and 1");
+    bool in = true;
+    for (float ph = 0.f; ph < 1.f; ph += 0.01f) in = in && sparkRadius(ph + 0.01f) < sparkRadius(ph) && sparkBright(ph) >= 0.f;
+    CHECK(in && sparkRadius(0.f) < 2.f && sparkRadius(1.f) >= 0.5f && sparkBright(0.f) < 0.01f && sparkBright(0.999f) < 0.01f,
+          "the sparks come in toward the ball's middle, from under 2 radii, fading in and out");
+}
+
+// THE BUZZ AND THE TEE NUDGE (buzz_feel.h; the owner, 2026-12-17): holding buzzes in every BUZZ choice, the throw near
+// full, the knock by hand speed; the drawn ball rocks a few cm, never off its stand, still in under 0.5 s; the touch
+static void testBuzzFeel(const std::vector<CollisionTri>& tris) {
+    std::printf("[buzz feel: the hold, the throw, the tee knock and nudge]\n");
+    using namespace buzzfeel;
+    bool hold = true;
+    for (int c : {kStandard, kBySize, kClassic})
+        for (float sp : {0.f, 0.5f, 2.f, 8.f}) {
+            const float h = holdAmp(c, sp, 0.f, false), hh = holdAmp(c, sp, 1.f, true);
+            hold = hold && (sp < kMovingSpeed || h >= kHoldFloor) && h <= 1.f && hh >= h && hh <= 1.f;
+        }
+    CHECK(hold && kHoldFloor >= 0.25f, "holding: every BUZZ choice buzzes at least the floor (0.3) while the hand moves");
+    CHECK(holdAmp(kStandard, 0.1f, 0.f, false) == 0.f && holdAmp(kBySize, 0.1f, 1.f, false) == 0.f && holdAmp(kClassic, 0.1f, 0.f, false) == 0.f &&
+              holdAmp(kStandard, 0.1f, 0.f, true) == 0.f && holdAmp(kStandard, 0.5f, 0.f, false) >= kHoldFloor,
+          "holding still: no buzz in any BUZZ choice (the owner, 2026-12-17: \"only ... while moving the ball and on grab\")");
+    CHECK(holdAmp(kStandard, 4.f, 0.f, false) > holdAmp(kStandard, 0.f, 0.f, false) && holdAmp(kBySize, 1.f, 1.f, false) > holdAmp(kStandard, 1.f, 0.f, false) &&
+              holdAmp(kClassic, 4.5f, 0.f, false) == 1.f && std::fabs(holdAmp(kStandard, 7.f, 0.f, true) - 0.6f) < 1e-5f,
+          "stronger swinging, with a grown ball (BY BALL SIZE); CLASSIC's swing hum and HEAVY's as before above the floor");
+    bool thr = true;
+    for (int c : {kStandard, kBySize, kClassic}) { const Pulse t = throwPulse(c, 0.f); thr = thr && t.amp >= 0.95f && t.sec >= 0.1f; }
+    CHECK(thr && throwPulse(kBySize, 1.f).sec > throwPulse(kBySize, 0.f).sec, "the throw: near full strength for 120 ms in every choice (a grown ball longer)");
+    CHECK(knockPulse(0.f).amp >= 0.5f && knockPulse(3.f).amp == 1.f && knockPulse(1.f).amp > knockPulse(0.2f).amp && knockPulse(0.f).amp > kHoldFloor,
+          "the tee knock: 0.5 for a touch, by the hand's speed, full from 2 m/s");
+    bool small = true, settled = true, visible = true;
+    for (float sp : {0.f, 0.3f, 1.f, 3.f, 12.f})
+        for (float hz : {72.f, 90.f, 120.f}) {
+            Nudge n;
+            kick(n, Vec3{sp, 0.f, 0.f}, Vec3{1.f, 0.f, 0.f});
+            float peak = 0.f, late = 0.f;
+            for (float t = 0.f; t < 1.f; t += 1.f / hz) {
+                step(n, 1.f / hz);
+                peak = std::max(peak, length(n.off));
+                if (t >= 0.5f) late = std::max(late, length(n.off));
+            }
+            small = small && peak <= kNudgeMax + 1e-6f;
+            settled = settled && late < 0.002f && length(n.off) == 0.f;
+            visible = visible && peak > 0.006f;
+        }
+    std::printf("       (a 2 m/s hit: peak %.1f cm)\n", [] { Nudge n; kick(n, Vec3{2.f, 0.f, 0.f}, Vec3{1.f, 0.f, 0.f}); float pk = 0.f; for (int i = 0; i < 72; ++i) { step(n, 1.f / 72); pk = std::max(pk, length(n.off)); } return pk * 100.f; }());
+    CHECK(small && kNudgeMax < 0.05f, "the nudge: never more than 4 cm off (the ball, 10 cm round, never leaves its stand)");
+    CHECK(visible, "... a touch moves it visibly (over 6 mm), a hit more");
+    CHECK(settled, "... and it is still again (under 2 mm) by 0.5 s, at rest by 1 s, at 72, 90 and 120 Hz");
+    {   // the touch: in at the ball's radius plus the hand's, out only 1.5 cm further, once per touch
+        bool in = false;
+        const bool a1 = touchStarts(in, 0.2f, 0.1f), a2 = touchStarts(in, 0.14f, 0.1f), a3 = touchStarts(in, 0.13f, 0.1f);
+        const bool a4 = touchStarts(in, 0.155f, 0.1f), a5 = touchStarts(in, 0.14f, 0.1f), a6 = touchStarts(in, 0.17f, 0.1f), a7 = touchStarts(in, 0.14f, 0.1f);
+        CHECK(!a1 && a2 && !a3 && !a4 && !a5 && !a6 && a7, "the touch starts once on contact, again only after the hand has drawn 1.5 cm back");
+    }
+    {   // against the game: a palm swept onto the waiting ball, the trigger not pulled, touches it and leaves it waiting
+        PlayerInput in[2]; Game g = makeGame(tris, in);
+        Ball& b = g.pl[0].ball;
+        const bool waiting = g.grabbable(b);
+        const Vec3 rest = b.pos;
+        bool on = false, touched = false;
+        const Vec3 off = in[0].hand[1].grip.q.rotate(g.holdLocal(1));
+        for (int i = 0; i <= 20; ++i) {
+            in[0].hand[1].trigger = 0.f;
+            in[0].hand[1].grip.p = rest - off + Vec3{0.f, 0.f, 0.4f - 0.02f * i};   // (40 cm out, in to the ball's middle)
+            stepCopy(g, in);
+            touched = touchStarts(on, length(g.palmPoint(0, 1) - g.pl[0].ball.pos), g.ballRadius(0)) || touched;
+        }
+        CHECK(waiting && touched && g.grabbable(b) && b.state != BallState::Held, "a palm on the waiting ball, no trigger: a touch, and the ball still waits on its stand");
+    }
+}
+
+// PASSTHROUGH: PORTAL and PEEK: KEEP BALL (the owner, 2026-12-14): settings.cfg's numbers keep their meaning, an old file
+// still loads, PORTAL's plane puts the far side virtual and your own spot in your room at every size
+static volatile float g_ptNaN = 0.f;   // (0 / 0 at run time: a NaN read from the file)
+static void testPassthroughLook() {
+    std::printf("[passthrough: PORTAL, PEEK]\n");
+    CHECK(PT_OFF == 0 && PT_ARENA == 1 && PT_WINDOW == 2 && PT_OUTLINE == 3 && PT_PORTAL == 4 && PT_COUNT == 5,
+          "the modes keep their saved numbers; PORTAL is 4, after OUTLINE");
+    using namespace ptlook;
+    CHECK(portalSizeFromCfg(0) == PORTAL_FAR && portalSizeFromCfg(1) == PORTAL_HALF && portalSizeFromCfg(2) == PORTAL_CLOSE,
+          "ptportal=0..2 reads back as FAR END, HALF COURT, CLOSE");
+    CHECK(portalSizeFromCfg(-1) == PORTAL_HALF && portalSizeFromCfg(7) == PORTAL_HALF && portalSizeFromCfg(g_ptNaN / g_ptNaN) == PORTAL_HALF,
+          "a bad ptportal reads as HALF COURT, the default");
+    bool rt = true;
+    for (int on = 0; on < 2; ++on)
+        for (int keep = 0; keep < 2; ++keep) {
+            if (!on && keep) continue;
+            bool o = !on, k = !keep;
+            peekFromCfg(peekToCfg(on != 0, keep != 0), o, k);
+            rt = rt && o == (on != 0) && k == (keep != 0);
+        }
+    CHECK(rt, "PEEK's OFF, ON and KEEP BALL go through settings.cfg and back");
+    bool o = false, k = true;
+    peekFromCfg(1, o, k);
+    CHECK(o && !k, "an older settings.cfg's ptpeek=1 is ON as before, not KEEP BALL");
+    bool order = true, mine = true, theirs = true;
+    float prevStart = -100.f;
+    for (int sz = 0; sz < PORTAL_SIZES; ++sz) {
+        float start = 0, soft = 0;
+        portalPlane(sz, 6.48f, 6.48f, start, soft);   // (the classic court: the spawners 6.48 m out)
+        order = order && start > prevStart && soft > 0.f;
+        prevStart = start;
+        mine = mine && portalVirtual(6.48f, start, soft) == 0.f && portalVirtual(9.5f, start, soft) == 0.f;   // (your spot, your end wall)
+        theirs = theirs && portalVirtual(-9.5f, start, soft) == 1.f;   // (their end wall)
+    }
+    CHECK(order, "FAR END, HALF COURT, CLOSE: the virtual side begins nearer you each step");
+    CHECK(mine, "at every size your own spot and your end wall are in your room");
+    CHECK(theirs, "at every size their end wall is wholly virtual");
+    float s0 = 0, w0 = 0;
+    portalPlane(PORTAL_HALF, 6.48f, 6.48f, s0, w0);
+    const float mid = portalVirtual(s0, s0, w0);
+    CHECK(mid > 0.4f && mid < 0.6f && portalVirtual(s0 - w0 * 0.25f, s0, w0) > mid, "a soft edge where the portal begins, not a cut");
+    // PORTAL's WIDTH and HEIGHT (the owner, 2026-12-14 evening): ptportalw / ptportalh, 30% to 100% in 10% steps
+    CHECK(portalDialFromCfg(0.6f) == 0.6f && portalDialFromCfg(1.f) == 1.f && portalDialFromCfg(0.3f) == 0.3f,
+          "ptportalw / ptportalh read back as saved (one decimal)");
+    CHECK(portalDialFromCfg(0.1f) == 1.f && portalDialFromCfg(2.f) == 1.f && portalDialFromCfg(g_ptNaN / g_ptNaN) == 1.f,
+          "a bad dial (or none: an older settings.cfg) reads as 100%, the default");
+    float d = 1.f;
+    int downs = 0;
+    while (d > 0.301f && downs < 20) { d = portalDialStep(d, false); ++downs; }
+    CHECK(downs == 7 && portalDialStep(d, false) == 0.3f && portalDialStep(0.9f, true) == 1.f && portalDialStep(1.f, true) == 1.f,
+          "the dials step 10% at a time between 30% and 100%");
+    float hw = 1, top = 1;
+    portalWindow(1.f, 1.f, 2.5f, 4.2f, hw, top);
+    const bool open = hw <= 0.f && top <= 0.f;
+    portalWindow(0.5f, 0.6f, 2.5f, 4.2f, hw, top);
+    CHECK(open && std::fabs(hw - 1.25f) < 1e-4f && std::fabs(top - 2.52f) < 1e-4f,
+          "100% leaves the window open (PORTAL as before); 50% x 60%: 1.25 m each side of the middle, 2.52 m up from the floor");
+    CHECK(portalWindowShare(0.f, 1.f, hw, top, 0.12f) == 1.f && portalWindowShare(2.f, 1.f, hw, top, 0.12f) == 0.f &&
+          portalWindowShare(0.f, 3.f, hw, top, 0.12f) == 0.f && portalWindowShare(0.f, 1.f, 0.f, 0.f, 0.12f) == 1.f,
+          "inside the window the game, outside it your room; an open window hides nothing");
+    const float e = portalWindowShare(hw, 1.f, hw, top, 0.12f);
+    CHECK(e > 0.4f && e < 0.6f, "the window's edge is soft");
+}
+
+// THE WRIST MEETS THE ARM (astrobleem's issue #36): his seeded bot rally (rngSeed 0x12345, players 0 and 1 bots, 90 Hz),
+// player 0 as the HOPLITE, build 4, the STRIKER's rigid cuff, both bodies, from before the throw at tick 757 through its
+// full extension (762) and the recovery: the drawn gauntlet on the forearm's end, its cuff along the forearm, the wrist
+// bent no further than kWristBendMost once the ball has left it, nothing moved while the ball is held, never a jump
+static float dot4(const Quat& a, const Quat& b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+static void wristMeetsArmTests(const std::vector<CollisionTri>& tris) {
+    std::printf("[avatar: THE WRIST MEETS THE ARM (issue #36), the bot's throw]\n");
+    int hop = 0;
+    for (int i = 0; i < avatar::presetCount(); ++i) if (!std::strcmp(avatar::presetName(i), "HOPLITE")) hop = i;
+    auto ang = [](Vec3 a, Vec3 b) { return rad2deg(std::acos(clampf(dot(normalize(a), normalize(b)), -1.f, 1.f))); };
+    auto mir = [](Vec3 v, int h) { return h == 0 ? Vec3{-v.x, v.y, v.z} : v; };
+    for (int body = 0; body < 2; ++body) {
+        Game g;
+        g.setArena(tris);
+        g.rngSeed(0x12345);
+        g.tun.returnsHoming = false;   // (the throw at tick 757 as these bots played it: STRAIGHT returns, before 0.3.32)
+        g.resetWithBots(3u);
+        AvatarDesc d = avatar::preset(hop);
+        d.build = 4; d.body = (uint8_t)body; d.gauntlet = 0;
+        avatar::RigState st;
+        PlayerInput in[4] = {};
+        float stockGap = 0, drawnGap = 0, stockCuff = 0, cuffMost = 0, bendFree = 0, heldMoved = 0, fastest = 0, unmovedOff = 0;
+        Vec3 last[2];
+        for (int t = 0; t <= 800; ++t) {
+            g.step(1.f / 90.f, in);
+            if (t < 540) continue;
+            PlayerInput p = in[0];
+            p.avatar = d;
+            for (int k = 0; k < 2; ++k) p.hand[k].holding = g.pl[0].ball.state == BallState::Held && g.pl[0].ball.heldHand == k;
+            avatar::stepRig(st, p, d, t / 90.0);
+            const avatar::Rig r = avatar::solveRig(p, d, &st);
+            avatar::noteArms(st, r, p);
+            if (t < 740) continue;
+            for (int h = 0; h < 2; ++h) {
+                if (!r.arm[h]) continue;
+                const Quat gq = p.hand[h].grip.q;
+                const Vec3 fore = r.fore[h].a - r.fore[h].b;
+                const Pose hp = avatar::handPose(st, h, 0), cb = avatar::cuffBendFor(st, h, 0, true);
+                const Vec3 at = mir(st.foreEnd[h], h);
+                const Vec3 line = avatar::cuffPose(false).q.rotate(avatar::cuffRingAxis(0));
+                const Vec3 moved = p.hand[h].grip.transform(mir(hp.transform(at), h));
+                stockGap = std::max(stockGap, r.reachGap[h]);
+                drawnGap = std::max(drawnGap, length(moved - r.fore[h].b));
+                // (the cuff's fit, kStraightWrist, the line it was built along: ARM GAP turned it back onto the forearm,
+                // its rims' line left where the fit puts it, as THE WRIST BENDS had it)
+                const Vec3 fit = normalize(avatar::kStraightWrist);
+                stockCuff = std::max(stockCuff, ang(gq.rotate(mir(avatar::cuffBend(st, h).q.rotate(fit), h)), fore));
+                cuffMost = std::max(cuffMost, ang(gq.rotate(mir(hp.q.rotate(cb.q.rotate(fit)), h)), fore));
+                const Pose c0 = avatar::cuffBendFor(st, h, 0, false), c1 = avatar::cuffBend(st, h);
+                unmovedOff = std::max(unmovedOff, length(c0.p - c1.p) + std::fabs(1.f - std::fabs(dot4(c0.q, c1.q))));
+                if (st.freeWeight[h] >= 1.f) bendFree = std::max(bendFree, ang(gq.rotate(mir(hp.q.rotate(line), h)), fore));
+                if (p.hand[h].holding) heldMoved = std::max(heldMoved, length(hp.p) + std::fabs(1.f - std::fabs(hp.q.w)));
+                // (how fast the fix alone moves the fist: the hand drawn against the hand held)
+                const Vec3 fist = gq.rotate(mir(hp.transform(Vec3{0, 0, -0.05f}) - Vec3{0, 0, -0.05f}, h));
+                if (t > 740) fastest = std::max(fastest, length(fist - last[h]) * 90.f);
+                last[h] = fist;
+            }
+        }
+        std::printf("       (body %d: the forearm %.0f mm short at most, drawn %.1f; the cuff %.1f deg off the forearm, now %.1f; "
+                    "the wrist bent %.1f deg at most once free; the fix moves the fist %.2f m/s at most)\n",
+                    body, stockGap * 1000, drawnGap * 1000, stockCuff, cuffMost, bendFree, fastest);
+        CHECK(stockGap > 0.10f, body ? "the bot's throw (feminine): its forearm falls short of the grip (the issue's gap)"
+                                     : "the bot's throw (masculine): its forearm falls short of the grip (the issue's gap)");
+        CHECK(drawnGap < 0.002f, body ? "...the gauntlet drawn on the forearm's end, no gap (feminine)" : "...the gauntlet drawn on the forearm's end, no gap (masculine)");
+        CHECK(cuffMost < 1.f, body ? "...the cuff's fit along the forearm, the hand moved (feminine)"
+                                   : "...the cuff's fit along the forearm, the hand moved (masculine)");
+        CHECK(unmovedOff < 1e-5f, body ? "...unmoved (your reflection), the cuff turned exactly as THE WRIST BENDS turned it (feminine)"
+                                       : "...unmoved (your reflection), the cuff turned exactly as THE WRIST BENDS turned it (masculine)");
+        CHECK(bendFree <= avatar::kWristBendMost + 0.5f, body ? "...the wrist bent no further than kWristBendMost once the ball is gone (feminine)"
+                                                              : "...the wrist bent no further than kWristBendMost once the ball is gone (masculine)");
+        CHECK(heldMoved < 1e-5f, body ? "...nothing moved while the hand holds the ball (feminine)" : "...nothing moved while the hand holds the ball (masculine)");
+        CHECK(fastest < 6.f, body ? "...never a jump: the fix moves the fist under 6 m/s (feminine)" : "...never a jump: the fix moves the fist under 6 m/s (masculine)");
+    }
+    {   // a hand within reach and a wrist not bent far: drawn exactly as before
+        avatar::RigState st;
+        PlayerInput in;
+        in.headTracked = true;
+        in.head = {Quat{}, {0, 1.65f, 0}};
+        for (int h = 0; h < 2; ++h) { in.hand[h].tracked = true; in.hand[h].grip = {Quat{}, {h ? 0.25f : -0.25f, 1.15f, -0.35f}}; }
+        for (int i = 0; i < 180; ++i) {
+            avatar::stepRig(st, in, in.avatar, i / 90.0);
+            avatar::noteArms(st, avatar::solveRig(in, in.avatar, &st), in);
+        }
+        const Pose hp = avatar::handPose(st, 1, 0);
+        CHECK(length(hp.p) < 1e-4f && std::fabs(hp.q.w) > 1.f - 1e-6f, "a hand at ready within reach: the gauntlet drawn where it was");
+    }
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);   // (unbuffered: a crash shows where it stopped)
     const char* col = argc > 1 ? argv[1] : "app/assets/arena.col";
@@ -3556,6 +4016,47 @@ int main(int argc, char** argv) {
                             adv ? "Advanced" : "Basic", level, hits[0], throws[0], 100.0 * hits[0] / std::max(1, throws[0]),
                             hits[1], throws[1], 100.0 * hits[1] / std::max(1, throws[1]));
             }
+        return 0;
+    }
+    if (const char* m = std::getenv("PA_HOMING_MEASURE")) {   // RETURNS: HOMING (every 0.3.32 match from 2026-12-17): each
+        // level against a strong player, STRAIGHT and HOMING, its own ball's hits, and ROOKIE against UNBEATABLE
+        // (PA_HOMING_MEASURE=levels, e.g. 012345; a "b" or "a" in it: Basic or Advanced alone; nothing else runs)
+        const bool onlyB = std::strchr(m, 'b') != nullptr, onlyA = std::strchr(m, 'a') != nullptr;
+        for (int adv = 0; adv < 2; ++adv) {
+            if ((adv && onlyB) || (!adv && onlyA)) continue;
+            for (int level = 0; level < kBotLevels; ++level) {
+                if (!std::strchr(m, '0' + level)) continue;
+                int hits[2] = {0, 0}, own[2] = {0, 0}, strikes[2] = {0, 0}, blocks[2] = {0, 0}, bt[2] = {0, 0}, bp[2] = {0, 0};
+                for (int hm = 0; hm < 2; ++hm) {
+                    Game g; g.setArena(tris); g.tun.advanced = adv; g.tun.basicMatchTime = 0; g.tun.meetTime = 0;
+                    g.tun.botLevel = level; g.tun.botIdle = false; g.tun.returnsHoming = hm == 1; g.reset(true);
+                    for (uint32_t seed : {99u, 1234u, 777u})
+                        for (float hz : {72.f, 90.f}) {
+                            Game g2 = g;
+                            const Attack a = attackBot(g2, 200, hz, seed);
+                            hits[hm] += a.points; own[hm] += a.ownHits;
+                            strikes[hm] += a.strikes; blocks[hm] += a.blocks + a.knuckles; bt[hm] += a.botThrows; bp[hm] += a.botPoints;
+                        }
+                }
+                std::printf("       %s level %d: STRAIGHT hit %d in 1200 (%d by its own ball), HOMING %d (%d)\n",
+                            adv ? "Advanced" : "Basic", level, hits[0], own[0], hits[1], own[1]);
+                std::printf("         strikes on it %d / %d, its blocks %d / %d, its throws %d / %d, it scored %d / %d\n", strikes[0], strikes[1],
+                            blocks[0], blocks[1], bt[0], bt[1], bp[0], bp[1]);
+            }
+            for (int hm = 0; hm < 2; ++hm) {
+                Game g; g.setArena(tris); g.tun.advanced = adv; g.tun.returnsHoming = hm == 1; g.reset(true);
+                g.pl[0].isBot = true;
+                g.pl[0].botLevel = 0; g.pl[1].botLevel = kBotLevels - 1;
+                PlayerInput in[2] = {{}, {}};
+                std::vector<GameEvent> log;
+                run(g, in, 180.f, &log);
+                int pts[2] = {0, 0}, ownH[2] = {0, 0};
+                for (const GameEvent& e : log)
+                    if (e.type == EventType::HitPlayer) { ++pts[(int)e.value & 1]; if (e.ball == e.player) ++ownH[e.player]; }
+                std::printf("       %s %s: ROOKIE %d - %d UNBEATABLE (own-ball hits: ROOKIE %d, UNBEATABLE %d)\n", adv ? "Advanced" : "Basic",
+                            hm ? "HOMING" : "STRAIGHT", pts[0], pts[1], ownH[0], ownH[1]);
+            }
+        }
         return 0;
     }
     if (const char* m = std::getenv("PA_STANDARD_MEASURE")) {   // STANDARD from 0.3.31 (the owner's save of 2026-12-13):
@@ -4569,6 +5070,227 @@ int main(int argc, char** argv) {
         std::printf("    a full-power throw with %d strikes: %.2f m/s regulation, %.2f m/s FASTER\n", g.strikesHeld(0), reg, fs);
         CHECK(g.strikesHeld(0) == 0 || fs > reg, "a full-power throw with strikes is faster on FASTER");
     }
+    {   // THE CLASSIC BALL (0.3.32; the owner, 2026-12-15, from her research on the reference game): BALL GROWTH: CLASSIC,
+        // STRIKES: RETURNS ONLY, each an option, the defaults and the standard unchanged; RETURNS: HOMING, the rule in every
+        // 0.3.32 match from 2026-12-17 (the owner: "i think it needs to be always on")
+        std::printf("[the classic ball: BALL GROWTH CLASSIC, STRIKES ON RETURNS ONLY, HOMING RETURNS]\n");
+        {
+            const Tunables t;
+            Game g;
+            g.pl[1].strikesAgainst = 5;
+            CHECK(t.ballGrowth == 1 && t.strikeSpeed == 0 && t.returnsHoming && t.ballGrowthNow() == 1 && t.strikeSpeedNow() == 0 &&
+                      t.returnsHomingNow() && t.perStrike() == 0.5f && t.returnPerStrike() == 0.f && t.statsMode() == 0 &&
+                      t.effortLevel() == Tunables::EFFORT_STANDARD && g.returnSpeedOf(0) == g.tun.returnSpeed &&
+                      std::fabs(g.strikeScale(4) - 1.25f) < 1e-4f,
+                  "by default: BALL GROWTH QUARTER, REGULATION strikes, a homing return at 10 m/s whatever the strikes; standard");
+            Tunables lv = t;
+            lv.returnsHoming = false; lv.ballGrowth = 4; lv.strikeSpeed = 3;
+            lv.setEffort(Tunables::EFFORT_STANDARD);
+            CHECK(lv.returnsHoming && lv.ballGrowth == 1 && lv.strikeSpeed == 0, "a level of THE EFFORT CARD puts all three back (HOMING)");
+            // HOMING in every 0.3.32 match: every level, every room, Basic and Advanced, with or without room options; an
+            // older game in the match: STRAIGHT (FAIR MATCHES)
+            bool every = true, older = true;
+            for (int e : {Tunables::EFFORT_LESSER, Tunables::EFFORT_STANDARD, Tunables::EFFORT_HARDER})
+                for (int room = -1; room <= ROOM_BLITZ; ++room)
+                    for (bool adv : {false, true}) {
+                        Tunables r;
+                        r.advanced = adv;
+                        r.setEffort(e);
+                        r.experimental = room >= 0;
+                        if (room >= 0) r.expRoom = room;
+                        r.matchVersion = Tunables::kVerAll;
+                        every = every && r.returnsHomingNow();
+                        r.matchVersion = Tunables::kVerClassicBall;
+                        every = every && r.returnsHomingNow();
+                        for (int old : {3031, Tunables::kVerRoomOptions, 3010}) {
+                            r.matchVersion = old;
+                            older = older && !r.returnsHomingNow();
+                        }
+                    }
+            CHECK(every, "HOMING returns at every level, in every room, Basic and Advanced, in a 0.3.32 match");
+            CHECK(older, "... STRAIGHT with an older game in the match (0.3.31, 0.3.21, 0.3.10)");
+            Tunables lesson;
+            training::lessonOptions(lesson, Tunables{}, false);
+            CHECK(lesson.returnsHomingNow(), "... and in the lessons");
+        }
+        {   // BALL GROWTH: CLASSIC, cbrt(1 + 0.25 n)
+            Game g;
+            g.tun.ballGrowth = 4;
+            const float s0 = g.strikeScale(0), s1 = g.strikeScale(1), s4 = g.strikeScale(4), s42 = g.strikeScale(42);
+            std::printf("    CLASSIC at 0/1/4/42 strikes: %.4f %.4f %.4f %.4f\n", s0, s1, s4, s42);
+            CHECK(std::fabs(s0 - 1.f) < 1e-5f && std::fabs(s1 - std::cbrt(1.25f)) < 1e-4f && std::fabs(s4 - std::cbrt(2.f)) < 1e-4f &&
+                      std::fabs(s42 - std::cbrt(11.5f)) < 1e-4f && s42 < g.tun.maxBallScaleNew,
+                  "BALL GROWTH CLASSIC: 1x, 1.077x, 1.260x, 2.257x at 0, 1, 4 and 42 strikes (under the 2.75x cap)");
+            CHECK(g.tun.ballGrowthNow() == 4 && g.tun.statsMode() == 2 && g.tun.effortLevel() == Tunables::EFFORT_CUSTOM,
+                  "... a custom match");
+            g.tun.matchVersion = 3031;
+            CHECK(g.tun.ballGrowthNow() == 3 && std::fabs(g.strikeScale(4) - 2.f) < 1e-4f,
+                  "... with a 0.3.31 player in the match: REGULATION, as their game reads it (FAIR MATCHES)");
+            g.tun.matchVersion = Tunables::kVerAll;
+            g.tun.experimental = true; g.tun.expRoom = ROOM_CORNERS;
+            CHECK(g.tun.ballGrowthNow() == 3, "... and the four-player rooms grow as the rules say, as for every BALL GROWTH");
+        }
+        // a miss off the opponent's back wall (they dodged), with strikes held: the return as it starts
+        bool seekNext = false;   // (the seeking all the way, kept off for later: homingSeeks)
+        auto missReturn = [&](int strikeSpeed, bool homing, int version, Game& g, PlayerInput* in, std::vector<GameEvent>& log) {
+            g = makeGame(tris, in);
+            g.tun.strikeSpeed = strikeSpeed;
+            g.tun.returnsHoming = homing;
+            g.tun.homingSeeks = seekNext;
+            g.tun.matchVersion = version;
+            g.pl[1].strikesAgainst = 3;   // (three strikes held by player 0)
+            in[1].head.p.z = 2.0f;
+            grabBall(g, in);
+            swingAndRelease(g, in, normalize(Vec3{1, 0.02f, -0.03f}), 6.0f, log);
+            for (int i = 0; i < 160 && !hasEvent(log, EventType::Returned, 0); ++i) {
+                stepCopy(g, in);
+                log.insert(log.end(), g.events.begin(), g.events.end());
+            }
+            return hasEvent(log, EventType::Returned, 0) && g.pl[0].ball.state == BallState::Returning;
+        };
+        {   // STRIKES: RETURNS ONLY
+            Tunables t;
+            t.strikeSpeed = 3;
+            CHECK(t.strikeSpeedNow() == 3 && t.perStrike() == 0.f && t.returnPerStrike() == 0.5f && t.statsMode() == 2,
+                  "RETURNS ONLY: nothing a strike on a throw, 0.5 m/s a strike on a return; custom");
+            t.matchVersion = 3031;
+            CHECK(t.strikeSpeedNow() == 0 && t.perStrike() == 0.5f && t.returnPerStrike() == 0.f,
+                  "... with a 0.3.31 player in the match: REGULATION (FAIR MATCHES)");
+            PlayerInput in[2]; Game g = makeGame(tris, in);
+            g.pl[1].strikesAgainst = 3;
+            const float reg = g.throwSpeedFromHandSpeed(99.f, 0), regRet = g.returnSpeedOf(0);
+            g.tun.strikeSpeed = 3;
+            const float ro = g.throwSpeedFromHandSpeed(99.f, 0), roRet = g.returnSpeedOf(0);
+            g.pl[1].strikesAgainst = 0;
+            const float ro0 = g.throwSpeedFromHandSpeed(99.f, 0);
+            std::printf("    3 strikes: a full throw %.2f m/s regulation, %.2f RETURNS ONLY (%.2f with none); a return %.2f, %.2f\n", reg, ro,
+                        ro0, regRet, roRet);
+            CHECK(std::fabs(ro - ro0) < 1e-5f && std::fabs(ro - g.tun.projectileMaxSpeed) < 1e-4f && reg > ro &&
+                      std::fabs(regRet - 10.f) < 1e-5f && std::fabs(roRet - 11.5f) < 1e-5f,
+                  "RETURNS ONLY with 3 strikes: a full throw 14 m/s, as with none (regulation 15.5); a return 11.5 m/s (regulation 10)");
+            std::vector<GameEvent> log;
+            const bool back = missReturn(3, false, Tunables::kVerAll, g, in, log);
+            const Ball& b = g.pl[0].ball;
+            const float want = 10.f + 0.5f * (float)g.strikesHeld(0);
+            std::printf("    off the back wall with %d strikes: %.2f m/s (speed limit %.2f)\n", g.strikesHeld(0), length(b.vel), b.speedLimit);
+            CHECK(back && std::fabs(length(b.vel) - want) < 0.05f && std::fabs(b.speedLimit - want) < 1e-4f && want > 10.f,
+                  "RETURNS ONLY: the ball comes back off the opponent's back wall at 10 m/s + 0.5 a strike");
+            std::vector<GameEvent> log2;
+            missReturn(3, false, 3031, g, in, log2);
+            CHECK(std::fabs(g.pl[0].ball.speedLimit - 10.f) < 1e-4f, "... with a 0.3.31 player in the match: 10 m/s, as ever");
+        }
+        {   // RETURNS: HOMING
+            Tunables t;
+            CHECK(t.returnsHomingNow() && t.statsMode() == 0 && t.effortLevel() == Tunables::EFFORT_STANDARD,
+                  "HOMING: a standard match, as every 0.3.32 match homes");
+            Tunables lesser;   // (LESSER, as games to 0.3.29 count it, statsModeOld: the rules as they were, homing or not)
+            lesser.setEffort(Tunables::EFFORT_LESSER);
+            const int lesserOld = lesser.statsModeOld();
+            lesser.matchVersion = 3031;
+            CHECK(lesserOld == 0 && lesser.statsModeOld() == 0, "... LESSER counts as the rules as they were to an older server, homing (0.3.32) or not (0.3.31)");
+            t.returnsHoming = false;
+            CHECK(!t.returnsHomingNow() && t.statsMode() == 2 && t.effortLevel() == Tunables::EFFORT_CUSTOM,
+                  "STRAIGHT chosen in a 0.3.32 match: a custom match");
+            t.returnsHoming = true;
+            t.matchVersion = 3031;
+            CHECK(!t.returnsHomingNow(), "... with a 0.3.31 player in the match: STRAIGHT (FAIR MATCHES)");
+            // HOMING (the owner, 2026-12-19): aimed at the owner's head as the return starts, then straight; STRAIGHT:
+            // at the chest. Either way it doesn't follow them
+            auto aimOf = [&](bool homing) {
+                PlayerInput in[2]; Game g;
+                std::vector<GameEvent> log;
+                if (!missReturn(0, homing, Tunables::kVerAll, g, in, log)) return 9.f;
+                const Ball& b = g.pl[0].ball;
+                const Vec3 at = homing ? g.homingPoint(0) : g.chestPoint(0);
+                return std::acos(std::max(-1.f, std::min(1.f, dot(normalize(b.vel), normalize(at - b.pos))))) * 57.2957795f;
+            };
+            const float aimH = aimOf(true), aimS = aimOf(false);
+            std::printf("    a return's aim as it starts: HOMING %.2f deg off the head, STRAIGHT %.2f deg off the chest\n", aimH, aimS);
+            CHECK(aimH < 1.f && aimS < 1.f, "HOMING: a return takes its aim at the owner's head as it starts (STRAIGHT: the chest)");
+            {   // ... and keeps to that line: no spin left to curve it (the owner, 2026-12-19, a curved throw's return missed her)
+                PlayerInput in[2]; Game g;
+                std::vector<GameEvent> log;
+                g = makeGame(tris, in);
+                g.pl[1].strikesAgainst = 3;
+                in[1].head.p.z = 2.0f;
+                grabBall(g, in);
+                swingAndRelease(g, in, normalize(Vec3{1, 0.02f, -0.03f}), 6.0f, log);
+                g.pl[0].ball.spin = {0, 25.f, 0};   // (a hard curve on the throw)
+                for (int i = 0; i < 200 && !hasEvent(log, EventType::Returned, 0); ++i) { stepCopy(g, in); log.insert(log.end(), g.events.begin(), g.events.end()); }
+                const Vec3 head = g.homingPoint(0), start = g.pl[0].ball.pos;
+                float off = 0.f;
+                for (int i = 0; i < 36 && g.pl[0].ball.state == BallState::Returning; ++i) {
+                    stepCopy(g, in);
+                    const Vec3 d = normalize(head - start), q = g.pl[0].ball.pos - start;
+                    off = std::max(off, length(q - d * dot(q, d)));
+                }
+                std::printf("    a curved throw's return: %.3f m off the line to the head at most, half a second in\n", off);
+                CHECK(hasEvent(log, EventType::Returned, 0) && off < 0.02f, "HOMING: a curved throw's return flies straight at the head, no curve left");
+            }
+            // the owner steps 1.2 m aside as the return starts: neither finds them (the seeking, kept off: it does)
+            auto sideStep = [&](bool homing, int version) {
+                PlayerInput in[2]; Game g;
+                std::vector<GameEvent> log;
+                if (!missReturn(0, homing, version, g, in, log)) return -1;
+                in[0].head.p.z = 1.2f;
+                log.clear();
+                run(g, in, 4.0f, &log);
+                return hasEvent(log, EventType::HitPlayer, 0) ? 1 : 0;
+            };
+            const int straight = sideStep(false, Tunables::kVerAll), homing = sideStep(true, Tunables::kVerAll), old = sideStep(true, 3031);
+            seekNext = true;
+            const int seeks = sideStep(true, Tunables::kVerAll), seeksOld = sideStep(true, 3031);
+            CHECK(straight == 0 && homing == 0 && old == 0 && seeks == 1 && seeksOld == 0,
+                  "HOMING: a return flies straight once aimed, so a step aside 1.2 m clears it (the seeking, kept off, follows them)");
+            // the seeking (kept off): the owner moves 2 m aside late, the return 5 m off: it turns at 90 degrees a second
+            // at most, its speed kept
+            PlayerInput in[2]; Game g;
+            std::vector<GameEvent> log;
+            const bool back = missReturn(0, true, Tunables::kVerAll, g, in, log);
+            Ball& b = g.pl[0].ball;
+            for (int i = 0; i < 400 && b.state == BallState::Returning && b.pos.x > g.pl[0].in.head.p.x + 5.f; ++i) stepCopy(g, in);
+            in[0].head.p.z = 2.0f;
+            float most = 0.f, speedOff = 0.f;
+            int steps = 0;
+            for (int i = 0; i < 72 && b.state == BallState::Returning; ++i) {
+                const Vec3 v0 = b.vel;
+                stepCopy(g, in);
+                if (b.state != BallState::Returning || hasEvent(g.events, EventType::Bounce)) break;
+                const float ang = std::acos(std::max(-1.f, std::min(1.f, dot(normalize(v0), normalize(b.vel))))) * 57.2957795f * 72.f;
+                most = std::max(most, ang);
+                speedOff = std::max(speedOff, std::fabs(length(b.vel) - 10.f));
+                ++steps;
+            }
+            std::printf("    a late 2 m move: turned at up to %.1f deg/s over %d steps, the speed within %.4f m/s of 10\n", most, steps, speedOff);
+            CHECK(back && steps > 5 && most <= 90.5f && most > 80.f && speedOff < 0.01f,
+                  "the seeking (kept off): it turns at 90 degrees a second at most, its speed kept");
+            seekNext = false;
+        }
+        {   // the bots' read of a homing return (predictBall): it homes on the reader's head where it is, as the game turns
+            // it; not on where the read's copy moves the reader out of the way (50 m under the floor: the first try
+            // at HOMING always on, 2026-12-17, read every bot's own return diving into the floor)
+            PlayerInput in[2]; Game g;
+            std::vector<GameEvent> log;
+            seekNext = true;   // (the seeking, kept off for later: its read still right)
+            const bool back = missReturn(0, true, Tunables::kVerAll, g, in, log);
+            seekNext = false;
+            in[0].head.p.z = 1.0f;   // (a metre aside: the return turns toward them)
+            stepCopy(g, in);
+            std::vector<BallPathPt> path;
+            const Vec3 chest = g.homingPoint(0);
+            g.predictBall(0, 0, 2.5f, 1.f / 72, path, &chest);
+            float worst = 0.f, nearest = 9.f;
+            size_t k = 1;
+            for (; k < path.size() && g.pl[0].ball.state == BallState::Returning; ++k) {
+                stepCopy(g, in);
+                if (g.pl[0].ball.state != BallState::Returning) break;
+                worst = std::max(worst, length(path[k].pos - g.pl[0].ball.pos));
+            }
+            for (const BallPathPt& x : path) nearest = std::min(nearest, length(x.pos - chest));
+            std::printf("    the read of a homing return: %zu steps, %.4f m off the flight at most; it comes within %.2f m of the head\n", k, worst, nearest);
+            CHECK(back && k > 20 && worst < 0.01f && nearest < 0.35f, "the seeking (kept off): a bot reads its own return turning toward its head, as it flies");
+        }
+    }
     {   // ROOMS AND THEIR OPTIONS (0.3.21; the owner's design, 2026-11-17): MAIDEN, AIM ASSIST, STRIKE ZONE, BALL GROWTH
         std::printf("[rooms and their options]\n");
         Tunables t;
@@ -5223,6 +5945,9 @@ int main(int argc, char** argv) {
     {
         std::printf("[miss: far wall bounce, own back wall respawn]\n");
         PlayerInput in[2]; Game g = makeGame(tris, in);
+        // (STRAIGHT, a 0.3.31 player in the match: from 0.3.32 every return homes, and a side-step no longer clears it;
+        // RETURNS: HOMING's tests, the classic ball)
+        g.tun.matchVersion = 3031;
         in[1].head.p.z = 2.0f;   // opponent dodged
         grabBall(g, in);
         std::vector<GameEvent> log;
@@ -6154,6 +6879,7 @@ int main(int argc, char** argv) {
         }
     }
     avatarTests(tris);
+    wristMeetsArmTests(tris);
     botTests(tris);
     matchLevelTests(tris);
     stanceTests(tris);
@@ -6514,7 +7240,9 @@ int main(int argc, char** argv) {
             bool thrownCurved = false;
             int throwsCold = 0, atCold = 0, throwsHot = 0, atHot = 0, strikes = 0, onSide = 0, sides[2] = {0, 0}, hits = 0;
             float outSum = 0;   // (how far out from the ring's middle its strikes cross)
-            for (int i = 0; i < 72 * 240; ++i) {
+            // (12 minutes, 2026-12-19: in 4 its few strikes' spread was a matter of chance: Advanced 0.52 m from 14 when
+            // returns took their aim at the head; 0.60 m from 42 in 12)
+            for (int i = 0; i < 72 * 720; ++i) {
                 in[0].buttonA = g.match == MatchState::MatchSummary || g.match == MatchState::RoundSummary;
                 const int held = g.strikesHeld(1);
                 PlayerInput tmp[2] = {in[0], in[1]};
@@ -7348,6 +8076,10 @@ int main(int argc, char** argv) {
     testBodyMap();
     testUnits();
     testSendSettings();
+    testPassthroughLook();
+    testCodeRain();
+    testGauntletFx(tris);
+    testBuzzFeel(tris);
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -76,6 +76,11 @@ bool xrLoaderInit();   // pc/xr_loader.cpp
 #include "effort.h"   // EFFORT (0.3.29): the player's own effort, on this headset only
 #include "body_map.h" // ... its body map: the figure the effort is shown on
 #include "units.h"    // UNITS (0.3.29): metric or US standard, for what's shown
+#include "passthrough_look.h"   // PASSTHROUGH's modes (PT_*), PORTAL's size, PEEK's choice
+#include "code_rain.h"   // CODE RAIN: the avatars' ends falling as glyphs
+#include "buzz_classic.h"   // BUZZ: CLASSIC's pulses (0.3.32)
+#include "buzz_feel.h"   // the hold, throw and tee-touch buzzes, the tee nudge (0.3.32)
+#include "gauntlet_fx.h"   // GAUNTLET FX: CLASSIC (0.3.32): the catch rays, rings, held flare and glide
 #include "sound_studio.h"
 #include "entitlement.h"   // the Meta store's ownership check (store builds only)
 #ifdef _WIN32
@@ -396,7 +401,9 @@ struct App {
     // allows it). Everything outside the arena is hidden; the rendered image carries alpha for the compositor.
     bool hasPassthrough = false, ptRunning = false, ptFailed = false;
     // SETTINGS > PASSTHROUGH page: the mode and how the court and your room look (settings.cfg)
-    int ptMode = 0;                 // PT_OFF, PT_ARENA, PT_WINDOW, PT_OUTLINE
+    int ptMode = 0;                 // PT_OFF, PT_ARENA, PT_WINDOW, PT_OUTLINE, PT_PORTAL (passthrough_look.h)
+    int ptPortal = ptlook::PORTAL_HALF;   // PORTAL AT: where the portal stands (the owner, 2026-12-14)
+    float ptPortalW = 1.f, ptPortalH = 1.f;   // PORTAL's WIDTH and HEIGHT dials (0.3..1; 1 open: 2026-12-14 evening)
     float ptFloor = 0.8f;           // court floor opacity (0 = your real floor)
     float ptGlass = 1.0f;           // glass walls / roof: their normal opacity times this
     float ptRoom = 1.0f;            // your room's brightness (passthrough opacity over black)
@@ -405,6 +412,11 @@ struct App {
     // safety and convenience, in every mode (OFF too): the room fades in near the edge of your play space, and while
     // you hold PEEK's button (Y as standard: BUTTONS) during play
     bool ptEdgeReveal = true, ptPeekOn = true, peekHeld = false;
+    // PEEK: KEEP BALL (the owner, 2026-12-14: PEEK "takes away everything"): the ball, the players and bots and the
+    // strike zones stay while the rest fades to the room; off (as before): the whole game fades
+    bool ptPeekKeep = false;
+    bool ptRevealKeep = false;       // the fade now is KEEP BALL's (never ROOM AT EDGES': that one fades it all, for safety)
+    bool keepRedraw = false;         // (drawWorld: KEEP BALL's things being drawn again over the fade)
     float ptReveal = 0.f;            // how far the game is faded out to show the room now (0..1)
     float ptFadeNow = 0.f;           // this frame's fade, applied under the menus (menus never fade)
     double ptRevealLogAt = 0;
@@ -585,6 +597,8 @@ struct App {
 
     Renderer gfx;
     Model arena, environment, projectile, shell, spawner, shield, lancer, knuckle, head, torso, strikezone;
+    Model ballPlates, ballPlatesFar;   // (Far: past kPlatesNear, 1 m, 3,360 triangles, not 22,440)
+    // (ballPlates: THE BALL OPENS: the closed ball's shell, twenty triangle plates cut apart to show the sparks inside (makeBallPlates)
     Model gauntlets[3];   // GAUNTLET styles 0..2 (STRIKER, TITAN, PHANTOM); 3 = CONTROLLER (the lancer)
     // THE CONTROLLER IN YOUR HAND (0.3.28; the owner, 2026-12-01: the CONTROLLER gauntlet's controller "is some old
     // primitives and there should be some built in controllers for each headset"): a real controller's model in the
@@ -745,9 +759,18 @@ struct App {
     bool shotBare = false;   // (pictures, --barehands: your own hands bare and open, as the headset would give them)
     // the plate styles (0-2, 4-6) split at the wrist (the cuff can be moved: TUNING)
     Model gauntletHand[avatar::kGauntletStyles], gauntletCuff[avatar::kGauntletStyles];
+    Model classicTail;   // (CLASSIC's cuff's tail, gauntlet_7_tail: drawn where an arm is drawn in the cuff, drawGauntlet)
+    Model classicJaw[3], classicJawMount;   // (CLASSIC's gripper prongs, gauntlet_7_j0/_j1/_j2, and their collar and yokes, _jm)
     // the grapple gauntlets (4-6): their fingers (and the thumb), each turned open about its hinge by the trigger
     // (<gauntlet_K>.hinge, in the grip frame the fist is drawn in), the plasma emitter, and the tether's models
-    struct GrappleRig { bool ok = false; Vec3 piv[5], rest[5], open[5]; Vec3 emit{0, 0, 0}; };
+    // (nozzle, nozzles: CLASSIC's three ray nozzles' faces, a bit each read: the .hinge's nozzle lines; jaw*: its three
+    // gripper prongs' hinges as a finger's, and the points of each's inner face kept off a held ball: jaw and jawpt
+    // lines; cradle*: where it draws a held ball's back, and the way to its middle: the cradle line)
+    struct GrappleRig {
+        bool ok = false; Vec3 piv[5], rest[5], open[5]; Vec3 emit{0, 0, 0}; Vec3 nozzle[3]; int nozzles = 0;
+        Vec3 jawPiv[3], jawRest[3], jawOpen[3], jawPt[3][8]; int jawPts[3] = {0, 0, 0}; int jaws = 0;
+        Vec3 cradleAt{0, 0, 0}, cradleAx{0, 0, 1}; bool cradle = false;   // (CLASSIC's cradle: the .hinge's cradle line)
+    };
     Model gauntletFinger[avatar::kGauntletStyles][5];
     // EVERY GAUNTLET ROUND THE CONTROLLER (0.3.28 item 21): the plate and grapple styles' armour made on THE LIVE
     // HAND's hand (gauntlet_K_live_<side>_<a|b>, tools/build_open_assets.py write_live_armour), each piece on one of
@@ -773,6 +796,8 @@ struct App {
     bool shapesStarted = false;
     bool noApart = false;
     bool noTwist = false;   // pictures, --notwist: FOREARM TWIST off
+    bool noWristMeets = false;   // pictures, --nowristmeets: THE WRIST MEETS THE ARM off (issue #36: before)
+    bool noOwnForearms = false;   // pictures, --noforearms: YOUR FOREARMS IN YOUR CUFFS off (the cuffs still turned)
     bool noRest = false;    // pictures, --norest: AT REST off (an untracked hand as before: the bind pose, no glove)
     bool noBend = false;    // pictures, --nobend: THE WRIST BENDS off (a cuff as before: fixed on the hand)
     bool shotHitboxes = false;   // pictures, --hitboxes: the knuckle guards' and shields' hit boxes drawn over them
@@ -841,6 +866,39 @@ struct App {
     Quat ballQ[kMaxPlayers];       // (each ball's drawn turn: SPIN VISIBLE)
     Vec3 heldVis[kMaxPlayers];     // (a held ball where it is drawn: WEIGHT HEAVY)
     bool heldVisOn[kMaxPlayers] = {};
+    // (CLASSIC'S CRADLE: each player's held ball's middle between the prongs, in its hand's gauntlet frame (gm's), and
+    // when the prongs were last drawn on it; a released ball's offset from its flight as it left the cradle, and when)
+    Vec3 cradleGm[kMaxPlayers][2] = {};
+    Vec3 classicMountGm[kMaxPlayers][2] = {};   // (CLASSIC's SHIELD: its mount's top in gm's frame as drawn, and when)
+    double classicMountSeen[kMaxPlayers][2] = {};
+    double cradleSeen[kMaxPlayers][2] = {};
+    Vec3 cradleOff[kMaxPlayers] = {};
+    // THE BALL OPENS (the owner, 2026-12-17/18, from her ball research: "yes, build it that way"): 0 closed (a solid
+    // charged ball the size it hits at, no plasma, no rings: on its stand, in a hand, coming home), 1 open (in flight:
+    // the plasma, the rings and the arcs); opens in 0.5 s on the throw, closes in 0.3 s. Drawing only
+    float ballOpen[kMaxPlayers] = {};
+    double ballOpenAt[kMaxPlayers] = {};
+    // THE BALL'S LIFE (the owner, 2026-12-18: "at rest the ball shouldn't really looked charged at all, almost dark empty
+    // core but as soon as your glove interacts with it, there should be some energy life being added. On the way back to
+    // you, since there is no light, glow, or rotation, the ball looks dead dead"): the closed ball's energy, 0 to 1, as
+    // drawn; and its roll, turning its plates on the way home
+    float ballLife[kMaxPlayers] = {};
+    // THE FLUBBER (the owner, 2026-12-18: "a plasma "Flubber" like core that is activated ... on the touch is for the
+    // flubber to spark and flicker like a lighter trying strike and of course full flubber and light when it's held"):
+    // the touch's striking, 0 to 1, apart from the life a held ball has
+    float ballSpark[kMaxPlayers] = {};
+    // (the owner, 2026-12-18: "The strip more demonstrates the animation of the flubber getting engaged with the glove":
+    // a touch kept up warms it, from a sputtering flare to the whole flubber, in about 0.8 s; grabbed, fully lit)
+    float ballWarm[kMaxPlayers] = {};
+    Quat ballRoll[kMaxPlayers];
+    Quat heldGripQ[kMaxPlayers];        // THE BALL TURNS WITH THE HAND: the holding hand's grip last frame
+    int heldGripHand[kMaxPlayers] = {-1, -1, -1, -1};   // (which hand that was; -1: not held)
+    // the closed ball drawn this share of what it hits: 80%, the old plasma sphere's size (the owner, 2026-12-18, shown
+    // both: "I like it, that was a good size reduction"; the new solid plates at the full 10 cm looked a quarter bigger
+    // than the ball players knew); what it hits unchanged. Developer pictures: PA_SHOTSHUTK
+    float shutK = 0.8f;
+    bool shotSpark = false;   // (developer pictures: THE FLUBBER's strike caught alight)
+    double cradleLast[kMaxPlayers] = {};
     // developer tuning tool (SETTINGS > TUNING in developer mode): a mirror like the avatar builder's and a panel of
     // values for the gauntlet parts and the skeleton; the thumbsticks change the picked value (files/tuning.cfg)
     bool tuneOpen = false, prevTuneTrig = true;
@@ -864,6 +922,8 @@ struct App {
     double lastTime = 0;
     float hitFlash[kMaxPlayers] = {0, 0, 0, 0};
     bool reachCue[2] = {false, false};   // THE REACH ROUND THE FIST: a hand of yours could take your ball now (it brightens)
+    buzzfeel::Nudge teeNudge;            // THE TEE NUDGE (buzz_feel.h): your ball on its stand, as drawn, rocked by a touch
+    bool teeTouch[2] = {false, false};   // ... each hand touching it now
     double buzzUntil[2] = {0, 0};        // each hand's buzz (haptic): when it ends and how strong, so a weaker one
     float buzzAmp[2] = {0, 0};           // never cuts it short
     bool buzzHum[2] = {false, false};    // (the one running is BALL FEEL HEAVY's hum: the next frame's hum replaces it)
@@ -938,6 +998,8 @@ struct App {
     Net::CareerStats myCareer;
     bool myCareerOk = false;
     double myStatsAskAt = 0, deleteArmedUntil = 0;
+    bool moveStatsOpen = false;     // MY STATS > MOVE MY STATS (0.3.32): a code to give another install this one's key
+    bool shotOnline = false;        // (pictures only, --menu movestats*: the page as if online)
     // EFFORT (0.3.29, MY STATS > EFFORT): what the player's own body did while they played, from the headset's tracking
     // (effort.h). Kept in effort.cfg on this headset; never sent anywhere (the owner, 2026-12-05)
     effort::Tracker effort;
@@ -1020,6 +1082,8 @@ struct App {
     float shotSwish[3] = {0, 0, 0};   // (pictures, --swish X Z TWIST: every skirt swung this much)
     bool shotSwishOn = false;
     bool shotEyesOpen = false;   // (pictures: nobody caught blinking)
+    float shotRainT = -1.f;      // (pictures, --raintime T: CODE RAIN's clock held at T s, for frames of its motion)
+    float shotGlide = -1.f;      // (pictures, --glide T: GAUNTLET FX: CLASSIC's catch glide T s in, blue's ball)
     float shotBlink = -1.f;      // (pictures, --blink V: every avatar's lids held that far shut, 0 open .. 1 shut)
     std::map<int64_t, SwingState> swings;   // drawn avatar * 1024 + rig id
     // THE REACH: each drawn avatar's rig across frames (the torso's lean, the shoulders, ARM SIZING), by the same key as
@@ -1096,6 +1160,9 @@ struct App {
     // game"): every speed, distance and height shown in US standard units (MPH, feet, inches) instead of metric. This
     // headset's own; the game's sums stay metric
     bool usUnits = false;
+    // CODE RAIN (code_rain.h; the owner, 2026-12-14): the avatars' ends dissolving into falling glyphs in their glow, up
+    // close. This headset's own (settings.cfg coderain), on by default; the frame-rate guard's first step takes it too
+    bool codeRain = true;
     // the PC spectator's own (Spectator Controls > GRAPHICS; saved on that PC), all on: dcMsaa as gfxMsaa
     int dcMsaa = 2;
     bool dcGrade = true, dcBloom = true, dcAo = true, dcVignette = true, dcReflect = true;
@@ -1141,6 +1208,29 @@ struct App {
     // headset's own, off until the owner has tried it (a feel change: an option first). settleAt: the second, softer
     // pulse after a grab or catch, the ball settling in the hand
     bool buzzBySize = false;
+    // BUZZ: CLASSIC (0.3.32; the owner, 2026-12-15, from her research on the reference game's haptics: "sounds good"):
+    // the held ball hums by the hand's speed (full at 4.5 m/s), a catch and the shield's hits as the reference's pulses
+    // (the shield's light, medium or hard by how hard the ball comes into it), each hit then quiet in that hand a while
+    // (1 s after the shield or a knuckle guard, 0.3 s after a catch), raising the shield a hard pulse, a throw none.
+    // settings.cfg buzzclassic=; the BUZZ button's third choice (STANDARD, BY BALL SIZE, CLASSIC). Off: as ever
+    bool buzzClassic = false;
+    // GAUNTLET FX (0.3.32, gauntlet_fx.h; the owner, 2026-12-16): the catch rays and rings on an armed hand, the held
+    // ball's flare, and a catch's glide into the hand, drawn only, for a player wearing the CLASSIC gauntlet (no setting).
+    // glideAt/glideFrom: each player's last catch, when (nowSeconds) and where the ball was caught
+    // (... the CLASSIC gauntlet's three ray nozzles as that hand was just drawn, where its rays start: drawGauntlet sets
+    // them, drawCatchRays reads them; other gauntlets: none)
+    bool classicRayOk[2] = {false, false};
+    Vec3 classicRayFrom[2][3];
+    // (CLASSIC's catch stream: the prong set's middle and way out, and each prong's tip, as drawn this frame; by hand)
+    Vec3 classicCatchAt[2], classicCatchAx[2], classicTip[2][3];
+    bool classicCatchOk[2] = {false, false};
+    double glideAt[kMaxPlayers] = {};
+    Vec3 glideFrom[kMaxPlayers];
+    const float* clipK[2] = {nullptr, nullptr};   // (each hand's pulse playing: its strengths, how many, when, how strong)
+    int clipN[2] = {0, 0};
+    double clipT0[2] = {0, 0}, buzzQuietUntil[2] = {0, 0};
+    float clipScale[2] = {0, 0};
+    bool prevShieldUp[2] = {false, false};
     double settleAt[2] = {0, 0}; float settleAmp[2] = {0, 0}, settleDur[2] = {0, 0};
     // THE BALL'S WEIGHT, HEARD (0.3.30, sound_shape.h; SETTINGS > VOICE AND MUTES > BALL SOUND BY SIZE, settings.cfg
     // ballsize=): a ball's own sounds lower, softer and with more echo as it grows and with WEIGHT: HEAVY, a swell when it
@@ -1162,7 +1252,7 @@ struct App {
     bool creditsOpen = false;      // HOW TO PLAY > CREDITS (shown while helpOpen)
     bool nameEdit = false;
     int editTarget = 0;            // keyboard edits: 0 the lobby name, 1 the community server address, 2 team,
-                                   // 4 bug note, 5 player report note
+                                   // 4 bug note, 5 player report note, 6 MOVE MY STATS' code
     bool xpOpen = false;
     GLuint emblemTex = 0;           // the logo above the main menu (open_emblem)
     // REPORT A BUG page: a category, an optional note; the report is saved and sent to the community server
@@ -1231,11 +1321,12 @@ struct App {
     unsigned selfieTex = 0;
     uint32_t selfieSeen = 0;
     int optHealth = 5, optBalls = 1, optOctPlayers = 4;   // FIREBALL BLITZ: HEALTH, BALLS (4 = RAPID FIRE), PLAYERS (practice)
-    int optStrikeSpeed = 0;        // STRIKE SPEED (0.3.19): 0 REGULATION, 1 FAST, 2 FASTER
+    int optStrikeSpeed = 0;        // STRIKE SPEED (0.3.19): 0 REGULATION, 1 FAST, 2 FASTER, 3 RETURNS ONLY (0.3.32)
     int optFoulShift = 0;          // FOUL LINE (0.3.20): -2 .. +2 steps of 0.5 m, + LONGER (toward the centre)
     // ROOMS AND THEIR OPTIONS (0.3.21): SHIELDS ALWAYS ON (MAIDEN), AIM ASSIST (-1 the rules'), STRIKE ZONE, BALL GROWTH
     bool optMaiden = false;
-    int optAim = 1, optZone = 1, optGrowth = 1;   // (AIM ASSIST LOW, BALL GROWTH QUARTER: the STANDARD from 0.3.31)
+    int optAim = 1, optZone = 1, optGrowth = 1;   // (AIM ASSIST LOW, BALL GROWTH QUARTER: the STANDARD from 0.3.31; 4 CLASSIC, 0.3.32)
+    bool optReturnsHoming = true;    // RETURNS (THE CLASSIC BALL, 0.3.32): STRAIGHT, or HOMING
     int optRounds = 2;             // ROUNDS: rounds to win, 1 to 5 (BEST OF 1 to 9)
     int optBotPlay = 0;            // BOT STYLE: 0 BRAWLER, 1 DUELLIST (with the bot's level)
     bool roundsPad = false;        // ... BEST OF typed on a number pad (digits only)
@@ -1295,7 +1386,7 @@ struct App {
     float optMatchTime = 180.f, optRoundTime = 0.f;
     int optBotLevel = 2;           // the practice bot's level (botSkill, game.h)
     bool optBotAdapt = false;      // MATCH MY LEVEL (Tunables::botAdapt)
-    bool optBotMeet = false;       // FIST BUMP FIRST (Tunables::botMeet)
+    bool optBotMeet = true;        // FIST BUMP FIRST (Tunables::botMeet)
     bool quitArmed = false;         // QUIT GAME pressed once: the next press quits
     // THE LOBBY (owner, 2026-10-17): where you arrive, and come back to from a room, spectating or practice. A balcony
     // over the practice court where two bots play; point at the court to play the bot.
@@ -1325,6 +1416,7 @@ struct App {
     bool mutedPage = false;
     int mutedFirst = 0;               // (MUTED PLAYERS: the first one on the page)
     std::vector<Net::Person> reportFake;   // self-test pictures only (--menu report)
+    std::string shotNames[2];              // self-test pictures only (--names A,B: blue's and orange's names as shown)
     std::string serverOverride, serverSaved;   // PC --server host:port for this session; the saved choice stays
     std::string serverAddr;        // community relay "host[:port]" (settings.cfg server=...)         // the menu shows a keyboard for the lobby name
     std::string nameBuf;
@@ -1379,6 +1471,27 @@ struct App {
     bool prevQueueTrig = true;
     int queueHover = -1;
     bool prevQueuePoke = false;
+    // THE FUSHIGI BALL (the owner, 2026-12-18): a ball of your own to toss between your hands while you wait (in the
+    // avatar builder, or on the sidelines), summoned from the left stick's card; yours alone (never sent, never in a
+    // replay); held, it keeps its own turn while the hand moves round it (FUSHIGI MODE)
+    struct ToyBall {
+        bool on = false;
+        int held = -1;               // the hand holding it, -1 none
+        int mode = 0;                // 0 floating in front of you, 1 tossed, 2 coming back to float
+        Vec3 pos, vel, from;
+        Quat q;
+        Vec3 spin;                   // rad/s, tossed
+        double t0 = 0, last = 0;     // (mode 2's start; the last step)
+        int lastHand = -1;
+        float life = 0.f;            // its light: 0 empty, untouched; 1 held, lit (THE BALL'S LIFE's rise and fall)
+        int place = 0;               // where it was summoned: 1 the avatar builder, 2 the sidelines (0 neither)
+        double releasedAt = -10;
+        Vec3 handPrev[2], handVel[2];
+        bool handPrevOk[2] = {false, false};
+        bool prevTrig[2] = {false, false};
+        int hover = -1;              // the SUMMON BALL button pointed at (0), or not
+        bool prevBtnTrig = true, prevBtnPoke = false;
+    } toy;
     // spectator camera (watching a match): fly with the sticks, warp points (shared by every arena: they all have
     // the same layout), an auto camera cycling them, and cross-fades between views
     struct WarpCam {               // a director camera: head pose in arena space + how the auto camera uses it
@@ -2060,12 +2173,13 @@ static std::string talkHint(const App& a) {   // HOLD LEFT GRIP TO TALK, HOLD TH
 // ------------------------------------------------------------------ passthrough (XR_FB_passthrough)
 // Created paused once the session exists; updatePassthrough() starts it while PASSTHROUGH is on and pauses it
 // otherwise (the cameras cost power). Any failure turns the option off for this run (N/A on the settings page).
-enum { PT_OFF, PT_ARENA, PT_WINDOW, PT_OUTLINE, PT_COUNT };
-static const char* kPtModeName[PT_COUNT] = {"OFF", "ARENA", "WINDOW", "OUTLINE"};
+// (the modes: passthrough_look.h; PORTAL the owner's, 2026-12-14, after OUTLINE so saved numbers keep their meaning)
+static const char* kPtModeName[PT_COUNT] = {"OFF", "ARENA", "WINDOW", "OUTLINE", "PORTAL"};
 static const char* kPtModeHelp[PT_COUNT] = {"THE FULL STADIUM", "THE COURT IN YOUR ROOM: THE STADIUM IS GONE",
                                             "INSIDE THE COURT IS ALL GAME: YOUR ROOM LOOKS IN THROUGH THE GLASS",
-                                            "ONLY THE COURT'S EDGES AND LINES: SEE YOUR WHOLE ROOM"};
-static const float kPtModeFloor[PT_COUNT] = {0.8f, 0.8f, 1.0f, 0.0f};   // the floor each mode starts with
+                                            "ONLY THE COURT'S EDGES AND LINES: SEE YOUR WHOLE ROOM",
+                                            "A WINDOW ONTO THEIR SIDE: YOUR ROOM ALL ROUND IT"};
+static const float kPtModeFloor[PT_COUNT] = {0.8f, 0.8f, 1.0f, 0.0f, 0.8f};   // the floor each mode starts with
 template <class F> static bool xrFn(App& a, const char* name, F& f) {
     return XR_SUCCEEDED(xrGetInstanceProcAddr(a.instance, name, (PFN_xrVoidFunction*)&f)) && f;
 }
@@ -2485,6 +2599,148 @@ static void ctlPosedHandFor(App& a, const std::string& name) {
 // the palm and middle finger the same on both): d along the punch, from the wrist to the middle knuckle; a1 along the
 // knuckles toward the index; a2 = d x a1, across them, toward the knuckles from the middle joints. The fingers'
 // front-most skin (astrobleem's posed hand, which lies within 3-8 mm of her joints) is 8.3 cm along d from the grip.
+// THE BALL OPENS (the owner, 2026-12-18: "there's no cutouts on it to see the sparks inside it"): the closed ball's
+// shell, a unit sphere in six plates (a cube's faces blown out round), each stopping short of its edges so open seams
+// run between them and the light and sparks inside show through. Lit as the projectile's material, both sides
+static void makeBallPlates(App& a, Model& out, int R, int K, int L, const char* name) {   // (R rings; K, L: its outline's points)
+    struct Vx { float p[3], n[3], uv[4]; uint8_t c[4]; };
+    static_assert(sizeof(Vx) == 44, "the model's vertex");
+    std::vector<Vx> vs;
+    std::vector<uint32_t> ix;
+    // (the owner, 2026-12-18: "not a great look, maybe something to do with the edges of the cutouts?": each plate a
+    // rounded shape on its face, thick, with a bevelled edge wall down into the ball, the seams between plates narrow and
+    // holes where the plates' corners meet. Then "maybe a darker center with more shadows in the folds of the plates or
+    // more triangular plating?": the plates' own shadow baked in (vCol.r, the lit shader's ambient occlusion), darker
+    // toward their edges and darkest down their walls and inside; and the triangles: 20 plates, an icosahedron's faces)
+    constexpr float kIn = 0.86f;       // (its inside, as a share of the outside's radius: its thickness)
+    constexpr float kBevel = 0.035f;   // (how far the outside's edge rounds over before the wall)
+    struct Face { Vec3 n, f1, f2; std::vector<float> ou, ov; };
+    std::vector<Face> faces;
+    {   // (the owner, 2026-12-18: "i like the triangle plates"; the six rounded squares before them)
+        const float t = 1.618034f;
+        const Vec3 iv[12] = {{-1, t, 0}, {1, t, 0}, {-1, -t, 0}, {1, -t, 0}, {0, -1, t}, {0, 1, t},
+                             {0, -1, -t}, {0, 1, -t}, {t, 0, -1}, {t, 0, 1}, {-t, 0, -1}, {-t, 0, 1}};
+        const int tri[20][3] = {{0, 11, 5}, {0, 5, 1}, {0, 1, 7}, {0, 7, 10}, {0, 10, 11}, {1, 5, 9}, {5, 11, 4},
+                                {11, 10, 2}, {10, 7, 6}, {7, 1, 8}, {3, 9, 4}, {3, 4, 2}, {3, 2, 6}, {3, 6, 8},
+                                {3, 8, 9}, {4, 9, 5}, {2, 4, 11}, {6, 2, 10}, {8, 6, 7}, {9, 8, 1}};
+        constexpr float kPlate = 0.80f;   // (a plate's size on its face; 1 = to the triangle's edges)
+        for (const auto& tr : tri) {
+            Vec3 v[3];
+            for (int i = 0; i < 3; ++i) v[i] = normalize(iv[tr[i]]);
+            Face f;
+            f.n = normalize(v[0] + v[1] + v[2]);
+            f.f1 = normalize(v[0] - f.n * dot(v[0], f.n));
+            f.f2 = cross(f.n, f.f1);
+            float pu[3], pv[3];   // (the corners on the face's plane, as seen from the middle: gnomonic)
+            for (int i = 0; i < 3; ++i) { const Vec3 q = v[i] / dot(v[i], f.n) - f.n; pu[i] = dot(q, f.f1); pv[i] = dot(q, f.f2); }
+            const float circ = std::sqrt(pu[0] * pu[0] + pv[0] * pv[0]), inr = circ * 0.5f;
+            const float rc = inr * kPlate * 0.32f;                     // (the corners' round)
+            const float sh = (inr * kPlate - rc) / inr;                 // (the corners' middles: the plate shrunk by rc)
+            float ang[3];
+            for (int i = 0; i < 3; ++i) ang[i] = std::atan2(pv[i], pu[i]);
+            for (int i = 0; i < 3; ++i) {   // (corner i's arc, then the side to corner i+1)
+                const int j = (i + 1) % 3;
+                const float cu = pu[i] * sh, cv = pv[i] * sh;
+                for (int k = 0; k < K; ++k) {
+                    const float aa = ang[i] - 1.0472f + 2.0944f * k / (K - 1);
+                    f.ou.push_back(cu + rc * std::cos(aa)); f.ov.push_back(cv + rc * std::sin(aa));
+                }
+                const float a0 = ang[i] + 1.0472f, a1 = ang[j] - 1.0472f;
+                const float su = cu + rc * std::cos(a0), sv = cv + rc * std::sin(a0);
+                const float eu = pu[j] * sh + rc * std::cos(a1), ev = pv[j] * sh + rc * std::sin(a1);
+                for (int k = 1; k <= L; ++k) { const float s = float(k) / (L + 1); f.ou.push_back(su + (eu - su) * s); f.ov.push_back(sv + (ev - sv) * s); }
+            }
+            faces.push_back(f);
+        }
+    }
+    auto put = [&](const Vec3& q, const Vec3& nn, float ao) {
+        Vx x{};
+        x.p[0] = q.x; x.p[1] = q.y; x.p[2] = q.z;
+        x.n[0] = nn.x; x.n[1] = nn.y; x.n[2] = nn.z;
+        const Vec3 d = normalize(q);
+        x.uv[0] = 0.5f + std::atan2(d.z, d.x) / 6.2832f; x.uv[1] = 0.5f - std::asin(clampf(d.y, -1.f, 1.f)) / 3.1416f;
+        x.c[0] = (uint8_t)std::lround(255.f * clampf(ao, 0.f, 1.f));
+        x.c[1] = x.c[2] = x.c[3] = 255;
+        vs.push_back(x);
+        return (uint32_t)vs.size() - 1;
+    };
+    auto quad = [&](uint32_t a0, uint32_t a1, uint32_t b1, uint32_t b0) { ix.insert(ix.end(), {a0, a1, b1, a0, b1, b0}); };
+    for (const Face& f : faces) {
+        const int M = (int)f.ou.size();
+        auto onSphere = [&](float u, float v) { return normalize(f.n + f.f1 * u + f.f2 * v); };
+        // its outside: a fan of rings, darkening toward its edge, the last ring pulled in and down by the bevel
+        const uint32_t c0 = put(f.n, f.n, 1.f);
+        std::vector<uint32_t> prev(M, c0), cur(M);
+        for (int r = 1; r <= R + 1; ++r) {
+            const float fr = r <= R ? float(r) / R : 1.f;
+            const float ao = 1.f - 0.45f * fr * fr * fr;   // (the fold's shadow: from its middle's 1 to 0.55 at its edge)
+            for (int k = 0; k < M; ++k) {
+                const Vec3 d = onSphere(f.ou[k] * fr, f.ov[k] * fr);
+                if (r <= R) cur[k] = put(d * (r == R ? 1.f - kBevel * 0.3f : 1.f), d, ao);
+                else {   // (the bevel's lip: a little further out, a little down, facing out from the plate)
+                    const Vec3 e = onSphere(f.ou[k] * 1.04f, f.ov[k] * 1.04f);
+                    const Vec3 side = normalize(e - d * dot(e, d));
+                    cur[k] = put(e * (1.f - kBevel), normalize(d + side * 1.2f), 0.35f);
+                }
+            }
+            for (int k = 0; k < M; ++k) {
+                const int j = (k + 1) % M;
+                if (r == 1) ix.insert(ix.end(), {c0, cur[k], cur[j]});
+                else quad(prev[k], prev[j], cur[j], cur[k]);
+            }
+            prev = cur;
+        }
+        // its edge wall, from the lip down to its inside, in shadow
+        std::vector<uint32_t> top(M), bot(M);
+        for (int k = 0; k < M; ++k) {
+            const Vec3 e = onSphere(f.ou[k] * 1.04f, f.ov[k] * 1.04f);
+            const Vec3 d = onSphere(f.ou[k], f.ov[k]);
+            const Vec3 side = normalize(e - d * dot(e, d));
+            top[k] = put(e * (1.f - kBevel), side, 0.3f);
+            bot[k] = put(e * kIn, side, 0.08f);
+        }
+        for (int k = 0; k < M; ++k) { const int j = (k + 1) % M; quad(top[k], top[j], bot[j], bot[k]); }
+        // its inside (facing in), a fan as the outside, dark
+        const uint32_t i0c = put(f.n * kIn, f.n * -1.f, 0.08f);
+        std::vector<uint32_t> ip(M, i0c), ic(M);
+        for (int r = 1; r <= R; ++r) {
+            const float fr = float(r) / R * 1.04f;
+            for (int k = 0; k < M; ++k) { const Vec3 d = onSphere(f.ou[k] * fr, f.ov[k] * fr); ic[k] = put(d * kIn, d * -1.f, 0.08f); }
+            for (int k = 0; k < M; ++k) {
+                const int j = (k + 1) % M;
+                if (r == 1) ix.insert(ix.end(), {i0c, ic[j], ic[k]});
+                else quad(ip[k], ic[k], ic[j], ip[j]);
+            }
+            ip = ic;
+        }
+    }
+    for (size_t t = 0; t + 2 < ix.size(); t += 3) {   // (every triangle wound to face along its vertices' normals)
+        auto P = [&](uint32_t i) { return Vec3{vs[i].p[0], vs[i].p[1], vs[i].p[2]}; };
+        auto Nn = [&](uint32_t i) { return Vec3{vs[i].n[0], vs[i].n[1], vs[i].n[2]}; };
+        const Vec3 g = cross(P(ix[t + 1]) - P(ix[t]), P(ix[t + 2]) - P(ix[t]));
+        if (dot(g, Nn(ix[t]) + Nn(ix[t + 1]) + Nn(ix[t + 2])) < 0.f) std::swap(ix[t + 1], ix[t + 2]);
+    }
+    // (its walls and inside matte, apart from the glossy outside: the arena mirrored in them lit the seams at rest, the
+    // owner, 2026-12-18: "at rest the ball shouldn't really looked charged at all, almost dark empty core"; a triangle
+    // whose corners are all in shadow is theirs)
+    std::vector<uint32_t> outer, inner;
+    for (size_t t = 0; t + 2 < ix.size(); t += 3) {
+        const bool in = vs[ix[t]].c[0] < 85 && vs[ix[t + 1]].c[0] < 85 && vs[ix[t + 2]].c[0] < 85;
+        (in ? inner : outer).insert((in ? inner : outer).end(), {ix[t], ix[t + 1], ix[t + 2]});
+    }
+    ix = outer;
+    ix.insert(ix.end(), inner.begin(), inner.end());
+    std::vector<Material> mats(2);
+    mats[1].shader = SH_LIT;
+    mats[1].emissive[3] = 0.f;
+    mats[1].flags &= ~MAT_TWOSIDED;
+    mats[0].shader = SH_LIT;   // (plain armour, no plasma veins: the light is inside, in the seams)
+    mats[0].emissive[3] = 0.35f;   // (glossy, not matte: the owner, 2026-12-18, "I do like this design but the matte finish was offputting"; then, "the color of the panels are really holding that look on the ball of something unappealing": less of the arena mirrored in them, so they read dark)
+    mats[0].flags &= ~MAT_TWOSIDED;   // (closed plates: their insides and walls are their own)
+    const std::vector<Section> secs = {Section{0, (uint32_t)outer.size(), 0}, Section{(uint32_t)outer.size(), (uint32_t)inner.size(), 1}};
+    a.gfx.createModel(out, vs.data(), (uint32_t)vs.size(), false, ix.data(), (uint32_t)ix.size(), secs, mats, name);
+    LOGI("%s: %u triangles, %u vertices", name, (uint32_t)(ix.size() / 3), (uint32_t)vs.size());   // (its cost: THE BALL OPENS)
+}
 // EVERY GAUNTLET'S (the owner, 2026-12-02, of the CONTROLLER's: "Especially the visual knuckle guard locations compared
 // to the hit box, that needs to be a fix for all the gauntlets also"): the plate and grapple gauntlets' the same glass
 // over the front of their fists (makeKnuckleShields)
@@ -2708,6 +2964,21 @@ static void loadHinge(App& a, int k) {
         } else if (std::sscanf(ln.c_str(), "emit %f %f %f", v, v + 1, v + 2) == 3) {
             g.emit = {v[0], v[1], v[2]};
             emit = true;
+        } else if (std::sscanf(ln.c_str(), "nozzle %d %f %f %f", &f, v, v + 1, v + 2) == 4 && f >= 0 && f < 3) {
+            g.nozzle[f] = {v[0], v[1], v[2]};   // (CLASSIC: where GAUNTLET FX's rays start)
+            g.nozzles |= 1 << f;
+        } else if (std::sscanf(ln.c_str(), "jaw %d %f %f %f %f %f %f %f %f %f", &f, v, v + 1, v + 2, v + 3, v + 4, v + 5,
+                               v + 6, v + 7, v + 8) == 10 && f >= 0 && f < 3) {   // (CLASSIC's gripper prongs)
+            g.jawPiv[f] = {v[0], v[1], v[2]};
+            g.jawRest[f] = normalize(Vec3{v[3], v[4], v[5]});
+            g.jawOpen[f] = normalize(Vec3{v[6], v[7], v[8]});
+            g.jaws |= 1 << f;
+        } else if (std::sscanf(ln.c_str(), "jawpt %d %f %f %f", &f, v, v + 1, v + 2) == 4 && f >= 0 && f < 3 && g.jawPts[f] < 8) {
+            g.jawPt[f][g.jawPts[f]++] = {v[0], v[1], v[2]};
+        } else if (std::sscanf(ln.c_str(), "cradle %f %f %f %f %f %f", v, v + 1, v + 2, v + 3, v + 4, v + 5) == 6) {
+            g.cradleAt = {v[0], v[1], v[2]};   // (CLASSIC's cradle)
+            g.cradleAx = normalize(Vec3{v[3], v[4], v[5]});
+            g.cradle = true;
         }
     }
     if (got != 31 || !emit) { LOGW("%s: incomplete, the gauntlet's fingers stay closed", name); return; }
@@ -2764,6 +3035,8 @@ static bool initContent(App& a) {
     a.gfx.loadModel("environment", a.environment);
     a.gfx.loadModel("projectile", a.projectile);
     a.gfx.loadModel("projectile_shell", a.shell);
+    makeBallPlates(a, a.ballPlates, 8, 6, 5, "ball_plates");   // (THE BALL OPENS: the closed ball's plates)
+    makeBallPlates(a, a.ballPlatesFar, 3, 3, 1, "ball_plates_far");   // (... and seen from afar)
     a.gfx.loadModel("spawner", a.spawner);
     a.gfx.loadModel("shield", a.shield);
     a.gfx.loadModel("lancer", a.lancer);
@@ -2804,6 +3077,13 @@ static bool initContent(App& a) {
         for (int f = 0; f < 5; ++f) { snprintf(gn, sizeof gn, "gauntlet_%d_f%d", k, f); a.gfx.loadModel(gn, a.gauntletFinger[k][f]); }
         loadHinge(a, k);
     }
+    if (assetExists("gauntlet_7_tail.mdl")) a.gfx.loadModel("gauntlet_7_tail", a.classicTail);
+    if (assetExists("gauntlet_7_jm.mdl")) {   // (CLASSIC's gripper prongs)
+        a.gfx.loadModel("gauntlet_7_j0", a.classicJaw[0]);
+        a.gfx.loadModel("gauntlet_7_j1", a.classicJaw[1]);
+        a.gfx.loadModel("gauntlet_7_j2", a.classicJaw[2]);
+        a.gfx.loadModel("gauntlet_7_jm", a.classicJawMount);
+    }
     for (int h = 0; h < 2; ++h) {   // (round the controller: the hand they are made on, and where the arm meets it)
         bool any = false;
         for (int k = 0; k < avatar::kGauntletStyles; ++k) any |= a.liveArmour[k][h][0].valid();
@@ -2838,7 +3118,6 @@ static bool initContent(App& a) {
         auto part = [&](const char* name) { Model m; if (a.gfx.loadModel(name, m)) a.avModels[name] = m; };
         for (const char bk : {'m', 'f'}) {   // the skinned MPFB bodies (tools/build_body_parts.py)
             snprintf(n, sizeof n, "av_bhead_%c", bk); part(n);
-            snprintf(n, sizeof n, "av_wfade_%c", bk); part(n);
             for (int k = 0; k < avatar::fieldCount(avatar::F_SUIT); ++k) {   // (a top with a skirt: its sway, .swish)
                 snprintf(n, sizeof n, "av_top_%d_%c", k, bk); part(n); loadSwish(a, n);
             }
@@ -2972,10 +3251,11 @@ static void applyBot(App& a);   // (NEW BOT)
 static void newBot(App& a, bool told);
 static void closeBuilder(App& a);
 static void updateBuilder(App& a, PlayerInput& in);
+static void drawToyBallAt(App& a, int pass, const Mat4& pre, bool mirrored);   // (THE FUSHIGI BALL)
 
 // ------------------------------------------------------------------ bug reports
 static const char* kBugCats[6] = {"GAMEPLAY", "MULTIPLAYER", "AVATAR / OUTFIT", "MENUS / TEXT", "GRAPHICS", "OTHER"};
-static const char* kAppVersion = "0.3.31";   // (0.3.20: the Meta competition build)
+static const char* kAppVersion = "0.3.32";   // (0.3.20: the Meta competition build)
 // A scrolling texture's offset, kept in [0, 1) (the textures repeat, so it looks the same). The headset's fragment
 // shader works at medium precision (16-bit floats): an offset that grows with the time played lost its fractions after
 // some minutes, and the ball's and fireballs' plasma broke into big square blocks (a tester's report, 2026-11-02).
@@ -3130,6 +3410,7 @@ enum { PROF_NONE, PROF_REFLECT, PROF_ACCENTS, PROF_FLOOR, PROF_ENV, PROF_ARENA, 
        PROF_LEANGLOSS, PROF_LEANMATH,  // the full shader, 383's one lean program, without the lit program for no gloss, and
                                     //  with the stadium's reflection worked out, not looked up; only those, three times)
        PROF_AVLIGHT,                // (AVATAR LIGHT: the players drawn with its program, 0.3.28's lighting, no blinking)
+       PROF_CODERAIN,               // (CODE RAIN: the avatars' dissolve and falling glyphs left out; in the standard run, last)
        PROF_COUNT };
 static const char* const kProfName[PROF_COUNT] = {"", "floor reflections", "team accents", "floor", "stadium", "arena glass",
                                                    "glow layers", "crowd", "jumbotron", "players", "balls", "effects",
@@ -3142,7 +3423,7 @@ static const char* const kProfName[PROF_COUNT] = {"", "floor reflections", "team
                                                    "foveation off",
                                                    "lean: the full shader", "lean: one lean program",
                                                    "lean: the program for no gloss", "lean: the reflection looked up",
-                                                   "players in 0.3.28's lighting"};
+                                                   "players in 0.3.28's lighting", "code rain"};
 // (2026-12-12: the program for no gloss and the look-up answered on MOJO; now the full shader and 383's one program, the
 // PICO 4's two known points, and AVATAR LIGHT, three times)
 static const int kProfLeanOrder[] = {PROF_LEANFULL, PROF_LEANONE, PROF_AVLIGHT, PROF_LEANFULL, PROF_LEANONE, PROF_AVLIGHT,
@@ -3186,8 +3467,8 @@ static void gpuProfile(App& a, double t) {
 #ifdef PA_PICO
         if (gtest) return idx < kTestParts ? kTestOrder[idx] : (int)PROF_COUNT;
 #endif
-        const int nParts = leanRun ? (int)(sizeof kProfLeanOrder / sizeof kProfLeanOrder[0]) : PROF_PLAYERSFAR - 1;   // (not "lean": as before)
-        return idx >= nParts ? (int)PROF_COUNT : leanRun ? kProfLeanOrder[idx] : idx + 1;
+        const int nParts = leanRun ? (int)(sizeof kProfLeanOrder / sizeof kProfLeanOrder[0]) : PROF_PLAYERSFAR;   // (not "lean": as before, then CODE RAIN)
+        return idx >= nParts ? (int)PROF_COUNT : leanRun ? kProfLeanOrder[idx] : idx == PROF_PLAYERSFAR - 1 ? (int)PROF_CODERAIN : idx + 1;
     };
     auto leanBack = [&]() {   // (the lean programs as they are for play, and the player's own lean setting)
         a.gfx.setLeanEnvironment(leanWas);
@@ -5301,6 +5582,7 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
             a.showNames = !a.showNames;
             if (a.net.localWaiting())   // (waiting in a room: the queue screen comes and goes with them)
                 a.net.noticeLocal(a.showNames ? "NAMES AND QUEUE SCREEN ON" : "NAMES AND QUEUE SCREEN OFF");
+            else if (a.builderOpen) a.net.noticeLocal(a.showNames ? "BALL CARD ON" : "BALL CARD OFF");   // (THE FUSHIGI BALL)
             else a.net.noticeLocal(a.showNames ? "PLAYERS' NAMES ON" : "PLAYERS' NAMES OFF");
         }
         a.prevNamesClick = nc;
@@ -5636,7 +5918,7 @@ static void myDelete(App& a);
 static std::string myRowLabel(const App& a, int i);
 
 enum class MenuAct { None, MainMenu, Nav, Quit, Bug, BugCat, BugNote, BugSend, BugCancel, RulesPick, RulesBack, Report, ReportWho, ReportWhy, ReportNote, ReportMute, ReportKick, StatsNoticeOk,
-                     ReportSend, ReportBack, Forfeit, Experimental, XpBack, XpServer, XpConnect, Host, Leave, Rules, Close, Join, Spectate, Watch, Hub, Avatar, Name, Key, KeyDel, KeyDone, Help, HelpDone, Play, Multi, Settings, Back, VolDown, VolUp, Hand, Fx, Online, Server, ServerDefault, DeleteStats, ClearWarps, Queue, HideOutside, VoicePage, VoiceMode, MuteSpec, MutePlayers, MuteAll, Director, JoinRoom, BotFill, Tuning, Passthrough, PtMode, PtAdjust, PtMono, PtEdges, PtPreset, PtReveal, PtPeek, Crowd, BallSound, Turn, OptShields, OptKnuckle, OptTime, OptGo, OptBack, OptStrike, OptFoul, ReportHostKick, OptBot, Record, OptMeet, NewBot, BotEveryMatch, GfxPage, FovDown, FovUp, OptRoom, OptTeams,
+                     ReportSend, ReportBack, Forfeit, MoveStats, MoveGet, MoveEnter, MoveStatsBack, Experimental, XpBack, XpServer, XpConnect, Host, Leave, Rules, Close, Join, Spectate, Watch, Hub, Avatar, Name, Key, KeyDel, KeyDone, Help, HelpDone, Play, Multi, Settings, Back, VolDown, VolUp, Hand, Fx, Online, Server, ServerDefault, DeleteStats, ClearWarps, Queue, HideOutside, VoicePage, VoiceMode, MuteSpec, MutePlayers, MuteAll, Director, JoinRoom, BotFill, Tuning, Passthrough, PtMode, PtAdjust, PtMono, PtEdges, PtPreset, PtReveal, PtPeek, PtPortal, PtWindow, Crowd, BallSound, Turn, OptShields, OptKnuckle, OptTime, OptGo, OptBack, OptStrike, OptFoul, ReportHostKick, OptBot, Record, OptMeet, NewBot, BotEveryMatch, GfxPage, FovDown, FovUp, OptRoom, OptTeams,
                      Train, TrainPick, TrainStart, TrainRetry, TrainNext, TrainList, TrainLeave, TrainBoard, TrainKind, TrainBoardBack, TrainShow, TrainVideo,
                      MovePlayers, MoveCorner, MoveOne, MoveBack, OptHealth, OptBalls, OptPlayers, Discord, DevBotWin,
                      UpdateOpen, UpdateGo, UpdateRestart, UpdatePage, UpdateStore, UpdateBack, HeadSelfie, PrivateTalk, HandOff, HandOffTo,
@@ -5649,7 +5931,7 @@ enum class MenuAct { None, MainMenu, Nav, Quit, Bug, BugCat, BugNote, BugSend, B
                      SimpleMatch, SimplePower, SimpleStandard, SetupCustom, SetupSimple, SavesPage, SaveLoad, SaveStore, SavesBack,
                      TrainMode, TrainOpts, TrainOptsDone, TrainOptMaiden, GfxFoveation, GfxMsaa, GfxGrade, GfxBloom, GfxReflect,
                      MutedPage, Unmute, MutedPrev, MutedNext, MusicDown, MusicUp, MusicMenu, MusicGame, SoundsDown, SoundsUp,
-                     StatsTab, EffortSpan, EffortErase, Units, BareHands, BareMixed, HandsPage, FastHands, BareRelease,
+                     StatsTab, EffortSpan, EffortErase, Units, CodeRain, BareHands, BareMixed, HandsPage, FastHands, BareRelease,
                      SimpleEffort, ApplyNow, BuzzBySize, BallSoundSize,
                      SendSettings, SendTo, SendBack, SendPage, SendPageBack, OfferSave, OfferNo };
 // HOW TO PLAY > CREDITS: one page, film-credit style (small grey headings, the names under them)
@@ -5685,6 +5967,7 @@ struct MenuItem {
 };
 
 static void haptic(App& a, int hand, float amp, float seconds, bool hum);
+static void classicPulse(App& a, int hand, int which, float scale, float quiet);   // (BUZZ: CLASSIC)
 
 // ---- MATCH OPTIONS: the page's choices <-> the rules, their labels, and whether a match is on
 // DEFAULTS (0.3.19): each settings page back as a fresh install has it, that page only. Never: a person muted by
@@ -5762,6 +6045,7 @@ static void applyDefaults(App& a, int page) {
         a.roomFeel = 0;
         a.fxLevel = 0;
         a.gfxFoveation = 3; a.gfxMsaa = defaultMsaa(); a.gfxMsaaChosen = false; a.gfxGrade = a.gfxBloom = a.gfxReflect = 1;   // (GRAPHICS: the defaults)
+        a.codeRain = true;   // (CODE RAIN: on)
         a.net.setLookAhead(true);   // (BALL LOOK-AHEAD: on, from 0.3.21)
         a.discordOn = true;   // (UNITS: on MY STATS now, so this DEFAULTS leaves it)
         break;
@@ -5775,6 +6059,8 @@ static void applyDefaults(App& a, int page) {
     case DEF_PASSTHROUGH:
         a.ptMode = 0; a.ptFloor = 0.8f; a.ptGlass = 1.f; a.ptRoom = 1.f; a.ptMono = false; a.ptEdges = false;
         a.ptEdgeReveal = true; a.ptPeekOn = true;
+        a.ptPeekKeep = false; a.ptPortal = ptlook::PORTAL_HALF;   // (PORTAL AT and KEEP BALL, 2026-12-14)
+        a.ptPortalW = a.ptPortalH = 1.f;   // (PORTAL's WIDTH and HEIGHT)
         a.ptStyleDirty = true;
         break;
     case DEF_MATCH: {   // the rules' own: as a fresh Tunables has them (Basic 3 min, Advanced untimed rounds, shields on,
@@ -5787,12 +6073,16 @@ static void applyDefaults(App& a, int page) {
         a.optStrikeSpeed = t.strikeSpeed;
         a.optFoulShift = t.foulShift;
         a.optMaiden = t.maiden; a.optAim = t.aimAssist; a.optZone = t.strikeZone; a.optGrowth = t.ballGrowth;   // (the rules')
+        a.optReturnsHoming = t.returnsHoming;   // (RETURNS: STRAIGHT, 0.3.32)
         a.optRounds = t.advancedRoundsToWin;
         a.optShieldSize = t.shieldSize;
         a.optBallFeel = t.ballFeel;   // (BALL FEEL: the standard ball)
         a.optWallsLively = t.wallsLively; a.optWallGrip = t.wallGrip; a.optBankAssist = t.bankAssist;   // (BOUNCES)
         a.optThrowPower = t.throwPower; a.optKnuckleReturns = t.knuckleReturns;   // (THROW POWER, KNUCKLE RETURNS)
         a.optGutter = t.gutter;   // (THE GUTTER, 0.3.27)
+        a.optBotMeet = true;        // (FIST BUMP FIRST: on, the owner, 2026-12-15: "should reset with the all defaults")
+        a.optBotPlay = t.botPlay;   // (BOT STYLE: BRAWLER, and NEW BOT: EVERY MATCH, as a fresh install: the owner, 2026-12-15:
+        a.botEveryMatch = true;     //  "no defaults set for new bot and neither does bot style")
         a.optWallsClassic = t.wallsClassic; a.optCurveAssist = t.curveAssist; a.optAimOffWalls = t.aimOffWalls;   // (CLASSIC, CURVE ASSIST, 0.3.27)
         if (a.optExperimental && a.optExpRoom == ROOM_BLITZ) { a.optShields = false; a.optKnuckle = 1; }
         break;
@@ -5801,8 +6091,8 @@ static void applyDefaults(App& a, int page) {
 }
 
 static const char* strikeLabel(const Tunables& t) {
-    static const char* k[3] = {"STRIKES: REGULATION", "STRIKES: FAST", "STRIKES: FASTER"};
-    return k[std::max(0, std::min(2, t.strikeSpeed))];
+    static const char* k[4] = {"STRIKES: REGULATION", "STRIKES: FAST", "STRIKES: FASTER", "STRIKES: RETURNS ONLY"};   // (0.3.32: the fourth)
+    return k[std::max(0, std::min(3, t.strikeSpeed))];
 }
 
 // FOUL LINE: REGULATION, LONGER 1 / 2 (toward the centre: a longer way to throw), SHORTER 1 / 2
@@ -5829,6 +6119,7 @@ static void optionsFrom(App& a, const Tunables& t) {
     a.optStrikeSpeed = t.strikeSpeed;
     a.optFoulShift = t.foulShift;
     a.optMaiden = t.maiden; a.optAim = t.aimAssist; a.optZone = t.strikeZone; a.optGrowth = t.ballGrowth;
+    a.optReturnsHoming = t.returnsHoming;   // (RETURNS, 0.3.32)
     a.optRounds = t.advancedRoundsToWin;
     a.optBotPlay = t.botPlay;
     a.optShieldSize = t.shieldSize;
@@ -5845,6 +6136,8 @@ static int roomOf(const Tunables& t) { return t.experimental ? 1 + std::max(0, s
 static const char* kRoomTitle[4] = {"SQUARE", "DIAMOND", "FOUR CORNERS", "FIREBALL BLITZ"};
 // the room's page: its options' rows (two to a row), then the bot's level just under them
 // (with BALL FEEL; BOUNCES, 0.3.22: the SQUARE's seventh row, its rows closer, so the bot's level stays where it was)
+// (RETURNS, 0.3.32, was the SQUARE's last half row and DIAMOND's seventh; taken out 2026-12-19, the owner: "i don't want
+// them to have return host decisions": every 0.3.32 match aims its returns at the head)
 static int optionRows(const Tunables& t) { const int r = roomOf(t); return r == 0 ? 7 : r == 1 ? 6 : 3; }
 static float optionPitch(const Tunables& t) { return optionRows(t) > 6 ? 0.052f : 0.06f; }
 static constexpr int kMaxBestOf = 9;   // ROUNDS: at most BEST OF 9 (the owner: a most we allow; Tunables: 5 rounds won)
@@ -5866,7 +6159,7 @@ static std::string roomName(const Tunables& t) {
     return std::string(kRoomTitle[r]) + (t.advanced ? " - BEST OF " + std::to_string(2 * t.roundsToWinNow() - 1) : std::string(" - TIMED MATCH"));
 }
 static const char* kZoneName[3] = {"SMALL", "REGULATION", "LARGE"};
-static const char* kGrowthName[4] = {"NONE", "QUARTER", "HALF", "REGULATION"};
+static const char* kGrowthName[5] = {"NONE", "QUARTER", "HALF", "REGULATION", "CLASSIC"};   // (CLASSIC, 0.3.32)
 static const char* kShieldSizeName[5] = {"REGULATION", "+25%", "+50%", "+75%", "DOUBLE"};
 // EXPERIMENTAL's rooms (0.3.12): DIAMOND (two players) and FOUR CORNERS (four: the CORNERS room as the owner asked,
 // 2026-10-29; the two-player CORNERS is no longer offered); 0.3.13: FIREBALL BLITZ (up to four, fireballs, last one standing)
@@ -5881,12 +6174,13 @@ static void optionsInto(const App& a, Tunables& t) {
     t.oneTurns = a.optOneTurns && a.rulesForHost;
     if (!a.rulesForHost && !a.net.inRoom()) t.theOne = 0;   // (practice 3 v 1: you are THE ONE; hosting, the room decides)
     t.basicMatchTime = a.optMatchTime; t.advancedRoundTime = a.optRoundTime;
-    t.strikeSpeed = std::max(0, std::min(2, a.optStrikeSpeed));
+    t.strikeSpeed = std::max(0, std::min(3, a.optStrikeSpeed));   // (3 RETURNS ONLY, 0.3.32)
     t.foulShift = std::max(-2, std::min(2, a.optFoulShift));
     t.maiden = a.optMaiden && a.optShields;
     t.aimAssist = std::max(-1, std::min(3, a.optAim));
     t.strikeZone = std::max(0, std::min(2, a.optZone));
-    t.ballGrowth = std::max(0, std::min(3, a.optGrowth));
+    t.ballGrowth = std::max(0, std::min(4, a.optGrowth));   // (4 CLASSIC, 0.3.32)
+    t.returnsHoming = true;   // (no host's choice from 2026-12-19: the head, always; an older game in the match: its chest, returnsHomingNow)
     t.advancedRoundsToWin = std::max(1, std::min(5, a.optRounds));
     t.botPlay = a.optBotPlay & 1;
     t.shieldSize = std::max(0, std::min(4, a.optShieldSize));
@@ -5933,12 +6227,14 @@ static std::string rulesLine(const Tunables& t, bool us = false) {   // (us: UNI
     Tunables ref = t;
     ref.setEffort(lv == Tunables::EFFORT_CUSTOM ? Tunables::EFFORT_STANDARD : lv);
     if (lv == Tunables::EFFORT_LESSER || lv == Tunables::EFFORT_HARDER) s += std::string(" - ") + kEffortName[lv] + " EFFORT";
-    if (t.perStrike() != ref.perStrike()) s += t.strikeSpeed >= 2 ? " - FASTER STRIKES" : t.strikeSpeed == 1 ? " - FAST STRIKES" : " - REGULATION STRIKES";
+    if (t.perStrike() != ref.perStrike())   // (RETURNS ONLY, 0.3.32: no more on a throw, more on a return)
+        s += t.strikeSpeedNow() == 3 ? " - STRIKES ON RETURNS ONLY" : t.strikeSpeed == 2 ? " - FASTER STRIKES" : t.strikeSpeed == 1 ? " - FAST STRIKES" : " - REGULATION STRIKES";
     if (t.foulMove() != 0.f) s += " - " + foulLabel(t).substr(0, 9) + foulLabel(t).substr(10);   // (" - FOUL LINE LONGER 2")
     if (t.maidenNow()) s += " - MAIDEN";   // (ROOMS AND THEIR OPTIONS)
     if (t.aimAssistNow() != ref.aimAssistNow()) s += std::string(" - AIM ASSIST ") + kAimName[t.aimAssistNow()];
     if (t.strikeZoneNow() != ref.strikeZoneNow()) s += std::string(" - ") + kZoneName[t.strikeZoneNow()] + " STRIKE ZONE";
     if (t.ballGrowthNow() != ref.ballGrowthNow()) s += std::string(" - BALL GROWTH ") + kGrowthName[t.ballGrowthNow()];
+    if (t.returnsHomingNow() != ref.returnsHomingNow()) s += t.returnsHomingNow() ? " - HOMING RETURNS" : " - STRAIGHT RETURNS";   // (0.3.32)
     if (t.shieldSizeNow() != 0) s += std::string(" - SHIELDS ") + kShieldSizeName[t.shieldSizeNow()];
     if (!t.wallsClassicNow() && t.wallsLivelyNow() != ref.wallsLivelyNow())   // (BOUNCES; LIVELY the standard, 0.3.30)
         s += t.wallsLivelyNow() ? " - LIVELY WALLS" : " - LESSER WALLS";
@@ -5974,7 +6270,7 @@ static std::string myOptionsLine(const Tunables& own) {
     if (t.shieldSizeNow() != 0) add(std::string("SHIELDS ") + kShieldSizeName[t.shieldSizeNow()]);
     if (t.maiden) add("MAIDEN");
     if (t.strikeZoneNow() != 1) add(std::string(kZoneName[t.strikeZoneNow()]) + " STRIKE ZONE");
-    if (t.strikeSpeedNow() != 0) add(t.strikeSpeedNow() >= 2 ? "FASTER STRIKES" : "FAST STRIKES");
+    if (t.strikeSpeedNow() != 0) add(t.strikeSpeedNow() == 3 ? "STRIKES ON RETURNS ONLY" : t.strikeSpeedNow() == 2 ? "FASTER STRIKES" : "FAST STRIKES");
     if (t.ballGrowthNow() != r.ballGrowthNow()) add(std::string("BALL GROWTH ") + kGrowthName[t.ballGrowthNow()]);
     if (!t.wallsLivelyNow() && !t.wallsClassicNow()) add("LESSER WALLS");   // (LIVELY the standard, 0.3.30)
     if (t.wallsClassicNow()) add("CLASSIC WALLS");   // (0.3.27)
@@ -6130,14 +6426,26 @@ static std::string customExtras(const Tunables& t, bool us = false) {
     return out;
 }
 // MY SAVES: a slot holds the room's options as numbers, in this order (older games skip the line)
-static std::vector<int> saveOfRules(const Tunables& t) {
-    return {t.advanced, t.shields, t.knuckleMode, (int)std::lround(t.basicMatchTime), (int)std::lround(t.advancedRoundTime), t.health,
-            t.fireBalls, t.teamMode, t.oneTurns, t.strikeSpeed, t.foulShift, t.maiden, t.aimAssist, t.strikeZone, t.ballGrowth,
-            t.advancedRoundsToWin, t.shieldSize, t.ballFeel & BALL_FEEL_ALL, t.wallsLively, t.wallGrip, t.bankAssist, t.throwPower,
-            t.knuckleReturns, t.gutter, t.wallsClassic, t.curveAssist, t.aimOffWalls};   // (0.3.27: THE GUTTER the 24th, CLASSIC,
-                                                                                        // CURVE ASSIST, AIM OFF WALLS; older slots have 23)
-}
 static constexpr size_t kSaveFields = 23;
+// (a slot's own bot settings from 0.3.32, at kSaveBot on, three of them, MY SAVES' alone: never a room's rules. A slot
+// saved before THE CLASSIC BALL ends with them (30 numbers), so the rules added after it go after them, from
+// kSaveClassic on, and are read only when there (an older slot: the standard ones). saveOfRules leaves the bot's three
+// at kSaveNoBot, none: a room's rules, a replay's or a sent slot carry no bot settings, and MY SAVES puts them in)
+static constexpr size_t kSaveBot = 27, kSaveClassic = 30;
+static constexpr int kSaveNoBot = -1;
+static std::vector<int> saveOfRules(const Tunables& t) {
+    // (STRIKES: RETURNS ONLY and BALL GROWTH: CLASSIC, 0.3.32, are their own numbers after the bot's, and their old
+    // places hold REGULATION, so an older game reading the slot plays the regulation rule, not FASTER)
+    const bool returnsOnly = t.strikeSpeed >= 3, classicGrowth = t.ballGrowth >= 4;
+    return {t.advanced, t.shields, t.knuckleMode, (int)std::lround(t.basicMatchTime), (int)std::lround(t.advancedRoundTime), t.health,
+            t.fireBalls, t.teamMode, t.oneTurns, returnsOnly ? 0 : t.strikeSpeed, t.foulShift, t.maiden, t.aimAssist, t.strikeZone,
+            classicGrowth ? 3 : t.ballGrowth,
+            t.advancedRoundsToWin, t.shieldSize, t.ballFeel & BALL_FEEL_ALL, t.wallsLively, t.wallGrip, t.bankAssist, t.throwPower,
+            t.knuckleReturns, t.gutter, t.wallsClassic, t.curveAssist, t.aimOffWalls,   // (0.3.27: THE GUTTER the 24th, CLASSIC,
+                                                                                       // CURVE ASSIST, AIM OFF WALLS; older slots have 23)
+            kSaveNoBot, kSaveNoBot, kSaveNoBot,                                        // (the bot's: MY SAVES' own, kSaveBot)
+            classicGrowth, returnsOnly, t.returnsHoming ? 0 : 1};   // (third: STRAIGHT returns, 2026-12-17: homing the rule; a 0 from before is homing)                              // (THE CLASSIC BALL, 0.3.32: kSaveClassic)
+}
 static Tunables rulesOfSave(const Tunables& room, const std::vector<int>& v) {
     Tunables t = room;
     if (v.size() < kSaveFields) return t;
@@ -6152,6 +6460,10 @@ static Tunables rulesOfSave(const Tunables& room, const std::vector<int>& v) {
     t.gutter = v.size() > 23 ? std::max(0, std::min(3, v[23])) : Tunables().gutter;   // (THE GUTTER, 0.3.27; older slots: the standard)
     t.wallsClassic = v.size() > 24 && v[24] != 0; t.curveAssist = v.size() > 25 && v[25] != 0;   // (CLASSIC, CURVE ASSIST)
     t.aimOffWalls = v.size() > 26 && v[26] != 0;   // (AIM OFF WALLS)
+    // (THE CLASSIC BALL, 0.3.32, after the bot's three: a slot without them plays the regulation ones and HOMING)
+    if (v.size() > kSaveClassic && v[kSaveClassic] != 0) t.ballGrowth = 4;
+    if (v.size() > kSaveClassic + 1 && v[kSaveClassic + 1] != 0) t.strikeSpeed = 3;
+    t.returnsHoming = true;   // (a slot's STRAIGHT from before 2026-12-19 no longer chosen: the head, always; the field still written, 0)
     return t;
 }
 // ---- SEND MY SETTINGS (0.3.30; the owner, 2026-12-12: "a button that sends settings to a friend, so they can have one
@@ -6650,6 +6962,14 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({kReplaySpeedNames[a.rv.speed], 0.395f, -0.345f, 0.13f, 0.085f, MenuAct::ReplaySpeed, 0, a.rv.on});
         return v;
     }
+    if (a.statsOpen && a.moveStatsOpen && !a.nameEdit) {   // MOVE MY STATS (0.3.32): drawn by drawMoveStats
+        const bool on = a.net.onlineReady() || a.shotOnline;
+        const int st = a.net.moveState();
+        v.push_back({st == 3 ? "NEW CODE" : "GET A CODE", -0.21f, 0.10f, 0.38f, 0.075f, MenuAct::MoveGet, 0, on && st != 1 && st != 2});
+        v.push_back({"ENTER A CODE", 0.21f, 0.10f, 0.38f, 0.075f, MenuAct::MoveEnter, 0, on && st != 1 && st != 2});
+        v.push_back({"BACK", 0, -0.42f, 0.30f, 0.065f, MenuAct::MoveStatsBack, 0, true});
+        return v;
+    }
     if (a.statsOpen && !a.nameEdit) {   // MY STATS: the dashboard is drawn by drawStats; here its buttons
         // (CAREER | EFFORT, 0.3.29: either side of the title)
         v.push_back({"CAREER", -0.35f, 0.29f, 0.19f, 0.05f, MenuAct::StatsTab, 0, true});
@@ -6669,6 +6989,8 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         const bool armed = nowSeconds() < a.deleteArmedUntil;
         v.push_back({armed ? "PRESS AGAIN TO DELETE" : "DELETE MY STATS", 0.24f, -0.495f, 0.40f, 0.055f, MenuAct::DeleteStats, 0,
                      a.net.onlineReady() && a.myCareerOk && a.myCareer.known});
+        // MOVE MY STATS (0.3.32; the owner, 2026-12-16): under UNITS, across from DELETE
+        v.push_back({"MOVE MY STATS", -0.225f, -0.495f, 0.40f, 0.055f, MenuAct::MoveStats, 0, true});
         if (a.devMode)   // (RECORD MY MATCHES: developer mode only, 0.3.28; in UNITS' row, 0.3.29)
             v.push_back({a.recordOn ? "RECORD MY MATCHES: ON" : "RECORD MY MATCHES: OFF", 0.24f, -0.415f, 0.40f, 0.045f, MenuAct::Record, 0, true});
         return v;
@@ -7037,30 +7359,49 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         return v;
     }
     if (a.settingsOpen && a.ptPage) {
-        for (int m = 0; m < PT_COUNT; ++m)
-            v.push_back({kPtModeName[m], -0.30f + 0.20f * m, 0.15f, 0.18f, 0.065f, MenuAct::PtMode, (uint32_t)m, true});
-        v.push_back({"INDOOR PRESET", -0.19f, 0.075f, 0.36f, 0.06f, MenuAct::PtPreset, 0, true});
-        v.push_back({"OUTDOOR PRESET", 0.19f, 0.075f, 0.36f, 0.06f, MenuAct::PtPreset, 1, true});
+        for (int m = 0; m < PT_COUNT; ++m)   // (five: PORTAL, 2026-12-14)
+            v.push_back({kPtModeName[m], -0.36f + 0.18f * m, 0.15f, 0.165f, 0.065f, MenuAct::PtMode, (uint32_t)m, true});
+        // (PORTAL: where it stands in the presets' place, they pick another mode anyway; its WIDTH and HEIGHT dials
+        // under it, and the rows below a little closer together to make room, 2026-12-14 evening)
+        const bool portalRows = a.ptMode == PT_PORTAL;
+        const float y0 = portalRows ? 0.02f : 0.075f, dy = portalRows ? 0.064f : 0.07f, rh = portalRows ? 0.055f : 0.06f;
+        if (portalRows) {
+            for (int k = 0; k < ptlook::PORTAL_SIZES; ++k)
+                v.push_back({ptlook::kPortalName[k], -0.26f + 0.26f * k, 0.088f, 0.24f, rh, MenuAct::PtPortal, (uint32_t)k, true});
+            char wb[32];
+            const float dial[2] = {a.ptPortalW, a.ptPortalH};
+            static const char* const kDial[2] = {"WIDTH", "HEIGHT"};
+            for (int d = 0; d < 2; ++d) {   // PtWindow: 0/1 width -/+, 2/3 height -/+; 4/5 the labels (their hover)
+                const float cx = d ? 0.20f : -0.20f;
+                snprintf(wb, sizeof wb, "%s %d%%", kDial[d], (int)std::lround(dial[d] * 100));
+                v.push_back({wb, cx, y0, 0.20f, rh, MenuAct::PtWindow, (uint32_t)(4 + d), true});
+                v.push_back({"-", cx - 0.145f, y0, 0.07f, rh, MenuAct::PtWindow, (uint32_t)(d * 2), dial[d] > 0.301f});
+                v.push_back({"+", cx + 0.145f, y0, 0.07f, rh, MenuAct::PtWindow, (uint32_t)(d * 2 + 1), dial[d] < 0.999f});
+            }
+        } else {
+            v.push_back({"INDOOR PRESET", -0.19f, 0.075f, 0.36f, 0.06f, MenuAct::PtPreset, 0, true});
+            v.push_back({"OUTDOOR PRESET", 0.19f, 0.075f, 0.36f, 0.06f, MenuAct::PtPreset, 1, true});
+        }
         const bool on = a.ptMode != PT_OFF;
         char b[48];
         auto row = [&](const char* label, float val, float y, int id, bool en) {
             snprintf(b, sizeof b, "%s %d%%", label, (int)std::lround(val * 100));
-            v.push_back({b, 0, y, 0.40f, 0.06f, MenuAct::None, 0, en});
-            v.push_back({"-", -0.27f, y, 0.08f, 0.06f, MenuAct::PtAdjust, (uint32_t)(id * 2), en});
-            v.push_back({"+", 0.27f, y, 0.08f, 0.06f, MenuAct::PtAdjust, (uint32_t)(id * 2 + 1), en});
+            v.push_back({b, 0, y, 0.40f, rh, MenuAct::None, 0, en});
+            v.push_back({"-", -0.27f, y, 0.08f, rh, MenuAct::PtAdjust, (uint32_t)(id * 2), en});
+            v.push_back({"+", 0.27f, y, 0.08f, rh, MenuAct::PtAdjust, (uint32_t)(id * 2 + 1), en});
         };
-        row("COURT FLOOR", a.ptFloor, -0.005f, 0, on);
-        row("GLASS WALLS", a.ptGlass, -0.075f, 1, on && a.ptMode != PT_OUTLINE);
-        row("ROOM BRIGHTNESS", a.ptRoom, -0.145f, 2, true);
-        v.push_back({a.ptMono ? "ROOM: GREY" : "ROOM: COLOUR", -0.19f, -0.22f, 0.36f, 0.06f, MenuAct::PtMono, 0, true});
-        v.push_back({a.ptEdges ? "OBJECT EDGES: ON" : "OBJECT EDGES: OFF", 0.19f, -0.22f, 0.36f, 0.06f, MenuAct::PtEdges, 0, true});
-        v.push_back({a.ptEdgeReveal ? "ROOM AT EDGES: ON" : "ROOM AT EDGES: OFF", -0.19f, -0.29f, 0.36f, 0.06f, MenuAct::PtReveal, 0, true});
+        row("COURT FLOOR", a.ptFloor, y0 - 1 * dy, 0, on);
+        row("GLASS WALLS", a.ptGlass, y0 - 2 * dy, 1, on && a.ptMode != PT_OUTLINE);
+        row("ROOM BRIGHTNESS", a.ptRoom, y0 - 3 * dy, 2, true);
+        v.push_back({a.ptMono ? "ROOM: GREY" : "ROOM: COLOUR", -0.19f, y0 - 4.05f * dy, 0.36f, rh, MenuAct::PtMono, 0, true});
+        v.push_back({a.ptEdges ? "OBJECT EDGES: ON" : "OBJECT EDGES: OFF", 0.19f, y0 - 4.05f * dy, 0.36f, rh, MenuAct::PtEdges, 0, true});
+        v.push_back({a.ptEdgeReveal ? "ROOM AT EDGES: ON" : "ROOM AT EDGES: OFF", -0.19f, y0 - 5.05f * dy, 0.36f, rh, MenuAct::PtReveal, 0, true});
         const int ps = controls::firstSlot(btnMap(a), controls::J_PEEK, a.ctlKind);   // (PEEK's button: BUTTONS)
         if (ps < 0)
-            v.push_back({"PEEK: NO BUTTON", 0.19f, -0.29f, 0.36f, 0.06f, MenuAct::None, 0, false});
+            v.push_back({"PEEK: NO BUTTON", 0.19f, y0 - 5.05f * dy, 0.36f, rh, MenuAct::None, 0, false});
         else
-            v.push_back({std::string("PEEK (HOLD ") + controls::slotName(a.ctlKind, ps) + (a.ptPeekOn ? "): ON" : "): OFF"),
-                         0.19f, -0.29f, 0.36f, 0.06f, MenuAct::PtPeek, 0, true});
+            v.push_back({std::string("PEEK (HOLD ") + controls::slotName(a.ctlKind, ps) + (!a.ptPeekOn ? "): OFF" : a.ptPeekKeep ? "): KEEP BALL" : "): ON"),
+                         0.19f, y0 - 5.05f * dy, 0.36f, rh, MenuAct::PtPeek, (uint32_t)ptlook::peekToCfg(a.ptPeekOn, a.ptPeekKeep), true});
         saveBackRow(v, a, DEF_PASSTHROUGH, -0.375f, 0.06f);
         return v;
     }
@@ -7092,6 +7433,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({std::string("BLOOM: ") + kOn[a.gfxBloom % 3], -cx, 0.137f, cw, rh, MenuAct::GfxBloom, 0, true});
         v.push_back({std::string("FLOOR REFLECTIONS: ") + kOn[a.gfxReflect % 3], cx, 0.137f, cw, rh, MenuAct::GfxReflect, 0, true});
         v.push_back({std::string("COLOR GRADING: ") + kOn[a.gfxGrade % 3], -cx, 0.069f, cw, rh, MenuAct::GfxGrade, 0, true});   // (CONTACT RINGS out, 11-26; UNITS to MY STATS, 12-05)
+        v.push_back({a.codeRain ? "CODE RAIN: ON" : "CODE RAIN: OFF", cx, 0.069f, cw, rh, MenuAct::CodeRain, 0, true});   // (CODE RAIN, 2026-12-14)
         static const char* fx[3] = {"HIT EFFECTS: FULL", "HIT EFFECTS: SOFT", "HIT EFFECTS: LOW"};
         char b[48];
         snprintf(b, sizeof b, a.roomFeel == 0 ? "NORMAL" : "%+d%%", a.roomFeel * 10);   // (10% a step, +-50%: owner 2026-10-30)
@@ -7132,7 +7474,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
     if (a.settingsOpen && a.ctlPage) {   // CONTROLLERS: POINTER, and CONTROLLER ANGLE (your hands follow it as you set it)
         v.push_back({a.pointerHand == 1 ? "POINTER: RIGHT" : "POINTER: LEFT", -0.255f, 0.195f, 0.235f, 0.06f, MenuAct::Hand, 0, true});
         v.push_back({"BUTTONS", 0.f, 0.195f, 0.235f, 0.06f, MenuAct::BtnPage, 0, true});   // (what each button does)
-        v.push_back({a.buzzBySize ? "BUZZ BY BALL SIZE: ON" : "BUZZ BY BALL SIZE: OFF", 0.255f, 0.195f, 0.235f, 0.06f, MenuAct::BuzzBySize, 0, true});   // (0.3.30)
+        v.push_back({a.buzzClassic ? "BUZZ: CLASSIC" : a.buzzBySize ? "BUZZ: BY BALL SIZE" : "BUZZ: STANDARD", 0.255f, 0.195f, 0.235f, 0.06f, MenuAct::BuzzBySize, 0, true});   // (0.3.30; CLASSIC 0.3.32)
         // BARE HANDS (0.3.29): how a bare hand plays a match; the rest on HAND SETTINGS
         static const char* bareLabel[3] = {"HANDS: GRAB", "HANDS: PINCH", "HANDS: OFF"};
         v.push_back({bareLabel[a.bareHands % 3], -0.19f, 0.12f, 0.36f, 0.06f, MenuAct::BareHands, 0, a.hasHandTracking});
@@ -7590,7 +7932,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         case NAV_AVATAR: go(MenuAct::Avatar); break;
         case NAV_SETTINGS: a.settingsOpen = true; break;
         case NAV_STATS:   // (offline with no career shown yet: EFFORT, which needs no server)
-            a.statsOpen = true; a.myStatsAskAt = 0; a.deleteArmedUntil = a.effortEraseArmedUntil = 0;
+            a.statsOpen = true; a.moveStatsOpen = false; a.myStatsAskAt = 0; a.deleteArmedUntil = a.effortEraseArmedUntil = 0;
             if (!a.net.onlineReady() && !a.myCareerOk) a.effortView = true;
             break;
         case NAV_REPORT: go(MenuAct::Report); break;
@@ -7633,6 +7975,10 @@ static void menuActivate(App& a, const MenuItem& it) {
             a.deleteArmedUntil = nowSeconds() + 4.0;
         }
         break;
+    case MenuAct::MoveStats: a.moveStatsOpen = true; a.net.moveReset(); a.deleteArmedUntil = 0; break;
+    case MenuAct::MoveStatsBack: a.moveStatsOpen = false; a.net.moveReset(); break;
+    case MenuAct::MoveGet: a.net.requestMoveCode(); LOGI("stats: move code asked for"); break;
+    case MenuAct::MoveEnter: a.nameEdit = true; a.editTarget = 6; a.nameBuf.clear(); a.net.moveReset(); break;
     case MenuAct::StatsTab:   // MY STATS: CAREER or EFFORT
         a.effortView = it.ip == 1;
         a.deleteArmedUntil = a.effortEraseArmedUntil = 0;
@@ -7714,7 +8060,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         break;
     }
     case MenuAct::OptZone: a.optZone = (a.optZone + 1) % 3; break;       // SMALL, REGULATION, LARGE
-    case MenuAct::OptGrowth: a.optGrowth = (a.optGrowth + 1) % 4; break;   // NONE, QUARTER, HALF, REGULATION
+    case MenuAct::OptGrowth: a.optGrowth = (a.optGrowth + 1) % 5; break;   // NONE, QUARTER, HALF, REGULATION, CLASSIC (0.3.32)
     case MenuAct::OptRounds: a.optRounds = std::max(1, std::min((kMaxBestOf + 1) / 2, a.optRounds + (it.ip ? 1 : -1))); break;
     case MenuAct::RoundsPad: a.roundsPad = true; a.roundsBuf.clear(); break;   // BEST OF n typed
     case MenuAct::PadKey:   // (digits only: the pad has no other keys; two at most, no leading zero)
@@ -7728,7 +8074,7 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::PadCancel: a.roundsPad = false; a.roundsBuf.clear(); break;
     case MenuAct::OptBotPlay: a.optBotPlay = 1 - (a.optBotPlay & 1); break;   // BOT STYLE: BRAWLER, DUELLIST
     case MenuAct::OptShieldSize: a.optShieldSize = (a.optShieldSize + 1) % 5; break;   // REGULATION .. DOUBLE
-    case MenuAct::OptStrike: a.optStrikeSpeed = (a.optStrikeSpeed + 1) % 3; break;   // REGULATION, FAST, FASTER
+    case MenuAct::OptStrike: a.optStrikeSpeed = (a.optStrikeSpeed + 1) % 4; break;   // REGULATION, FAST, FASTER, RETURNS ONLY (0.3.32)
     case MenuAct::OptFoul: a.optFoulShift = a.optFoulShift >= 2 ? -2 : a.optFoulShift + 1; break;   // 0, LONGER 1, 2, SHORTER 2, 1
     case MenuAct::OptRoom:   // DIAMOND, FOUR CORNERS, FIREBALL BLITZ (its own defaults: knuckle guards on, no shields)
         a.optExpRoom = (a.optExpRoom + 1) % kRooms;
@@ -7798,7 +8144,8 @@ static void menuActivate(App& a, const MenuItem& it) {
         a.optBotLevel = std::max(0, std::min(kBotLevels - 1, a.optBotLevel));
         a.optBotAdapt = false;
         break;
-    case MenuAct::OptMeet: a.optBotMeet = !a.optBotMeet; break;   // FIST BUMP FIRST (practice)
+    case MenuAct::OptMeet:   // FIST BUMP FIRST (practice): kept at once (the owner, 2026-12-15: it didn't save)
+        a.optBotMeet = !a.optBotMeet; a.game.tun.botMeet = a.optBotMeet; saveSettings(a); break;
     case MenuAct::NewBot: newBot(a, true); break;   // NEW BOT (0.3.23): a new outfit and stance for the bots, now
     case MenuAct::BotEveryMatch: a.botEveryMatch = !a.botEveryMatch; saveSettings(a); break;   // (... or every match)
     case MenuAct::OptBack: a.rulesStep = 0; a.roundsPad = false; a.roomBallPage = false; a.roomBouncePage = false; a.roomSavesPage = false; break;
@@ -7961,6 +8308,12 @@ static void menuActivate(App& a, const MenuItem& it) {
         Tunables t;
         optionsInto(a, t);
         a.roomSaves[roomOf(t)][std::min(2u, it.ip)] = saveOfRules(t);
+        {   // (and yours for the bot after them: FIST BUMP FIRST, BOT STYLE, NEW BOT; the owner, 2026-12-15: they didn't save)
+            // (in their places, kSaveBot on; THE CLASSIC BALL's rules after them, 0.3.32)
+            std::vector<int>& sv = a.roomSaves[roomOf(t)][std::min(2u, it.ip)];
+            if (sv.size() < kSaveBot + 3) sv.resize(kSaveBot + 3, 0);
+            sv[kSaveBot] = a.optBotMeet ? 1 : 0; sv[kSaveBot + 1] = a.optBotPlay & 1; sv[kSaveBot + 2] = a.botEveryMatch ? 1 : 0;
+        }
         saveSettings(a);
         a.net.noticeLocal(("SAVED: " + std::to_string(std::min(2u, it.ip) + 1)).c_str());
         break;
@@ -7973,6 +8326,11 @@ static void menuActivate(App& a, const MenuItem& it) {
             Tunables l = rulesOfSave(t, sv);
             if (!a.rulesForHost) l.oneTurns = false;   // (3 V 1 TAKES TURNS is a host's)
             optionsFrom(a, l);
+            if (sv.size() >= kSaveBot + 3 && sv[kSaveBot] != kSaveNoBot) {   // (the bot's, a slot saved from 0.3.32: FIST BUMP FIRST,
+                                                                              // BOT STYLE, NEW BOT; a sent slot has none)
+                a.optBotMeet = sv[kSaveBot] != 0; a.optBotPlay = sv[kSaveBot + 1] & 1; a.botEveryMatch = sv[kSaveBot + 2] != 0;
+                a.game.tun.botMeet = a.optBotMeet;
+            }
             a.roomSavesPage = false;
             a.net.noticeLocal(("LOADED: " + std::to_string(std::min(2u, it.ip) + 1)).c_str());
         }
@@ -8070,7 +8428,25 @@ static void menuActivate(App& a, const MenuItem& it) {
         saveSettings(a);
         break;
     case MenuAct::PtReveal: a.ptEdgeReveal = !a.ptEdgeReveal; saveSettings(a); break;
-    case MenuAct::PtPeek: a.ptPeekOn = !a.ptPeekOn; saveSettings(a); break;
+    case MenuAct::PtPeek:   // ON, KEEP BALL, OFF, ON ... (KEEP BALL the owner's, 2026-12-14)
+        if (!a.ptPeekOn) { a.ptPeekOn = true; a.ptPeekKeep = false; }
+        else if (!a.ptPeekKeep) a.ptPeekKeep = true;
+        else { a.ptPeekOn = false; a.ptPeekKeep = false; }
+        saveSettings(a);
+        break;
+    case MenuAct::PtWindow:   // PORTAL's WIDTH (0 -, 1 +) and HEIGHT (2, 3); 4, 5 the labels: nothing
+        if (it.ip < 4) {
+            float& d = it.ip < 2 ? a.ptPortalW : a.ptPortalH;
+            d = ptlook::portalDialStep(d, (it.ip & 1) != 0);
+            LOGI("passthrough portal window %d%% x %d%%", (int)std::lround(a.ptPortalW * 100), (int)std::lround(a.ptPortalH * 100));
+            saveSettings(a);
+        }
+        break;
+    case MenuAct::PtPortal:
+        a.ptPortal = ptlook::portalSizeFromCfg((float)it.ip);
+        LOGI("passthrough portal %s", ptlook::kPortalName[a.ptPortal]);
+        saveSettings(a);
+        break;
     case MenuAct::PtEdges: a.ptEdges = !a.ptEdges; a.ptStyleDirty = true; saveSettings(a); break;
     case MenuAct::Tuning: a.settingsOpen = false; openTuning(a, a.localIn); break;
     case MenuAct::DevBotWin: a.devBotWin = a.devBotWin == 3 ? -1 : 3; saveSettings(a); break;
@@ -8154,13 +8530,19 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::GfxMsaa: a.gfxMsaa = (a.gfxMsaa + 1) % 3; a.gfxMsaaChosen = true; saveSettings(a); logGraphics(a); break;
     case MenuAct::GfxGrade: a.gfxGrade = a.gfxGrade >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::Units: a.usUnits = !a.usUnits; saveSettings(a); LOGI("units: %s", a.usUnits ? "standard" : "metric"); break;
+    case MenuAct::CodeRain: a.codeRain = !a.codeRain; saveSettings(a); LOGI("code rain: %s", a.codeRain ? "on" : "off"); break;
     case MenuAct::GfxBloom: a.gfxBloom = a.gfxBloom >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::GfxReflect: a.gfxReflect = a.gfxReflect >= 2 ? 1 : 2; saveSettings(a); logGraphics(a); break;
     case MenuAct::Crowd: a.crowdMode = a.crowdMode < 2 ? 2 : 0; saveSettings(a); break;
     case MenuAct::BallSound: a.ballSound = !a.ballSound; saveSettings(a); LOGI("menu: ball sound %s", a.ballSound ? "on" : "off"); break;
     case MenuAct::BuzzBySize:   // (0.3.30's item 9: a buzz to feel it by at once)
-        a.buzzBySize = !a.buzzBySize; saveSettings(a); LOGI("menu: buzz by ball size %s", a.buzzBySize ? "on" : "off");
+        // (STANDARD, BY BALL SIZE, CLASSIC, round again; 0.3.32)
+        if (a.buzzClassic) { a.buzzClassic = false; a.buzzBySize = false; }
+        else if (a.buzzBySize) { a.buzzBySize = false; a.buzzClassic = true; }
+        else a.buzzBySize = true;
+        saveSettings(a); LOGI("menu: buzz %s", a.buzzClassic ? "classic" : a.buzzBySize ? "by ball size" : "standard");
         if (a.buzzBySize) { haptic(a, a.pointerHand, 1.0f, 0.22f); a.settleAt[a.pointerHand & 1] = 0; }
+        if (a.buzzClassic) classicPulse(a, a.pointerHand, 3, 1.f, 0.f);   // (one to feel it by)
         break;
     case MenuAct::BallSoundSize:   // (THE BALL'S WEIGHT, HEARD: turned on, a bounce of the largest ball and its swell, to hear it)
         a.ballSoundSize = !a.ballSoundSize;
@@ -8201,11 +8583,15 @@ static void menuActivate(App& a, const MenuItem& it) {
         if (const char* ext = dataDir(a))
             if (FILE* fp = fopen((std::string(ext) + "/help_seen").c_str(), "w")) fclose(fp);
         break;
-    case MenuAct::Key: if (a.nameBuf.size() < (a.editTarget >= 4 ? kNoteMax : a.editTarget == 1 || a.editTarget == 3 ? 48u : 16u) && !(it.ip == ' ' && (a.nameBuf.empty() || a.nameBuf.back() == ' '))) a.nameBuf += (char)it.ip; break;
+    case MenuAct::Key:
+        if (a.editTarget == 6 && (it.ip == ' ' || a.nameBuf.size() >= 6)) break;   // (MOVE MY STATS: six, no spaces)
+        if (a.nameBuf.size() < (a.editTarget >= 4 ? kNoteMax : a.editTarget == 1 || a.editTarget == 3 ? 48u : 16u) && !(it.ip == ' ' && (a.nameBuf.empty() || a.nameBuf.back() == ' '))) a.nameBuf += (char)it.ip;
+        break;
     case MenuAct::KeyDel: if (!a.nameBuf.empty()) a.nameBuf.pop_back(); break;
     case MenuAct::KeyDone:
         while (!a.nameBuf.empty() && a.nameBuf.back() == ' ') a.nameBuf.pop_back();
-        if (a.editTarget == 5) { a.reportNote = a.nameBuf; }
+        if (a.editTarget == 6) { if (a.nameBuf.size() == 6) a.net.sendMoveCode(a.nameBuf.c_str()); }
+        else if (a.editTarget == 5) { a.reportNote = a.nameBuf; }
         else if (a.editTarget == 4) { a.bugNote = a.nameBuf; }
         else if (a.editTarget == 2) { a.team = a.nameBuf.substr(0, 16); saveSettings(a); a.menuOpen = false; }
         else if (a.editTarget == 1) {
@@ -8521,6 +8907,95 @@ static void drawEffort(App& a) {
     footer();
 }
 
+// MY STATS > MOVE MY STATS (0.3.32; the owner, 2026-12-16, after two players called MOJO: stats go by each install's
+// own key, so a reinstall or a second headset was a new player with the same name): GET A CODE asks the server for a
+// six-letter code standing for this install's key, good once for 10 minutes; ENTER A CODE on the other install takes
+// that key as its own (its old one kept aside in stats_key_before_move.bin). Nothing new is collected
+static void drawMoveStats(App& a) {
+    auto text = [&](const std::string& s, float x, float y, float h, const float* c) {
+        a.gfx.drawText(s, {a.menuPose.q, a.menuPose.transform({x, y, 0.006f})}, h, c);
+    };
+    const float white[4] = {1, 1, 1, 1}, grey[4] = {0.45f, 0.5f, 0.56f, 1}, cyan[4] = {0.3f, 0.85f, 1.0f, 1};
+    const float amber[4] = {1.0f, 0.75f, 0.2f, 1}, green[4] = {0.25f, 0.95f, 0.55f, 1};
+    text("MOVE MY STATS", 0, 0.29f, 0.055f, cyan);
+    text("YOUR STATS BELONG TO THIS HEADSET'S OWN KEY. TO HAVE THE SAME STATS", 0, 0.225f, 0.019f, white);
+    text("ON ANOTHER HEADSET, OR AFTER YOU REINSTALL, MOVE THE KEY WITH A CODE", 0, 0.195f, 0.019f, white);
+    if (!a.net.onlineReady() && !a.shotOnline) { text("CONNECT TO THE COMMUNITY SERVER FIRST", 0, 0.0f, 0.022f, amber); return; }
+    char buf[96];
+    switch (a.net.moveState()) {
+    case 1: case 2: text("ASKING THE SERVER...", 0, -0.02f, 0.022f, grey); break;
+    case 3: {
+        const double left = a.net.moveCodeUntil() - a.net.moveNow();
+        if (left <= 0) { text("THAT CODE RAN OUT - GET A NEW ONE", 0, -0.02f, 0.022f, amber); break; }
+        text(a.net.moveCodeText(), 0, -0.04f, 0.085f, cyan);
+        std::snprintf(buf, sizeof buf, "ON THE OTHER HEADSET: MY STATS - MOVE MY STATS - ENTER A CODE   (%d:%02d LEFT)",
+                      (int)left / 60, (int)left % 60);
+        text(buf, 0, -0.13f, 0.017f, white);
+        text("GOOD ONCE. KEEP IT TO YOURSELF: WHOEVER TYPES IT GETS YOUR STATS", 0, -0.165f, 0.017f, amber);
+        break;
+    }
+    case 4: text("THE SERVER WOULDN'T GIVE A CODE - TRY AGAIN IN A FEW SECONDS", 0, -0.02f, 0.020f, amber); break;
+    case 5: text("THIS SERVER CAN'T MOVE STATS YET", 0, -0.02f, 0.022f, amber); break;
+    case 6:
+        if (a.net.moveResult() == 0 || a.net.moveResult() == 8) text("DONE - THIS HEADSET HAS THOSE STATS NOW", 0, -0.02f, 0.024f, green);
+        else if (a.net.moveResult() == 7) text("THAT'S THIS HEADSET'S OWN CODE", 0, -0.02f, 0.022f, amber);
+        else if (a.net.moveResult() == 9) text("COULDN'T SAVE HERE - NOTHING CHANGED: GET A NEW CODE, TRY AGAIN", 0, -0.02f, 0.020f, amber);
+        else if (a.net.moveResult() == 2) text("TOO MANY WRONG CODES - WAIT 10 MINUTES", 0, -0.02f, 0.022f, amber);
+        else text("NOT A CODE, OR IT RAN OUT - GET A NEW ONE ON THE OTHER HEADSET", 0, -0.02f, 0.020f, amber);
+        break;
+    default:
+        text("GET A CODE HERE, THEN ENTER IT ON THE HEADSET THAT SHOULD HAVE THESE STATS", 0, -0.02f, 0.017f, grey);
+        text("ENTERING A CODE HERE GIVES THIS HEADSET THE OTHER'S STATS", 0, -0.05f, 0.017f, grey);
+        break;
+    }
+    text("THIS HEADSET'S OWN STATS STAY ON THE SERVER UNDER ITS OLD KEY, KEPT ASIDE HERE", 0, -0.30f, 0.015f, grey);
+    text("NO ACCOUNT, NOTHING NEW COLLECTED", 0, -0.33f, 0.015f, grey);
+}
+
+// a code entered and answered with a key (MOVE MY STATS): that key becomes this install's, its old one kept aside the
+// first time (stats_key_before_move.bin), and the server told at once (KEY again)
+static void updateMoveStats(App& a) {
+    if (a.net.moveState() != 6 || a.net.moveResult() != 0) return;
+    const uint8_t* k = a.net.moveKey();
+    if (std::memcmp(k, a.net.statsKey(), 16) == 0) { a.net.moveSetResult(7); return; }
+    uint8_t key[16];
+    std::memcpy(key, k, 16);
+    // (saved whole or not at all, the 0.3.32 review: the new key to a .tmp file, checked, then renamed over the old one;
+    // a write cut short left a short stats_key.bin, and the next start made a new key: the moved stats lost here)
+    auto write16 = [](const std::string& path, const uint8_t* b) {
+        FILE* fp = fopen(path.c_str(), "wb");
+        if (!fp) return false;
+        const bool ok = fwrite(b, 1, 16, fp) == 16;
+        return fclose(fp) == 0 && ok;
+    };
+    bool saved = false;
+    if (const char* dir = dataDir(a)) {
+        const std::string f = std::string(dir) + "/stats_key.bin", old = std::string(dir) + "/stats_key_before_move.bin";
+        if (FILE* t = fopen(old.c_str(), "rb")) fclose(t);
+        else write16(old, a.net.statsKey());
+        const std::string tmp = f + ".tmp";
+        if (write16(tmp, key)) {
+#ifndef __ANDROID__
+            std::remove(f.c_str());   // (Windows' rename doesn't replace a file; Android's does, in one step)
+#endif
+            saved = std::rename(tmp.c_str(), f.c_str()) == 0;
+        }
+        if (!saved) std::remove(tmp.c_str());
+    }
+    if (!saved) {
+        a.net.moveSetResult(9);   // (this install keeps its own key; the code is used, so a new one is needed)
+        LOGW("stats: the moved key couldn't be saved; this install keeps its own");
+        return;
+    }
+    a.net.setStatsKey(key);
+    a.net.moveSetResult(8);   // (done: shown as 0's message, applied once)
+    a.myCareer = Net::CareerStats{};
+    a.myCareerOk = false;
+    a.myStatsAskAt = nowSeconds() + 1.0;
+    a.net.noticeLocal("YOUR STATS ARE ON THIS HEADSET NOW");
+    LOGI("stats: the key moved here from another install");
+}
+
 // MENU > MY STATS: the player's career from the community server as a dashboard: three rings (win rate, throw
 // accuracy, blocks), four number tiles, the top speed on a bar. Asked again every 5 s while open. EFFORT (0.3.29): the
 // other tab, drawEffort
@@ -8539,6 +9014,7 @@ static void drawStats(App& a) {
         drawEffort(a);
         return;
     }
+    if (a.moveStatsOpen) { drawMoveStats(a); return; }
     char buf_stats[64];
     const double t = nowSeconds();
     if (a.net.onlineReady() && t > a.myStatsAskAt) { a.myStatsAskAt = t + 5.0; a.net.requestMyStats(); }
@@ -8593,10 +9069,8 @@ static void drawStats(App& a) {
     text(buf_stats, 0, y + 0.04f, 0.020f, white);
     text("0", -w * 0.5f, y - 0.035f, 0.014f, grey);
     text(us ? "60 MPH" : "100 KM/H", w * 0.5f - 0.04f, y - 0.035f, 0.014f, grey);
-    // left of the DELETE button (x 0.04 to 0.44): each line under 0.36 wide (a letter is 0.75 x its height)
-    text("YOUR STATS ARE SHOWN TO OTHER PLAYERS", -0.22f, -0.457f, 0.0125f, grey);
-    text("AND SPECTATORS", -0.22f, -0.482f, 0.0125f, grey);
-    text("DELETE ERASES THEM FROM THE SERVER", -0.22f, -0.507f, 0.0125f, grey);
+    // one line over the buttons (MOVE MY STATS took its place left of DELETE, 0.3.32)
+    text("YOUR STATS ARE SHOWN TO OTHER PLAYERS AND SPECTATORS - DELETE ERASES THEM FROM THE SERVER", 0, -0.373f, 0.0125f, grey);
 }
 
 // HOVER TEXT (0.3.27; the owner, 2026-11-26: "on all these setting especially in graphics and view need a hover text tool
@@ -8610,6 +9084,7 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::GfxMsaa: return "SMOOTH EDGES: NO JAGGED EDGES OR SHIMMER ON THE LINES|IT COSTS FRAMES: IF THEY DROP IN A MATCH, 4X GOES TO 2X, NEVER OFF";
     case MenuAct::GfxGrade: return "COLOR GRADING: RICHER, BRIGHTER COLOURS EVERYWHERE|OFF: STILL ON WHILE YOU WATCH A MATCH";
     case MenuAct::GfxBloom: return "BLOOM: A SOFT GLOW ROUND THE NEON AND BRIGHT LIGHTS|OFF: STILL ON WHILE YOU WATCH - OFF BY ITSELF IF FRAMES DROP";
+    case MenuAct::CodeRain: return "CODE RAIN: WHERE EVERY AVATAR'S LEGS END, THEY BREAK INTO TINY GLOWING PIXELS|SEEN UP CLOSE (THE MIRROR, A PLAYER NEAR YOU); GONE ACROSS THE COURT|IF FRAMES DROP IN A MATCH, OFF UNTIL IT ENDS (WITH BLOOM)";
     case MenuAct::GfxReflect: return "FLOOR REFLECTIONS: THE COURT MIRRORED IN A GLOSSY FLOOR|OFF: STILL ON WHILE YOU WATCH A MATCH|IF FRAMES DROP IN A MATCH, OFF UNTIL IT ENDS (BEFORE SMOOTH EDGES STEPS DOWN)";
     case MenuAct::FovDown: case MenuAct::FovUp: return "FIELD OF VIEW: HOW BIG THE ARENA FEELS|ONLY THE PICTURE: YOUR REACH AND THE COURT STAY TRUE";
     case MenuAct::Fx: return "HIT EFFECTS: HOW BIG THE FLASHES ARE WHEN A BALL HITS|SOFT AND LOW: GENTLER, FOR PLAYERS SENSITIVE TO LIGHT";
@@ -8683,7 +9158,7 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::MuteSpec: return "SPECTATORS: HEAR THE PEOPLE WATCHING, OR MUTE THEM";
     case MenuAct::MutePlayers: return "OTHER PLAYERS: HEAR THE PEOPLE YOU PLAY, OR MUTE THEM";
     case MenuAct::BallSound: return "BALL SOUND: HEAR THE BALLS THAT CAN HIT YOU AS THEY FLY,|LOUDER AS THEY COME AT YOU";
-    case MenuAct::BuzzBySize: return "BUZZ BY BALL SIZE: A BIGGER, HEAVIER BALL BUZZES HARDER AND LONGER|AS YOU TAKE, CATCH AND THROW IT, AND SETTLES IN YOUR HAND";
+    case MenuAct::BuzzBySize: return "BUZZ: STANDARD, OR BY BALL SIZE (A BIGGER BALL BUZZES HARDER AND LONGER),|OR CLASSIC (THE BALL HUMS AS YOU SWING IT, BLOCKS BY HOW HARD THEY HIT)";
     case MenuAct::BallSoundSize: return "BALL SOUND BY SIZE: A BIGGER BALL SOUNDS DEEPER, SOFTER|AND ECHOES MORE, AND SWELLS AS IT GROWS";
     case MenuAct::MuteAll: return "MUTE ALL: HEAR NOBODY'S VOICE";
     case MenuAct::MutedPage: return "MUTED PLAYERS: THE PEOPLE YOU MUTED - UNMUTE THEM HERE";
@@ -8693,7 +9168,8 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::PtMode: {
         static const char* k[PT_COUNT] = {"OFF: THE FULL STADIUM, NONE OF YOUR ROOM", "ARENA: THE COURT IN YOUR ROOM, THE STADIUM GONE",
                                           "WINDOW: ALL GAME INSIDE THE COURT,|YOUR ROOM LOOKING IN THROUGH THE GLASS",
-                                          "OUTLINE: ONLY THE COURT'S EDGES AND LINES,|YOUR WHOLE ROOM AROUND THEM"};
+                                          "OUTLINE: ONLY THE COURT'S EDGES AND LINES,|YOUR WHOLE ROOM AROUND THEM",
+                                          "PORTAL: A WINDOW ONTO THEIR SIDE, YOUR ROOM ALL ROUND IT;|SIZE IT WITH WIDTH AND HEIGHT"};
         return k[ip % PT_COUNT];
     }
     case MenuAct::PtPreset: return ip ? "OUTDOOR PRESET: SEE EVERYTHING, REAL THINGS OUTLINED" : "INDOOR PRESET: ALL GAME INSIDE THE COURT";
@@ -8705,7 +9181,23 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::PtMono: return "ROOM: YOUR REAL ROOM IN COLOUR, OR IN GREY";
     case MenuAct::PtEdges: return "OBJECT EDGES: OUTLINES ON THE REAL THINGS IN YOUR ROOM";
     case MenuAct::PtReveal: return "ROOM AT EDGES: YOUR ROOM FADES IN|AS YOU NEAR THE EDGE OF YOUR PLAY SPACE";
-    case MenuAct::PtPeek: return "PEEK: HOLD THE BUTTON TO SEE YOUR ROOM WHILE YOU PLAY";
+    case MenuAct::PtPeek:
+        return ip == 2 ? "PEEK, KEEP BALL: HOLD THE BUTTON TO SEE YOUR ROOM;|THE BALL, THE PLAYERS AND THE STRIKE ZONES STAY"
+             : ip == 1 ? "PEEK: HOLD THE BUTTON TO SEE YOUR ROOM WHILE YOU PLAY|(PRESS FOR KEEP BALL: THE BALL AND PLAYERS STAY)"
+                       : "PEEK: OFF (PRESS TO TURN IT ON)";
+    case MenuAct::PtPortal: {
+        static const char* k[ptlook::PORTAL_SIZES] = {"PORTAL AT THE FAR END: ONLY THEIR END IS GAME,|YOUR ROOM UP TO IT",
+                                                     "PORTAL AT HALF COURT: THEIR HALF IS GAME,|YOUR ROOM ON YOUR HALF",
+                                                     "PORTAL AT CLOSE: GAME FROM JUST IN FRONT OF YOU,|YOUR ROOM BEHIND AND BESIDE YOU"};
+        return k[ip % ptlook::PORTAL_SIZES];
+    }
+    case MenuAct::PtWindow: {
+        static const char* k[6] = {"WIDTH -: A NARROWER PORTAL, MORE OF YOUR ROOM", "WIDTH +: A WIDER PORTAL, MORE OF THE GAME",
+                                   "HEIGHT -: A LOWER PORTAL, MORE OF YOUR ROOM", "HEIGHT +: A TALLER PORTAL, MORE OF THE GAME",
+                                   "PORTAL WIDTH: HOW MUCH OF THE COURT'S WIDTH SHOWS THE GAME|100%: ALL OF IT. THE BALL AND PLAYERS SHOW EVERYWHERE",
+                                   "PORTAL HEIGHT: HOW HIGH UP FROM THE FLOOR THE GAME SHOWS|100%: ALL OF IT. THE BALL AND PLAYERS SHOW EVERYWHERE"};
+        return k[std::min(5, std::max(0, (int)ip))];
+    }
     // CONTROLLERS AND BUTTONS
     case MenuAct::Hand: return "POINTER: THE HAND THAT POINTS AT THE MENUS";
     case MenuAct::BareHands: return "HANDS: HOW YOUR BARE HANDS PLAY, CONTROLLERS DOWN|GRAB: CLOSE ON THE BALL - PINCH - OFF: MENUS ONLY";
@@ -8732,8 +9224,8 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::OptKnuckle: return "KNUCKLES: KNUCKLE GUARDS ON YOUR FISTS, TO PUNCH BALLS AWAY";
     case MenuAct::OptAim: return "AIM ASSIST: HOW MUCH A THROW IS TURNED TOWARD ITS TARGET|LOW 1.5, MEDIUM 3, HIGH 4.5 DEGREES";
     case MenuAct::OptZone: return "STRIKE ZONE: A BALL THAT TOUCHES IT AS IT PASSES IS A STRIKE|SMALL, REGULATION OR LARGE";
-    case MenuAct::OptStrike: return "STRIKES: HOW MUCH FASTER A BALL GETS WITH EACH STRIKE";
-    case MenuAct::OptGrowth: return "BALL GROWTH: HOW MUCH BIGGER A BALL GETS WITH EACH STRIKE";
+    case MenuAct::OptStrike: return "STRIKES: HOW MUCH FASTER A BALL GETS WITH EACH STRIKE|RETURNS ONLY: NOT THE THROW, ITS RETURN TO YOU (CLASSIC)";
+    case MenuAct::OptGrowth: return "BALL GROWTH: HOW MUCH BIGGER A BALL GETS WITH EACH STRIKE|CLASSIC: THE ORIGINAL'S, A LITTLE LESS EACH TIME";
     case MenuAct::OptFoul:   // (UNITS: half a metre is 20 inches)
         return std::string("FOUL LINE: MOVED IN ") + (a.usUnits ? "20-INCH" : "HALF-METRE") +
                " STEPS - LONGER: TOWARD THE|MIDDLE, A LONGER THROW TO CLEAR IT - SHORTER: THE OTHER WAY";
@@ -9607,12 +10099,12 @@ static void drawMenu(App& a) {
             l8.c_str()};
         for (int i = 0; i < 9; ++i) text(lines[i], 0, 0.20f - 0.055f * i, 0.024f, i >= 7 ? grey : white);
     } else if (a.nameEdit) {
-        text(a.editTarget == 5 ? "REPORT NOTE" : a.editTarget == 4 ? "BUG NOTE" : a.editTarget == 2 ? "TEAM NAME" : a.editTarget ? "COMMUNITY SERVER" : "YOUR NAME", 0, 0.29f, 0.055f, cyan);
+        text(a.editTarget == 6 ? "THE OTHER HEADSET'S CODE" : a.editTarget == 5 ? "REPORT NOTE" : a.editTarget == 4 ? "BUG NOTE" : a.editTarget == 2 ? "TEAM NAME" : a.editTarget ? "COMMUNITY SERVER" : "YOUR NAME", 0, 0.29f, 0.055f, cyan);
         {
             std::string shown = a.nameBuf + "_";
             if (shown.size() > 34) shown = "..." + shown.substr(shown.size() - 31);   // the end of a long note
             text(shown, 0, 0.205f, 0.040f, white);
-            const size_t cap = a.editTarget >= 4 ? kNoteMax : (a.editTarget == 1 || a.editTarget == 3) ? 48u : 16u;
+            const size_t cap = a.editTarget == 6 ? 6u : a.editTarget >= 4 ? kNoteMax : (a.editTarget == 1 || a.editTarget == 3) ? 48u : 16u;
             const size_t left = cap > a.nameBuf.size() ? cap - a.nameBuf.size() : 0;
             snprintf(buf, sizeof buf, "%zu LEFT", left);
             const float amber[4] = {1.0f, 0.75f, 0.2f, 1};
@@ -9711,7 +10203,7 @@ static void drawMenu(App& a) {
                                 for (const SimpleOpt& o : simpleOpts(t)) if (o.act == it.act) return o.lit;
                                 return false; }()) ||
                             (it.act == MenuAct::RoomPick && (int)it.ip == roomOf(a.game.tun)) || (it.act == MenuAct::ReportWho && it.ip == a.reportWho) ||
-                            (it.act == MenuAct::ReportWhy && (int)it.ip == a.reportWhy) || (it.act == MenuAct::MoveCorner && (int)it.ip == a.moveSel) || (it.act == MenuAct::PtMode && (int)it.ip == a.ptMode) ||
+                            (it.act == MenuAct::ReportWhy && (int)it.ip == a.reportWhy) || (it.act == MenuAct::MoveCorner && (int)it.ip == a.moveSel) || (it.act == MenuAct::PtMode && (int)it.ip == a.ptMode) || (it.act == MenuAct::PtPortal && (int)it.ip == a.ptPortal) ||
                             (it.act == MenuAct::BtnPreset && controls::sameMap(a.btnMap, it.ip ? controls::leftHanded() : controls::standard())) ||
                             (it.act == MenuAct::OptBot && it.ip >= 10 &&
                              (int)it.ip - 10 <= (a.optBotAdapt ? (int)std::lround(a.game.tun.botMatch) : a.optBotLevel)) ||
@@ -10124,7 +10616,48 @@ static void settleBuzz(App& a) {   // (the settle pulses when their time comes; 
         const double due = a.settleAt[h];   // (kept before it's cleared: a pulse long overdue, after a menu or a stall, none)
         a.settleAt[h] = 0;
         const bool held = L >= 0 && L < a.game.np && a.game.pl[L].ball.state == BallState::Held && a.game.pl[L].ball.heldHand == h;
-        if (held && now - due < 0.5) haptic(a, h, a.settleAmp[h], a.settleDur[h]);
+        if (held && now - due < 0.5) haptic(a, h, std::max(a.settleAmp[h], buzzfeel::kHoldFloor + 0.15f), a.settleDur[h]);   // (over the hold buzz)
+    }
+}
+// BUZZ: CLASSIC's pulses: which (0 catch, 1 light, 2 medium, 3 hard), how strong, and the quiet after it (s)
+static double nowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static void classicPulse(App& a, int hand, int which, float scale, float quiet) {
+    if (hand < 0 || hand > 1 || scale <= 0.f) return;
+    static const float* const kK[4] = {buzzclassic::kBuzzCatch, buzzclassic::kBuzzLight, buzzclassic::kBuzzMedium, buzzclassic::kBuzzHard};
+    static const int kN[4] = {int(sizeof buzzclassic::kBuzzCatch / sizeof(float)), int(sizeof buzzclassic::kBuzzLight / sizeof(float)),
+                              int(sizeof buzzclassic::kBuzzMedium / sizeof(float)), int(sizeof buzzclassic::kBuzzHard / sizeof(float))};
+    const double now = nowSec();
+    a.clipK[hand] = kK[which & 3]; a.clipN[hand] = kN[which & 3]; a.clipT0[hand] = now; a.clipScale[hand] = std::min(1.f, scale);
+    if (quiet > 0.f) a.buzzQuietUntil[hand] = std::max(a.buzzQuietUntil[hand], now + quiet);
+}
+// ... a shield hit's: by the ball's speed into it (m/s): light under 6.6, medium to 12.2, hard from there
+static void classicShield(App& a, int hand, float into) {
+    const float s = clampf((into - 1.f) / 17.f, 0.f, 1.f);
+    if (s < 0.33f) classicPulse(a, hand, 1, s / 0.33f, 1.f);
+    else if (s < 0.66f) classicPulse(a, hand, 2, 0.3f + 0.7f * (s - 0.33f) / 0.33f, 1.f);
+    else classicPulse(a, hand, 3, 1.f, 1.f);
+}
+// ... every frame: the pulse playing, else the held ball's hum (not in the quiet after a hit), and the shield raised
+static void classicTick(App& a) {
+    const int L = a.net.localIndex();
+    const bool playing = L >= 0 && L < a.game.np && !a.viewing && !a.spectating;
+    const double now = nowSec();
+    for (int h = 0; h < 2; ++h) {
+        const bool up = playing && a.game.pl[L].hands[h].shieldUp;
+        if (a.buzzClassic && up && !a.prevShieldUp[h]) classicPulse(a, h, 3, 1.f, 0.f);   // (raising it: no quiet after)
+        a.prevShieldUp[h] = up;
+        if (!a.buzzClassic) { a.clipK[h] = nullptr; continue; }
+        if (a.clipK[h]) {
+            const int i = int((now - a.clipT0[h]) / buzzclassic::kStep);
+            if (i >= 0 && i < a.clipN[h]) { haptic(a, h, a.clipK[h][i] * a.clipScale[h], 0.03f, true); continue; }
+            a.clipK[h] = nullptr;
+        }
+        if (!playing || now < a.buzzQuietUntil[h] || a.menuOpen || a.builderOpen || a.tuneOpen) continue;
+        const Ball& b = a.game.pl[L].ball;
+        if (b.state != BallState::Held || b.heldHand != h) continue;
+        // (the swing hum, never under the steady hold buzz: buzz_feel.h, the owner, 2026-12-17)
+        const float sp = length(a.game.recentHandVel(L, h, a.game.holdLocal(h), a.game.now));
+        haptic(a, h, buzzfeel::holdAmp(buzzfeel::kClassic, sp, 0.f, false), 0.025f, true);
     }
 }
 // your ball in a hand's reach (game.h ballInReach): it brightens, and that hand gets a light tick as it comes in reach
@@ -10137,15 +10670,43 @@ static void reachCue(App& a) {
         if (in && !a.reachCue[h]) haptic(a, h, 0.25f, 0.03f);
         a.reachCue[h] = in;
     }
-    // BALL FEEL WEIGHT HEAVY: holding your ball, the controller hums as you swing it (from 1 m/s, stronger faster)
-    if ((a.game.tun.ballFeel & BALL_WEIGHT) && L >= 0 && L < a.game.np && !a.viewing && !a.spectating) {
+    // HOLDING YOUR BALL (the owner, 2026-12-17: "much stronger"; buzz_feel.h holdAmp): a steady buzz all the while it is
+    // in the hand, a little more as you swing it, BALL FEEL WEIGHT HEAVY's hum (from 1 m/s, stronger faster) on top.
+    // (CLASSIC's in classicTick.) Not in the menus
+    if (!a.buzzClassic && L >= 0 && L < a.game.np && !a.viewing && !a.spectating && !a.menuOpen && !a.builderOpen && !a.tuneOpen) {
         const Ball& b = a.game.pl[L].ball;
         if (b.state == BallState::Held && b.heldHand >= 0 && b.heldHand < 2) {
             const float sp = length(a.game.recentHandVel(L, b.heldHand, a.game.holdLocal(b.heldHand), a.game.now));
-            const float amp = clampf((sp - 1.f) / 6.f, 0.f, 0.6f);
-            if (amp > 0.04f) haptic(a, b.heldHand, amp, 0.025f, true);
+            haptic(a, b.heldHand, buzzfeel::holdAmp(a.buzzBySize ? buzzfeel::kBySize : buzzfeel::kStandard, sp, ballHeft(a, L),
+                                                    (a.game.tun.ballFeel & BALL_WEIGHT) != 0), 0.025f, true);
         }
     }
+}
+// THE TEE NUDGE and its knock (buzz_feel.h): a hand of yours, controller or bare, touching or hitting your ball on its
+// stand without the trigger: the drawn ball rocks a few cm and springs back; a controller gets a knock by the hand's speed.
+// Drawing and feel only: the game's ball stays where it is, nothing is sent, so only you see it rock
+static void teeNudgeTick(App& a, float dt) {
+    const int L = a.net.localIndex();
+    const bool live = L >= 0 && L < a.game.np && !a.viewing && !a.spectating && a.game.grabbable(a.game.pl[L].ball);
+    if (!live) { a.teeNudge = buzzfeel::Nudge{}; a.teeTouch[0] = a.teeTouch[1] = false; return; }
+    const Ball& b = a.game.pl[L].ball;
+    const float r = a.game.ballRadius(L);
+    for (int h = 0; h < 2; ++h) {
+        const HandInput& hi = a.game.pl[L].in.hand[h];
+        if (!hi.tracked) { a.teeTouch[h] = false; continue; }
+        const Vec3 palm = a.game.palmPoint(L, h), fist = a.game.fistPoint(L, h);
+        const bool palmNear = length(palm - b.pos) <= length(fist - b.pos);
+        const Vec3 at = palmNear ? palm : fist;
+        const float d = length(at - b.pos);
+        if (hi.trigger >= 0.5f) { a.teeTouch[h] = d < r + buzzfeel::kHandRadius; continue; }   // (taking it: no knock)
+        if (!buzzfeel::touchStarts(a.teeTouch[h], d, r)) continue;
+        const Vec3 lp = palmNear ? a.game.holdLocal(h) : a.game.tun.fistReachOffset;
+        const Vec3 v = a.game.recentHandVel(L, h, lp, a.game.now);
+        buzzfeel::kick(a.teeNudge, v, b.pos - at);
+        const buzzfeel::Pulse k = buzzfeel::knockPulse(length(v));
+        haptic(a, h, k.amp, k.sec);
+    }
+    buzzfeel::step(a.teeNudge, dt);
 }
 
 // a hit, and how the ball got there: each ball's bounces since it was last thrown or touched (the bounces themselves
@@ -10272,18 +10833,34 @@ static void handleEvents(App& a) {
         switch (e.type) {
         // haptics: strong and long enough to feel through the Touch controllers' motors
         // (BUZZ BY BALL SIZE, 0.3.30: a grab, a catch, a throw and a block by the ball's weight; e.player the one in hand)
-        case EventType::Grab: if (mine && e.hand >= 0) ballBuzz(a, e.player, e.hand, 0.85f, 0.12f, true); break;
-        case EventType::Caught: if (mine && e.hand >= 0) ballBuzz(a, e.player, e.hand, 1.0f, 0.18f, true); break;
-        case EventType::ShieldBlock: if (mine && e.hand >= 0) haptic(a, e.hand, 1.0f, 0.28f); break;
-        case EventType::ShieldBreak: if (mine && e.hand >= 0) haptic(a, e.hand, 1.0f, 0.35f); break;
+        case EventType::Grab: case EventType::Caught:   // (BUZZ: CLASSIC: the catcher's pulse either way, then 0.3 s quiet)
+            if (e.type == EventType::Caught && e.player >= 0 && e.player < kMaxPlayers) {   // (GAUNTLET FX: CLASSIC's glide, anyone's)
+                a.glideAt[e.player] = nowSeconds();
+                a.glideFrom[e.player] = e.pos;
+            }
+            if (mine && e.hand >= 0 && a.buzzClassic) classicPulse(a, e.hand, 0, 1.f, 0.3f);
+            else if (mine && e.hand >= 0) ballBuzz(a, e.player, e.hand, e.type == EventType::Caught ? 1.0f : 0.85f, e.type == EventType::Caught ? 0.18f : 0.12f, true);
+            break;
+        case EventType::ShieldBlock:   // (BUZZ: CLASSIC: by the ball's speed into the shield, e.value from 0.3.32; an older host's 0: medium)
+            if (mine && e.hand >= 0 && a.buzzClassic) classicShield(a, e.hand, e.value > 0.f ? e.value : 9.4f);
+            else if (mine && e.hand >= 0) haptic(a, e.hand, 1.0f, 0.28f);
+            break;
+        case EventType::ShieldBreak: if (mine && e.hand >= 0 && !a.buzzClassic) haptic(a, e.hand, 1.0f, 0.35f); break;
         case EventType::KnuckleBlock: {   // THE PUNCH LANDS: a short hard knock in that hand (was 0.2 s), a flash, a squash
             const float power = clampf((e.value - 6.f) / 10.f, 0.2f, 1.f);
-            if (mine && e.hand >= 0) haptic(a, e.hand, 1.0f, 0.05f + 0.05f * power);
+            if (mine && e.hand >= 0 && a.buzzClassic) classicPulse(a, e.hand, 2, 0.3f + 0.7f * power, 1.f);   // (the medium pulse)
+            else if (mine && e.hand >= 0) haptic(a, e.hand, 1.0f, 0.05f + 0.05f * power);
             addPunchFx(a, e, power);
             break;
         }
         case EventType::Throw:
-            if (mine && e.hand >= 0 && e.hand < 2) { ballBuzz(a, e.player, e.hand, 0.6f, 0.08f, false); a.settleAt[e.hand] = 0; }
+            if (mine && e.hand >= 0 && e.hand < 2) {   // (every BUZZ choice, near full strength: the owner, 2026-12-17)
+                const buzzfeel::Pulse t = buzzfeel::throwPulse(a.buzzClassic ? buzzfeel::kClassic : a.buzzBySize ? buzzfeel::kBySize : buzzfeel::kStandard,
+                                                               a.buzzBySize ? ballHeft(a, e.player) : 0.f);
+                if (a.buzzClassic) a.clipK[e.hand] = nullptr;   // (a catch's pulse still playing gives way)
+                haptic(a, e.hand, t.amp, t.sec);
+                a.settleAt[e.hand] = 0;
+            }
             if (a.game.aimOffWallsMs > 0.f) {   // (AIM OFF WALLS, 0.3.27: what its search took)
                 LOGI("aim off walls: %.2f ms", a.game.aimOffWallsMs);
                 a.game.aimOffWallsMs = 0.f;
@@ -10410,6 +10987,7 @@ static const char* sideName(const App& a, int p);
 static std::string playerLabel(const App& a, int p) {
     if (p < 0 || p >= kMaxPlayers) return "OPEN";
     if (a.rpPass) return a.rpLabels[p];   // (a replay's picture: its own players' names, never the room's now)
+    if (p < 2 && !a.shotNames[p].empty()) return a.shotNames[p];   // (pictures: --names)
     if (p < a.game.np && a.game.pl[p].isBot && (p == 1 || a.game.np == 4)) return "BOT";
     const RoomInfo& rm = a.watchIp != 0 ? a.watchRoom : a.net.room();
     if (const char* n = rm.nameOf(rm.slot[p])) return n;
@@ -10570,6 +11148,12 @@ static void updateCrowd(App& a, float dt) {
                    (g.tun.knuckleGuards() ? 16 : 0) | (g.tun.advanced && g.tun.advancedRoundTime > 0 ? 32 : 0);
         li.clock = g.roundClock;
         li.st[0] = a.liveStats[0]; li.st[1] = a.liveStats[1];
+        // THE RULES (0.3.32, the Discord channel of live arenas): the room, ROUNDS' rounds to win, the match's (TIMED MATCH)
+        // or a round's time, THE EFFORT CARD's level
+        li.room = (uint8_t)roomOf(g.tun);
+        li.roundsToWin = (uint8_t)(g.tun.advanced ? g.tun.roundsToWinNow() : 0);
+        li.timeSecs = (uint16_t)std::max(0.f, std::min(65535.f, g.tun.advanced ? g.tun.advancedRoundTime : g.tun.basicMatchTime));
+        li.effort = (uint8_t)(1 + std::max(0, std::min(3, g.tun.effortNow())));
         if (g.np == 4) {   // FOUR CORNERS and FIREBALL BLITZ: all four players, for The Crowd's page (0.3.23)
             li.np = 4;
             li.room = (uint8_t)(g.tun.experimental ? 1 + g.tun.expRoom : 0);   // (kRoomTitle: 2 FOUR CORNERS, 3 FIREBALL BLITZ)
@@ -10866,6 +11450,7 @@ static void preSwing(App& a, int key, const PlayerInput& in, float deg, float tu
 // KILT) and sized its arms from the bot's moves, not yours (the owner, 2026-11-17: on the balcony the mirror breaks,
 // the skirt doesn't swish)
 constexpr int kMirrorRig = 0x200000;
+constexpr int kOwnHandsRig = 0x800000;   // (your own hands through your eyes: their arm, no body drawn)
 constexpr int kFloorRig = 0x300000;   // (+ the player: their reflection in the floor, FLOOR REFLECTIONS)
 // (+ 8 x the room (its host, as the hub's list tells its rooms apart) + the player: the hub's miniature rooms, each its
 // own; they had shared one per place, and with AT REST one room's hands as last seen would have been another's)
@@ -10916,8 +11501,41 @@ static float blinkAt(int key, double t) {
 static bool bodyPart(const char* m) {
     return !std::strncmp(m, "av_bottom_", 10) || !std::strncmp(m, "av_sbottom_", 11);
 }
+// YOUR FOREARMS IN YOUR CUFFS (foreOnly >= 0, your own hands through your eyes): only the forearms of the hands in
+// that mask (1 left, 2 right), one draw each, in the same parts (the skin, the top's sleeve or bracer), colours and
+// detail as the whole body; every other bone drawn to nothing at the elbow, and the forearm ending g_ownForearm from
+// its end at the wrist (DrawParams::armCut): its last kOwnForearmTaper drawn in to its line, rounded and darkened like a
+// sleeve's inside (the owner's builder pose: a flat cut end showed as a skin-coloured disc). None nearer your eyes than
+// kOwnForearmClear. Mask 0: the arms worked out (for the cuffs), nothing drawn
+static float g_ownForearm = 0.14f;   // (m: from the forearm's end toward the elbow; --forearm M for pictures)
+static int g_ownForeDrawn = 0;   // (the hands whose forearm the last foreOnly call drew: 1 left, 2 right; CLASSIC's cuff's tail)
+static constexpr float kOwnForearmClear = 0.12f;   // (m: none of it nearer your eyes; 0.20 until ARM GAP)
+static constexpr float kOwnForearmShortest = 0.07f;   // (m: shorter than this, none: the taper alone would show)
+static constexpr float kOwnForearmTaper = 0.05f;   // (m: its last 5 cm drawn in to a rounded, darkened end)
+static float solidEnd(const Model& m) {   // (CODE RAIN: where a part's surface ends, under it only glow; 1e9: none)
+    float y = 1e9f;
+    for (size_t i = 0; i < m.sections.size() && i < m.secMin.size(); ++i)
+        if (m.mats[m.sections[i].material].shader != SH_ADDITIVE) y = std::min(y, m.secMin[i].y);
+    return y;
+}
+static Vec3 rainXf(const Mat4& m, float w, const Vec3& v) {   // (CODE RAIN: a point (w 1) or a direction (w 0) through m)
+    return {m.m[0] * v.x + m.m[4] * v.y + m.m[8] * v.z + m.m[12] * w, m.m[1] * v.x + m.m[5] * v.y + m.m[9] * v.z + m.m[13] * w,
+            m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z + m.m[14] * w};
+}
+// CLASSIC's cuff: how wide this avatar's is drawn against the model (tools/blender/classic_gauntlet.py CUFF_BUILD)
+// (as wide as the build's arm, a man's a tenth more: the forearm is drawn in under it, whatever its mesh (CLASSIC's
+// CUFF, drawAvatarBody's armFit). Slimmer, the owner, 2026-12-17: it had been drawn a fifth wider than his arm and 15%
+// wider than hers, no narrower than the standard build's, so that no forearm came through)
+static float classicCuffWide(const AvatarDesc& d) { return avatar::buildOf(d.build).arm / 1.10f; }
+static constexpr float kClassicManCuff = 1.10f;
+static constexpr float kClassicWomanCuff = 1.f;
+// CLASSIC's CUFF as made (tools/blender/classic_gauntlet.py ARM_FRONT, ARM_R, BAND_T0, the tail's end), for the forearm
+// drawn in under it: the band's radius at its front and back, its front edge along the forearm from its end, how far
+// toward the elbow it goes, and how far inside it the arm is kept (m, before classicCuffWide)
+static constexpr float kClassicBandFront = 0.0340f, kClassicBandBack = 0.0360f, kClassicBandT0 = -0.0120f;
+static constexpr float kClassicCuffLen = 0.047f, kClassicArmInside = 0.002f;
 static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, const Mat4& pre, bool preMirror, bool lod,
-                           float flash, int swingKey = -1, const Game* court = nullptr) {
+                           float flash, int swingKey = -1, const Game* court = nullptr, int foreOnly = -1) {
     avatar::RigState& rs = a.rigStates[swingKey >= 0 ? swingKey : team];   // (THE REACH: its own, once a frame)
     if (a.shotArmScale > 0) rs.armScale = a.shotArmScale;   // (pictures: sized before the posture is worked out)
     const double now = nowSeconds();
@@ -10927,6 +11545,56 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
     if (a.shotArmScale > 0) rs.armScale = a.shotArmScale;
     avatar::Rig rig = avatar::solveRig(in, in.avatar, &rs);
     avatar::noteArms(rs, rig, in);   // (THE WRIST BENDS: each arm as drawn, for its hand's cuff)
+    // CLASSIC's CUFF (the owner, 2026-12-17: "Slimmer"): each forearm's last few centimetres drawn in under the cuff, so
+    // the cuff can be as slim as the arm and none of it comes through, whatever the build's mesh or the wrist's bend
+    float armFit[24] = {};
+    bool armFitOn = false;
+    if (avatar::gauntletOf(in.avatar) == gauntletfx::kClassicGauntlet) {
+        const float wide = classicCuffWide(in.avatar) * (avatar::bodyType(in.avatar) == 0 ? kClassicManCuff : kClassicWomanCuff);
+        for (int k = 0; k < 2; ++k) {
+            const avatar::Bone& f = rig.fore[k];
+            const Vec3 d = f.a - f.b;   // (wrist -> elbow)
+            const float len = length(d);
+            if (!rig.arm[k] || len < 1e-4f) continue;
+            const Vec3 u = d / len;
+            float* F = armFit + 12 * k;
+            F[0] = f.b.x; F[1] = f.b.y; F[2] = f.b.z; F[3] = (kClassicBandFront - kClassicArmInside) * wide;
+            F[4] = u.x; F[5] = u.y; F[6] = u.z; F[7] = kClassicCuffLen;
+            F[8] = float(k ? avatar::BONE_FORE_R : avatar::BONE_FORE_L);
+            F[9] = kClassicBandT0;
+            F[10] = (kClassicBandBack - kClassicArmInside) * wide;
+            armFitOn = true;
+        }
+    }
+    Mat4 foreBones[2][avatar::BONE_COUNT];   // (YOUR FOREARMS IN YOUR CUFFS: each hand's, and where it ends)
+    float foreCut[2][8];
+    if (foreOnly >= 0) {
+        auto none = [](const Vec3& at) { return Mat4::fromPose({Quat{}, at}, {0, 0, 0}); };   // (to a point: not drawn)
+        for (int k = 0; k < 2; ++k) {
+            const avatar::Bone& f = rig.fore[k];
+            const Vec3 d = f.a - f.b;   // (wrist -> elbow)
+            const float len = length(d);
+            const Vec3 u = len > 1e-4f ? d / len : Vec3{0, 0, 1};
+            const Vec3 w = f.b, elbow = f.a;   // (where the mirror's ends: the cuff turns about it, THE WRIST BENDS)
+            // (ARM GAP, the owner on MOJO, 2026-12-14 night: "no forearm" in her own cuffs: a hand held up near the face
+            // brought the forearm's far end within kOwnForearmClear of the eyes, and the whole forearm was left out. Now
+            // it is drawn shorter instead, ending where it would come that near; left out only when too short to show)
+            float L = std::min(g_ownForearm, len);
+            const Vec3 we = w - a.viewHead.p;   // (|we + u t|^2 = clear^2: the first t past the wrist that near)
+            const float bq = dot(we, u), cq = dot(we, we) - kOwnForearmClear * kOwnForearmClear, disc = bq * bq - cq;
+            if (cq <= 0.f) L = 0.f;   // (the wrist itself that near)
+            else if (disc > 0.f && -bq - std::sqrt(disc) > 0.f) L = std::min(L, -bq - std::sqrt(disc));
+            if (!rig.arm[k] || len < 1e-4f || L < kOwnForearmShortest) foreOnly &= ~(1 << k);
+            for (int b = 0; b < avatar::BONE_COUNT; ++b) foreBones[k][b] = none(elbow);   // (the elbow's end closes)
+            const int fb = k ? avatar::BONE_FORE_R : avatar::BONE_FORE_L;
+            foreBones[k][fb] = rig.skin[fb];
+            const Vec3 end = w + u * L;
+            foreCut[k][0] = u.x; foreCut[k][1] = u.y; foreCut[k][2] = u.z; foreCut[k][3] = dot(u, end);
+            foreCut[k][4] = end.x; foreCut[k][5] = end.y; foreCut[k][6] = end.z; foreCut[k][7] = kOwnForearmTaper;
+        }
+        g_ownForeDrawn = foreOnly;
+        if (!foreOnly) return;
+    }
     SwingBody hairBody;   // (THE BODY: hanging hair kept out of the shoulders and back)
     hairBody.m = rig.skin[avatar::BONE_TORSO];
     hairBody.inv = avatar::affineInverse(hairBody.m);
@@ -10942,7 +11610,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
     int nationDecals = 0;
     Mat4 nationBox[2];
     GLuint nationTex = 0;
-    if (!lod && avatar::nationOf(in.avatar)) {
+    if (!lod && foreOnly < 0 && avatar::nationOf(in.avatar)) {
         const bool fem = avatar::bodyType(in.avatar) == 1;
         const int suit = avatar::uniform(in.avatar).suit;   // (the jersey; with COUNTRY KIT = MY OUTFIT, your own suit)
         auto box = [](const Pose& at, float w, float h, float depth) {   // bind space -> the unit box at `at`
@@ -11047,7 +11715,52 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
                   P.m[2] * in.head.p.x + P.m[6] * in.head.p.y + P.m[10] * in.head.p.z + P.m[14]};
     const bool farAway = lod || (!preMirror && length(hw - a.viewHead.p) > kFarAway);
     const float blink = a.shotBlink >= 0.f ? a.shotBlink : a.shotEyesOpen ? 0.f : blinkAt(swingKey >= 0 ? swingKey : team, now);
+    // CODE RAIN (code_rain.h): where the body ends (the lowest of the legs' parts, bind space), the parts that reach down
+    // to it (the legs, pteruges, a cloak's hem: each its own fade as dust), the dust's ring under them, and
+    // how much of it at this distance from the eye (the hips' bone: what the legs hang from)
+    const Mat4 hips = pre * (rig.bent ? rig.pelvis : rig.skin[avatar::BONE_TORSO]);
+    float rainS = 0.f, legEnd = 1e9f, rainT = 0.f, disS = 0.f;   // (disS: the dissolve, at every distance; rainS: the cubes, up close)
+    RainRing rings[4];
+    int nRings = 0;
+    if (foreOnly < 0 && coderain::active(a.codeRain, a.gfxGuard, a.avLightStep) && a.profSkip != PROF_CODERAIN) {
+        for (const avatar::PartDraw& p : list)
+            if (bodyPart(p.model)) {
+                auto it = a.avModels.find(p.model);
+                if (it != a.avModels.end()) legEnd = std::min(legEnd, solidEnd(it->second));
+            }
+        if (legEnd < 1e8f) {
+            for (const avatar::PartDraw& p : list) {
+                if (!(p.flags & avatar::PART_SKINNED) || (p.flags & avatar::PART_HAIR)) continue;
+                auto it = a.avModels.find(p.model);
+                if (!bodyPart(p.model)) continue;   // (the legs' and the lower outfit's only: never a cloak's hem, the owner 2026-12-15)
+                if (it == a.avModels.end() || solidEnd(it->second) > legEnd + 0.10f) continue;
+                const Model& md = it->second;
+                // (each leg's own ring, a hem's own: on the hips' bone, as the legs are; the columns just inside the
+                // surface, falling straight down however the hips lean)
+                for (int k = 0; k < md.rainRings && nRings < 4; ++k) {
+                    const RainShape& sh = md.rainRing[k];
+                    RainRing& g = rings[nRings];
+                    g.top = rainXf(hips, 1.f, {sh.cx, sh.y + 0.005f, sh.cz});
+                    Vec3 ax = rainXf(hips, 0.f, {1, 0, 0}), az = rainXf(hips, 0.f, {0, 0, 1});
+                    const float sx = length(ax), sz = length(az);
+                    ax.y = 0; az.y = 0;
+                    if (length(ax) < 1e-4f || length(az) < 1e-4f) continue;
+                    g.ax = normalize(ax); g.az = normalize(az);
+                    g.rx = sh.rx * 0.92f * sx; g.rz = sh.rz * 0.92f * sz;
+                    g.mask = sh.mask;
+                    ++nRings;
+                }
+            }
+            const Vec3 c = rainXf(hips, 1.f, {0, legEnd, 0});
+            rainS = coderain::fade(length(c - a.gfx.eyePos()));
+            disS = 1.f;   // (the owner, 2026-12-15: the opponents across the court still had the old glowing ends)
+            rainT = a.shotRainT >= 0.f ? a.shotRainT : (float)std::fmod(now - a.startTime, 3600.0);
+        }
+    }
+    const float rainSeed = float((swingKey >= 0 ? swingKey : team) % 997);
     for (const avatar::PartDraw& p : list) {
+        if (foreOnly >= 0 && (!(p.flags & avatar::PART_SKINNED) || (p.flags & avatar::PART_HAIR) || bodyPart(p.model)))
+            continue;   // (YOUR FOREARMS IN YOUR CUFFS: the arms' parts only)
         auto it = a.avModels.find(p.model);
         if (it == a.avModels.end()) {   // a face's own part missing (e.g. a face shield not fitted yet): the base head's
             std::string base = p.model;
@@ -11057,7 +11770,16 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
         }
         DrawParams dp;
         float swing4[4] = {0, 0, 0, 0};
+        float rain8[8];
         applyLook(dp, L);
+        if (armFitOn) dp.armFit = armFit;   // (CLASSIC's CUFF: the forearms drawn in under it)
+        const float partEnd = disS > 0.f ? solidEnd(it->second) : 1e9f;
+        if (disS > 0.f && bodyPart(p.model) && (p.flags & avatar::PART_SKINNED) && !(p.flags & avatar::PART_HAIR) && partEnd <= legEnd + 0.10f) {
+            rain8[0] = partEnd; rain8[1] = 0.f; rain8[2] = rainT; rain8[3] = disS;
+            for (int k = 0; k < 3; ++k) rain8[4 + k] = L.ch[avatar::CH_GLOW][k];
+            rain8[7] = rainSeed * 13.f;
+            dp.rain = rain8;
+        }
         dp.distant = farAway || (a.figureFar && bodyPart(p.model)) || a.profSkip == PROF_PLAYERSFAR;   // (the mirror's and the title's: the lower body only)
         dp.blink = blink;
         if (p.flags & avatar::PART_SKINNED) {   // BUILD 4 and 5 (0.3.27): the body's own shape, every outfit moved by its grid
@@ -11073,6 +11795,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
             for (int k = 0; k < 3; ++k) dp.emissiveAdd[k] += L.ch[avatar::CH_GLOW][k] * 0.35f;
         if (p.flags & avatar::PART_SKINNED) {
             dp.bones = rig.skin;
+            dp.skinBothSides = !dp.distant && !std::strncmp(p.model, "av_top_", 7);   // (ARM GAP: the bent elbow's skin)
             if (p.flags & avatar::PART_CHEST_MOTION) dp.chestMotion = rs.chest.offset;
             if (p.flags & avatar::PART_BEARD_MOTION) dp.beardMotion = length2(g_shotBeard) > 0.f ? g_shotBeard : rs.beard.out;
             if (rig.bent) dp.pelvis = &rig.pelvis;   // (THE REACH: the waist)
@@ -11089,6 +11812,11 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
                 dp.swishFlow[0] = s.flow;   // (the cloak's ripple; a picture: a still one, mid-wave)
                 dp.swishFlow[1] = a.shotSwishOn ? (s.kind == 4 ? 0.025f : 0.f) : avatar::flowAmount(s);
                 dp.swishShape = &sw->second;
+            }
+            if (foreOnly >= 0) {   // (YOUR FOREARMS IN YOUR CUFFS; no twist: it turns the arm about the elbow and the
+                dp.pelvis = nullptr;      // shoulder, the bones drawn to nothing there with it, and near the wrist it is none)
+                dp.twist = nullptr;
+                dp.chestMotion = {0, 0, 0};
             }
         }
         // (the jersey or your own top, and its pulses: under the prints they give way to them)
@@ -11163,8 +11891,20 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
                 dp.tuckC[0] -= off.x; dp.tuckC[1] -= off.y; dp.tuckC[2] -= off.z;   // (the tuck map is in head space)
             }
         }
+        if (foreOnly >= 0) {   // (YOUR FOREARMS IN YOUR CUFFS: one draw for each)
+            for (int k = 0; k < 2; ++k)
+                if (foreOnly & (1 << k)) {
+                    dp.bones = foreBones[k];
+                    dp.armCut = foreCut[k];
+                    a.gfx.draw(it->second, model, dp, pass);
+                }
+            continue;
+        }
         a.gfx.draw(it->second, model, dp, pass);
     }
+    // CODE RAIN's dust under the legs: the blended pass, not in the floor's reflection (its fade is the main program's)
+    if (rainS > 0.f && pass == 1 && nRings && a.gfx.reflFadeAll[0] <= 0.f)
+        a.gfx.drawCodeRain(nRings, rings, coderain::kDustFall * length(rainXf(hips, 0.f, {0, 1, 0})), L.ch[avatar::CH_GLOW], rainS, rainT, rainSeed * 13.f);
 }
 
 // reflection through the plane at P with unit normal n
@@ -11575,7 +12315,7 @@ static void updateBuilder(App& a, PlayerInput& in) {
             a.builderHitValid = true;
             a.builderHover = builderHitTest(a, panel, lp.x, lp.y);
         }
-        if (trig && !a.prevBuilderTrig && a.builderHover >= 0) {
+        if (trig && !a.prevBuilderTrig && a.builderHover >= 0 && a.toy.held != a.pointerHand) {   // (not the hand holding THE FUSHIGI BALL)
             builderActivate(a, a.builderHover);
             haptic(a, a.pointerHand, 0.35f, 0.025f);
         }
@@ -11587,10 +12327,10 @@ static void updateBuilder(App& a, PlayerInput& in) {
 // the player's GAUNTLET style (the classic controller-in-glove when the style is missing)
 static const Model& gauntletOf(const App& a, const AvatarDesc& d) {
     const int k = avatar::gauntletOf(d);
-    return k < 3 && a.gauntlets[k].valid() ? a.gauntlets[k] : a.lancer;   // (4-6: hand and cuff only, else the lancer)
+    return k < 3 && a.gauntlets[k].valid() ? a.gauntlets[k] : a.lancer;   // (4-7: hand and cuff only, else the lancer)
 }
 
-// GRAPPLER, ARC CLAW, REGALIA: the trigger opens the fingers, each about its hinge (in the grip frame the fist is
+// GRAPPLER, ARC CLAW, REGALIA, CLASSIC: the trigger opens the fingers, each about its hinge (in the grip frame the fist is
 // drawn in: fist = gm * fistPose), and while it is pulled a plasma tether in the glow colour runs from the emitter in
 // the front of the fist to where a ball is held, in the palm (Game::holdLocal), a flare at each end. (Until 0.3.23 it
 // ran to the old launch point 25 cm ahead of the hand, where the ball sat before 0.3.22's palm: the owner, 2026-11-21,
@@ -11630,14 +12370,16 @@ static void drawGrappleTether(App& a, const Mat4& gm, const Vec3& E, const DrawP
 static void drawGrapple(App& a, int k, const Mat4& gm, const Mat4& fist, const DrawParams& dp, int pass, float trigger,
                         bool left, bool tether) {
     const App::GrappleRig& G = a.grapple[k];
-    const float t = grappleOpen(trigger);
+    const float t = k == gauntletfx::kClassicGauntlet ? 0.f : grappleOpen(trigger);   // (CLASSIC: its fingers stay closed)
     for (int f = 0; f < 5; ++f) {
         if (!a.gauntletFinger[k][f].valid()) continue;
         const Quat q = nlerp(Quat{}, fromTo(G.rest[f], G.open[f]), t);
         const Mat4 H = Mat4::fromPose({q, G.piv[f] - q.rotate(G.piv[f])});
         a.gfx.draw(a.gauntletFinger[k][f], fist * H * g_lancerLocal, dp, pass);
     }
-    if (tether) drawGrappleTether(a, gm, avatar::fistPose().transform(G.emit), dp, pass, trigger, left);
+    // (CLASSIC: no tether: its prongs hold the ball out in front, so a tether to the palm drew a second, empty glowing
+    // ball under the hand, through the fingers, whenever its trigger was held: a bare hand closed; the grader, 2026-12-17)
+    if (tether && k != gauntletfx::kClassicGauntlet) drawGrappleTether(a, gm, avatar::fistPose().transform(G.emit), dp, pass, trigger, left);
 }
 
 // the lancer's sections that are its controller and its fist (tools/blender/make_props.py lancer(); a model's sections are
@@ -11964,15 +12706,251 @@ static Mat4 manGripOf(bool man) {
     const Pose fp = avatar::fistPose(), fpInv{fp.q.conj(), fp.q.conj().rotate(-fp.p)};
     return Mat4::fromPose(fp) * manFist() * Mat4::fromPose(fpInv);
 }
+// CLASSIC (GAUNTLET 7): its three ray nozzles round the controller, each's glowing face in the middle metacarpal's frame
+// (joint 11; the right hand's, the left's x mirrored): tools/blender/make_props.py CLASSIC_LIVE_EMIT (classic_gauntlet.py
+// LIVE_EMIT, NOZZLE_OUT, NOZZLE_RING), the middle of the recess's floor in the plate over the hand's side (between the
+// index knuckle and the thumb), the way it faces and its up there; the nozzles NOZZLE_RING * LIVE_K (3.57 mm) round its
+// middle, NOZZLE_OUT * LIVE_K (0.765 mm) above the floor, one up, two below
+using gauntletfx::kClassicGauntlet;
+static Vec3 classicLiveNozzle(int i) {
+    static const Vec3 kBase{-0.0459f, 0.0009f, -0.0507f}, kAxis{-0.9671f, -0.0196f, -0.2537f}, kUp{-0.2517f, 0.2204f, 0.9424f};
+    const Vec3 ax = normalize(kAxis), up = normalize(kUp - ax * dot(ax, kUp)), side = cross(ax, up);
+    const float ang = kPi * 0.5f + float(i) * kPi * 2.f / 3.f;
+    return kBase + ax * 0.000765f + (side * std::cos(ang) + up * std::sin(ang)) * 0.00357f;
+}
+// CLASSIC's cuff is made round the forearm's own line from its end, closed at both ends, for the widest arm
+// (tools/blender/classic_gauntlet.py CUFF_BUILD): the forearm comes into a gauntlet along the straight wrist's line
+// (avatar.h kStraightWrist), and is as thick as the avatar's build makes it (avatar::buildOf: 0.92 to 1.10; a man's a
+// tenth more). classicCuffWide: how wide this avatar's is drawn against the model. classicCuffFit: that, across
+// `line` through `end`, in whatever frame the two are given in
+static Mat4 classicCuffFit(const Vec3& end, const Vec3& line, float wide) {
+    const Vec3 n = normalize(line);
+    const float k = wide - 1.f, v[3] = {n.x, n.y, n.z}, e[3] = {end.x, end.y, end.z};
+    Mat4 m = Mat4::identity();   // (1 + k (1 - n n^T), about end)
+    for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r) m.m[c * 4 + r] = (r == c ? 1.f + k : 0.f) - k * v[r] * v[c];
+    for (int r = 0; r < 3; ++r) m.m[12 + r] = e[r] - (m.m[r] * e[0] + m.m[4 + r] * e[1] + m.m[8 + r] * e[2]);
+    return m;
+}
+// a plate gauntlet's cuff in the hand's frame gm: as cuffPose has it (a man's larger with his fist), CLASSIC's where
+// the rig ends every plate gauntlet's forearm (avatar.cpp frameOf: RigTuning forearmEnd, carried by cuffPose), on the
+// straight wrist's line: the model is made about the forearm's end in gm's axes (classic_gauntlet.py FIST_WRIST), so it
+// sits on the forearm and THE WRIST BENDS turns it with the forearm, about the same point, as the bell cuffs are turned
+static Mat4 plateCuffAt(int k, bool man, float wide) {
+    if (k != kClassicGauntlet) return manGripOf(man) * Mat4::fromPose(avatar::cuffPose(false));
+    const Vec3 end = avatar::cuffPose(false).transform(avatar::rigTuning().forearmEnd);
+    return Mat4::fromPose({Quat{}, end}) * classicCuffFit({0, 0, 0}, avatar::kStraightWrist, man ? wide * kClassicManCuff : wide * kClassicWomanCuff);
+}
+// CLASSIC's GRIPPER PRONGS (the owner, 2026-12-16: "yes i wanted classic to have those, we are trying to make it our
+// own version of the ... hand and grip look"; then, on her reference's layout: the prongs from the FRONT of the glove,
+// round the knuckle guard; and "In front, between prongs"; classic_gauntlet.py jaws): three hinged prongs on a collar
+// along the knuckle ridge's front (the index finger's side, the little finger's, the middle), each turned about a hinge
+// of its own (the .hinge's jaw lines, in the fist's frame). At rest they close forward over the empty cradle (kClassicRest);
+// the trigger opens them (grappleOpen, the fingers' curve; a bare hand opened: as far as it is open) a little past
+// where they clamp a ball; holding one they clamp it: each turned to where its inner face (its jawpt points) meets the
+// ball's surface as drawn, never into it. The ball is drawn between them, in front of the knuckles (CLASSIC'S CRADLE:
+// the .hinge's cradle line; the ball draw below); drawing only: the trigger, the grip and the held ball are every
+// player's already (replays too). ClassicHeld: that ball in the grip's frame (the right hand's: the left's x mirrored,
+// as gm is), its radius as drawn (0: no ball held in this hand), how far the prongs have closed on it (the catch's
+// glide into the cradle, GAUNTLET FX: they close as it arrives), and whose hand it is (the cradle's place recorded)
+struct ClassicHeld { Vec3 at{0, 0, 0}; float r = 0.f, shut = 1.f; int p = -1, h = 0; };
+// HOW FAR AHEAD (the owner, 2026-12-17, her labelled reference: the held ball ahead of the hand between the prongs, "a
+// rough guide", hers to tune in the headset): the cradle (the held ball, the three prongs and their ring) is drawn this
+// many metres further out along its axis than classic_gauntlet.py made it (CRADLE_AT, HUB_BACK: the ball's back 4.6 cm
+// ahead of the knuckles there). This one number moves all of it; drawing only
+static constexpr float kClassicCradleAhead = 0.05f;
+// CLASSIC's SHIELD (the owner, 2026-12-17, her circled reference; she chose the plate with the ring): the shared pane
+// as every gauntlet's, and on it a glowing ring this many metres across, centred square off the shield's mount on the
+// back of the glove (tools/blender/classic_gauntlet.py _mount: its top's middle, in the fist's frame, the game's axes).
+// Drawing only: the shield blocks where everyone's does
+static constexpr float kClassicShieldRing = 0.18f;
+static constexpr Vec3 kClassicMountFist{0.0473f, 0.0073f, 0.0166f};
+// CLASSIC's CATCHER OUT ON THE TRIGGER (the owner, 2026-12-17, her first headset look: "the prongs are always visible,
+// they shouldn't be visible till you pull the trigger"): at rest none of it shows; as the trigger comes in, the ring
+// and its three prongs unfurl out of the knuckle guard (grown about the knuckles' middle, kClassicDeployFrom ahead of
+// it, to where they are made), the prongs opening as they come; let go, they fold back in. Holding a ball they're out.
+// Drawing only. kClassicDeploy: how far into the trigger's curve (grappleOpen) they're all the way out
+static constexpr float kClassicDeploy = 0.35f, kClassicDeployFrom = 0.012f;
+static constexpr float PRONG_FREE_M = 0.010f;   // (classic_gauntlet.py PRONG_FREE: each prong's mesh begins this far out from its hinge)
+// ... and out, the whole set (ring, prongs, a held ball's place in them) this much larger than it's made, about where it
+// comes from (the owner, 2026-12-17: "the prong set is smaller in circumference scale than would look less jarring";
+// of x1.0, x1.3 and x1.6 she chose x1.3). Drawing only: the ball and its catch are the same size
+static constexpr float kClassicJawScale = 1.3f;
+static constexpr float kJawTightest = 40.f * kPi / 180.f;   // (a jaw turned in past its rest onto a small ball, at most)
+// how far jaw k is turned (radians, from its rest; + out) to meet a ball at `ball` (the fist's frame) of radius r
+static float classicJawTurn(const App::GrappleRig& G, int k, const Vec3& ball, float r) {
+    const Vec3 ax = normalize(cross(G.jawRest[k], G.jawOpen[k]));
+    const float most = std::acos(clampf(dot(G.jawRest[k], G.jawOpen[k]), -1.f, 1.f));
+    auto clear = [&](float th) {   // (the inner face's nearest point to the ball's surface: < 0 into it)
+        const Quat q = Quat::axisAngle(ax, th);
+        float m = 1e9f;
+        for (int i = 0; i < G.jawPts[k]; ++i)
+            m = std::min(m, length(G.jawPiv[k] + q.rotate(G.jawPt[k][i] - G.jawPiv[k]) - ball));
+        return m - r - 0.0008f;   // (a hair off its surface)
+    };
+    float lo = -kJawTightest, hi = most;
+    if (clear(hi) < 0.f) return hi;   // (a ball too big for them: as open as they go)
+    if (clear(lo) >= 0.f) return lo;   // (... too small: as tight as they go)
+    for (int i = 0; i < 18; ++i) {
+        const float m = 0.5f * (lo + hi);
+        (clear(m) < 0.f ? lo : hi) = m;
+    }
+    return hi;
+}
+// CLASSIC's prongs stowed: each a panel on the fist's front, on a finger (the index finger, the little finger, and between
+// the middle and ring fingers), this much of its size, along the finger, its outer face out
+static constexpr float kClassicStowScale = 0.5f;
+static void classicStowed(const App::GrappleRig& G, int k, Vec3& at, Vec3& fwd, Vec3& up) {
+    const Vec3 knuckle = k == 0 ? G.piv[0] : k == 1 ? G.piv[3] : (G.piv[1] + G.piv[2]) * 0.5f;
+    const Vec3 back{1, 0, 0}, front{0, -0.5f, -0.8660254f};   // (the fist's: the back of the hand's way, its front's)
+    // (on the fist's front, the fingers' middle bones: hinge end up by the knuckle line, tip down toward the palm)
+    fwd = normalize(front * 0.15f - back);
+    up = normalize(front - fwd * dot(front, fwd));
+    at = knuckle + front * 0.026f + back * 0.006f - fwd * (PRONG_FREE_M * kClassicStowScale);
+}
+// the turn laying prong k (as made) on its finger: its hinge-to-tip along fwd, its outer face (away from the cradled
+// ball) toward up
+static Quat classicStowTurn(const App::GrappleRig& G, int k, const Vec3& fwd, const Vec3& up) {
+    const int n = std::max(1, G.jawPts[k]);
+    const Vec3 L = normalize(G.jawPt[k][n - 1] - G.jawPiv[k]);
+    const Vec3 mid = G.jawPt[k][n / 2], bc = G.cradleAt + G.cradleAx * 0.04f;
+    Vec3 N = mid - bc;
+    N = normalize(N - L * dot(N, L));
+    const Quat q1 = fromTo(L, fwd);
+    Vec3 n1 = q1.rotate(N);
+    n1 = normalize(n1 - fwd * dot(n1, fwd));
+    const Vec3 u1 = normalize(up - fwd * dot(up, fwd));
+    const float ang = std::atan2(dot(cross(n1, u1), fwd), dot(n1, u1));
+    return Quat::axisAngle(fwd, ang) * q1;
+}
+// the prongs on the fist's frame `local` (in gm's: drawn at gm * local), opened `open` (0..1), clamping `held`'s ball
+// when there is one; scale: the hand's size against the model's (A MAN'S HAND); rest: each prong's rest turned out this
+// far from where it is made (radians; - in)
+static void drawClassicJaws(App& a, const Mat4& gm, const Mat4& local, const DrawParams& dp, int pass, float open,
+                            const ClassicHeld& held, float scale = 1.f, const float* rest = nullptr, bool show = true,
+                            const Vec3* stow = nullptr) {   // (stow: 3 x {at, fwd, up}, in the fist's frame: classicStowed's)
+    const App::GrappleRig& G = a.grapple[kClassicGauntlet];
+    if (!show) {   // (BARE HANDS: no prong set, the owner 2026-12-17: "bare hands with the prong set makes no sense";
+        // the ball in the open hand as the game holds it. The shield's mount still noted, for its ring)
+        if (held.p >= 0 && held.p < kMaxPlayers) {
+            a.classicMountGm[held.p][held.h & 1] = mulPoint(local, kClassicMountFist);
+            a.classicMountSeen[held.p][held.h & 1] = nowSeconds();
+        }
+        return;
+    }
+    if (G.jaws != 7 || !a.classicJawMount.valid()) return;
+    const Mat4 ahead = G.cradle ? Mat4::fromPose({Quat{}, G.cradleAx * kClassicCradleAhead}) : Mat4::identity();
+    // (OUT ON THE TRIGGER: how far out, 0 none of it drawn .. 1 where it's made; grown about the knuckle guard's front)
+    float dep = held.r > 0.f ? 1.f : clampf(open / kClassicDeploy, 0.f, 1.f);
+    dep = dep * dep * (3.f - 2.f * dep);
+    const float big = kClassicJawScale;
+    dep *= big;
+    scale *= big;   // (the held ball's place and the prongs' clamp on it: in the set's own size)
+    const Vec3 from = (G.piv[0] + G.piv[3]) * 0.5f + (G.cradle ? G.cradleAx * kClassicDeployFrom : Vec3{0, 0, 0});
+    const Mat4 grow = Mat4::fromPose({Quat{}, from}, {dep, dep, dep}) * Mat4::fromPose({Quat{}, Vec3{0, 0, 0} - from});
+    const Mat4 base = gm * local * grow * ahead;   // (HOW FAR AHEAD: the ring, the prongs and the ball together)
+    (void)base;
+    // (NO RING: the owner, 2026-12-17: "I want the ring gone completely now, they should just be independent, they can be
+    // panels on the fingers until the trigger is pulled": each prong lies on a finger's back, small, till the trigger;
+    // then it flies out, growing, to its place round the cradle, as it was. u: how far out, 0 on the finger .. 1 out)
+    const float u = big > 0.f ? dep / big : 0.f;
+    Vec3 ball = held.r > 0.f ? mulPoint(avatar::affineInverse(local), held.at) : Vec3{0, 0, 0};
+    if (held.r > 0.f && G.cradle) {   // (CLASSIC'S CRADLE: the ball drawn between the prongs, its back where it's made)
+        ball = G.cradleAt + G.cradleAx * (held.r / scale);
+        if (held.p >= 0 && held.p < kMaxPlayers) {
+            a.cradleGm[held.p][held.h & 1] = mulPoint(local * grow * ahead, ball);
+            a.cradleSeen[held.p][held.h & 1] = nowSeconds();
+        }
+    }
+    if (held.p >= 0 && held.p < kMaxPlayers) {   // (CLASSIC's SHIELD: its mount as drawn, for its ring)
+        a.classicMountGm[held.p][held.h & 1] = mulPoint(local, kClassicMountFist);
+        a.classicMountSeen[held.p][held.h & 1] = nowSeconds();
+    }
+    const Vec3 aheadV = G.cradle ? G.cradleAx * kClassicCradleAhead : Vec3{0, 0, 0};
+    for (int k = 0; k < 3; ++k) {
+        if (!a.classicJaw[k].valid()) continue;
+        const Vec3 ax = normalize(cross(G.jawRest[k], G.jawOpen[k]));
+        const float r0 = rest ? rest[k] : 0.f, most = std::acos(clampf(dot(G.jawRest[k], G.jawOpen[k]), -1.f, 1.f));
+        float th = r0 + (std::max(most, r0) - r0) * clampf(open, 0.f, 1.f);
+        if (held.r > 0.f) th += (classicJawTurn(G, k, ball, held.r / scale) - th) * clampf(held.shut, 0.f, 1.f);
+        const Quat qOut = Quat::axisAngle(ax, th);
+        // out: about its hinge, the whole set `big`, ahead of the knuckles (as made: p -> from + big (qOut (p - piv) + piv + ahead - from))
+        const Vec3 cOut = from + (G.jawPiv[k] + aheadV - from) * big;
+        Quat q = qOut;
+        Vec3 c = cOut;
+        float sc = big;
+        if (u < 1.f) {
+            Vec3 at, fwd, up;
+            if (stow) at = stow[k * 3], fwd = stow[k * 3 + 1], up = stow[k * 3 + 2];
+            else classicStowed(G, k, at, fwd, up);
+            const Quat qIn = classicStowTurn(G, k, fwd, up);
+            const float e = u * u * (3.f - 2.f * u);
+            q = nlerp(qIn, qOut, e);
+            c = at + (cOut - at) * e + up * (std::sin(e * kPi) * 0.012f);   // (a little arc up off the finger)
+            sc = kClassicStowScale + (big - kClassicStowScale) * e;
+        }
+        const Mat4 M = Mat4::fromPose({q, c}, {sc, sc, sc}) * Mat4::fromPose({Quat{}, Vec3{0, 0, 0} - G.jawPiv[k]});
+        a.gfx.draw(a.classicJaw[k], gm * local * M * g_lancerLocal, dp, pass);
+        if (G.jawPts[k] > 0) a.classicTip[held.h & 1][k] = mulPoint(gm * local * M, G.jawPt[k][G.jawPts[k] - 1]);
+    }
+    if (G.cradle && u > 0.5f) {   // (the catch stream's: from the middle of the prong set, out its way)
+        const Mat4 W = gm * local;
+        a.classicCatchAt[held.h & 1] = mulPoint(W, from + (G.cradleAt + aheadV - from) * big);
+        a.classicCatchAx[held.h & 1] = normalize(mulPoint(W, G.cradleAx) - mulPoint(W, Vec3{0, 0, 0}));
+        a.classicCatchOk[held.h & 1] = true;
+    }
+}
+// a hand's back as a frame, from its index finger's knuckle, its little finger's and its wrist (round the controller,
+// the jaws made on the fist go where the fist's would be on that hand); the fist's wrist: the glove's middle at its
+// wrist end (classic_gauntlet.py _FistBack: r 0.020, f -0.058, u -0.0085), in the fist's frame
+static constexpr Vec3 kClassicFistWrist{0.020f, 0.02164f, 0.05448f};
+static const float kClassicRest[3] = {-35.f * kPi / 180.f, -35.f * kPi / 180.f, -35.f * kPi / 180.f};   // (drawClassicJaws: rest, turned in over the empty cradle: classic_gauntlet.py JAW_REST)
+static Mat4 classicBackOfHand(const Vec3& index, const Vec3& little, const Vec3& wrist) {
+    const Vec3 o = (index + little) * 0.5f, x = normalize(index - little), z = normalize(cross(x, wrist - o));
+    return Mat4::fromBasis(x, cross(z, x), z, o);
+}
+// how far open the jaws are: the trigger's curve (grappleOpen); a bare hand's as open as the hand (its trigger and grip
+// are both its grab: closed, they rest; open, they are out, ready)
+static float classicJawOpen(float trigger, float squeeze, bool bare) {
+    return bare ? 1.f - clampf(squeeze, 0.f, 1.f) : grappleOpen(trigger);
+}
+// player p's ball, if hand h (gripping at `grip`, g's world) holds it, as the jaws clamp it: where it is drawn in the hand
+// (BALL FEEL WEIGHT HEAVY: a little behind it), its radius as drawn (GLOW TRUE SIZE: its glow at the size it hits, 80%
+// of the glow as it was), and the catch's glide (glide: g is the match on the court; a replay's ball doesn't glide)
+static ClassicHeld classicHeldBall(const App& a, const Game& g, int p, int h, const Pose& grip, bool glide) {
+    ClassicHeld r;
+    r.h = h;   // (which hand, held or not: CLASSIC's catch stream's; p stays -1 till it's held)
+    const Ball& b = g.pl[p].ball;
+    if (b.state != BallState::Held || b.heldHand != h) return r;
+    r.p = p;
+    r.h = h;
+    const int feel = g.tun.ballFeel;
+    Vec3 at = g.holdLocal(h);
+    if (glide && (feel & BALL_WEIGHT) && a.heldVisOn[p] && !g.pl[p].isBot)
+        at = at + grip.q.conj().rotate(a.heldVis[p] - b.pos);
+    if (h == 0) at.x = -at.x;   // (the grip's frame drawn mirrored for the left hand: gm's)
+    r.at = at;
+    r.r = g.ballRadius(p) * ((feel & BALL_TRUE) ? 0.8f : 1.f);
+    if (glide && !a.rpPass && a.glideAt[p] > 0.0) {
+        const float since = a.shotGlide >= 0.f ? a.shotGlide : float(nowSeconds() - a.glideAt[p]);
+        if (gauntletfx::gliding(since)) r.shut = gauntletfx::glide(since);
+    }
+    return r;
+}
+
 // a plate or grapple gauntlet round the controller (roundGauntlet), its fingers posed as handJoints has them; man: on a
 // masculine body (A MAN'S HAND)
 static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& dp, int pass, float trigger, int h,
                               float squeeze, bool own, bool man, bool bare = false, bool tether = false,
-                              const Mat4* bend = nullptr) {
+                              const Mat4* bend = nullptr, float wide = 1.f, bool tail = false,
+                              const ClassicHeld& held = ClassicHeld{}) {
     const int s = h & 1;
     if (g_ctlPose[0] >= 0.f) { trigger = g_ctlPose[0]; squeeze = g_ctlPose[1]; }   // (--ctlpose, for pictures)
     Pose J[livehand::kJoints];
-    handJoints(a, s, own && a.liveOk[s], trigger, squeeze, avatar::grappleGauntlet(k), J, bare ? bareOpen(squeeze) : 0.f);
+    // (CLASSIC: the fingers stay closed round the controller, the trigger or not; its prongs do the opening. The owner,
+    // 2026-12-17: "keep the fingers closed on the controller at all times")
+    handJoints(a, s, own && a.liveOk[s], trigger, squeeze, avatar::grappleGauntlet(k) && k != kClassicGauntlet, J,
+               bare ? bareOpen(squeeze) : 0.f);
     const Mat4 ctlAt = gm * ctlInHand(a, h), at = man ? ctlAt * manHandOf(J) : ctlAt;   // (the controller: its own size)
     DrawParams sp = dp;   // (skinned on the hand's joints: none of a body's bending; the side's own model, unmirrored)
     sp.mirrored = h == 0 ? !dp.mirrored : dp.mirrored;
@@ -12004,12 +12982,65 @@ static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& d
         for (int i = 0; i < 9; ++i) {
             const int j = kArmourBones[part][i];
             B[i] = j < 0 ? Mat4::identity() : Mat4::fromPose(J[j]) * a.liveSkin[s].ibm[j];
+            if (j == 1 && k == kClassicGauntlet) {
+                // (CLASSIC's cuff: about the forearm's end, 2 cm up the arm from the wrist's joint (setRoundWrist), on
+                // the forearm's line there, the straight wrist's in the wrist joint's own axes (classic_gauntlet.py
+                // LIVE_LINE), as wide as the arm. A MAN'S HAND is drawn larger about its middle knuckle: the forearm's
+                // end stays where it is, the cuff with it; and a man's arm is thicker, his cuff with it (kClassicManCuff),
+                // as plateCuffAt has it for the fist (it had been left out here)
+                static const Vec3 kClassicLiveLine{0.5842f, -0.0138f, 0.8115f};
+                const Vec3 end{0, 0, 0.02f}, line{s == 0 ? -kClassicLiveLine.x : kClassicLiveLine.x, kClassicLiveLine.y, kClassicLiveLine.z};
+                B[i] = Mat4::fromPose(J[1]) * classicCuffFit(end, line, man ? wide * kClassicManCuff : wide) * a.liveSkin[s].ibm[1];
+                if (man) {
+                    const Vec3 p0 = J[1].transform(end), p1 = mulPoint(avatar::affineInverse(manHandOf(J)), p0);
+                    B[i] = Mat4::fromPose({Quat{}, p1 - p0}) * B[i];
+                }
+            }
             if (j == 1) B[i] = cuffBend * B[i];   // (the wrist's joint: the cuff alone, make_props.py)
         }
+        // (CLASSIC's cuff's tail, part a's ninth bone, build_open_assets.py LIVE_OWN: with the cuff where an arm is
+        // drawn in it, else drawn to nothing: the cuff's own short dished end shows)
+        if (part == 0 && k == kClassicGauntlet) B[8] = tail ? B[0] : Mat4::fromPose({Quat{}, J[1].p}, {0, 0, 0});
         a.gfx.draw(a.liveArmour[k][s][part], at, sp, pass);
     }
+    if (k == kClassicGauntlet) {   // (CLASSIC: its ray nozzles, on the middle metacarpal as the armour is)
+        for (int i = 0; i < 3; ++i) {
+            const Vec3 l = classicLiveNozzle(i);
+            a.classicRayFrom[s][i] = mulPoint(at, J[11].transform({s == 0 ? -l.x : l.x, l.y, l.z}));
+            a.classicRayOk[s] = true;
+        }
+        // (its gripper jaws, made on the fist: the fist's back of the hand set on this hand's, its index and little
+        // finger's knuckles and its wrist, as drawn: so they ride the hand, your own as the headset poses it)
+        const App::GrappleRig& G = a.grapple[kClassicGauntlet];
+        if (G.ok) {
+            const Mat4 C = man ? ctlInHand(a, h) * manHandOf(J) : ctlInHand(a, h), fp = Mat4::fromPose(avatar::fistPose());
+            const Mat4 hand = classicBackOfHand(mulPoint(C, J[7].p), mulPoint(C, J[22].p), mulPoint(C, J[1].p));
+            const Mat4 fist = classicBackOfHand(mulPoint(fp, G.piv[0]), mulPoint(fp, G.piv[3]), mulPoint(fp, kClassicFistWrist));
+            const float m = man ? 1.10f : 1.f;
+            const Mat4 L = hand * Mat4::fromPose({Quat{}, {0, 0, 0}}, {m, m, m}) * avatar::affineInverse(fist) * fp;
+            // (stowed, each prong on this hand's own fingers as posed: the middle bone of the index finger, of the little
+            // finger, and between the middle and ring fingers'; its back away from the palm)
+            const Mat4 iL = avatar::affineInverse(L);
+            Vec3 stow[9];
+            const int b0[3][2] = {{8, 8}, {23, 23}, {13, 18}}, b1[3][2] = {{9, 9}, {24, 24}, {14, 19}};
+            for (int i = 0; i < 3; ++i) {
+                const Vec3 p0 = (J[b0[i][0]].p + J[b0[i][1]].p) * 0.5f, p1 = (J[b1[i][0]].p + J[b1[i][1]].p) * 0.5f;
+                const Vec3 q0 = mulPoint(iL, mulPoint(C, p0)), q1 = mulPoint(iL, mulPoint(C, p1));
+                const Vec3 palm = mulPoint(iL, mulPoint(C, J[0].p));
+                const Vec3 fwd = normalize(q1 - q0);
+                Vec3 up = q0 - palm;
+                up = normalize(up - fwd * dot(up, fwd));
+                stow[i * 3] = q0 + up * (0.0125f / m) - fwd * (PRONG_FREE_M * kClassicStowScale);
+                stow[i * 3 + 1] = fwd;
+                stow[i * 3 + 2] = up;
+            }
+            drawClassicJaws(a, gm, L, dp, pass, classicJawOpen(trigger, squeeze, bare), held, m, kClassicRest, !bare, stow);
+            if (G.nozzles == 7)   // (the rays from the fist's three nozzles in the front of the fist, set on this hand as the
+                for (int i = 0; i < 3; ++i) a.classicRayFrom[s][i] = mulPoint(gm * L, G.nozzle[i]);   // prongs are: H4)
+        }
+    }
     if (!bare) drawControllerAt(a, ctlAt, dp, pass, h, trigger, squeeze, own);   // (BARE HANDS: none in the hand)
-    if (tether && a.grapple[k].ok)   // (from the old fist's emitter for now)
+    if (tether && a.grapple[k].ok && k != kClassicGauntlet)   // (from the old fist's emitter for now; CLASSIC: none, below)
         drawGrappleTether(a, gm, avatar::fistPose().transform(a.grapple[k].emit), dp, pass, trigger, h == 0);
 }
 
@@ -12021,15 +13052,179 @@ static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& d
 // arm (THE WRIST BENDS, 0.3.30): the rig the body was just drawn with (foreOf), the cuff turned with this hand's
 // forearm; none: the cuff fixed on the hand, as before. (The CONTROLLER's hands have no cuff; the whole gauntlets, the
 // last fallback, are one piece: those never turn)
-static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const DrawParams& dp, int pass, float trigger = 0.f,
-                         int h = 1, float squeeze = 1.f, bool own = false, bool bare = false, bool tether = false,
-                         const avatar::RigState* arm = nullptr) {
+// THE WRIST MEETS THE ARM (astrobleem's issue #36): with the arm, anyone's gauntlet but your own hands' is drawn on its
+// forearm's end, the wrist bent no further than a wrist goes once the ball has left it (avatar::handPose), and a plate
+// cuff turned so its own line, rim to rim, runs to the elbow (avatar::cuffBendFor). Drawing only. handMoved: that move,
+// in the gauntlet's frame (grip * mirror), for what is drawn on the fist with it (the knuckle glass)
+static Mat4 handMoved(const App& a, const AvatarDesc& d, int h, bool own, bool bare, const avatar::RigState* arm) {
+    if (!arm || own || a.noWristMeets) return Mat4::identity();
     const int k = avatar::gauntletOf(d);
+    return Mat4::fromPose(avatar::handPose(*arm, h, roundGauntlet(a, k, h, bare) ? -1 : k));
+}
+// GAUNTLET FX: CLASSIC (gauntlet_fx.h): an armed hand's three catch rays, shining forward out of the front of the fist
+// (grip: the hand as drawn; the left mirrored) from three points a little apart, each leaning a little out, flickering;
+// and two faint rings drifting forward round the gauntlet. Additive ribbons and two soft-ring sprites: five draws a hand
+// (pass 1 only)
+static void drawCatchRays(App& a, const Pose& grip, int h, const float* glow, int seed);
+// whether player p is drawn wearing the CLASSIC gauntlet (GAUNTLET FX is its own): the look their hands are drawn with
+static bool classicFxFor(const App& a, int p) {
+    const int L = a.net.localIndex();
+    const AvatarDesc& look = (p == L && !a.viewing) ? (a.profSkip == PROF_OWNLOOK ? AvatarDesc{} : a.myAvatar) : a.viewIn[p].avatar;
+    return gauntletfx::shows(avatar::gauntletOf(look));
+}
+// CLASSIC's catch stream, in place of its three straight rays (the owner, 2026-12-17: "these shouldn't be rays but
+// particle effect ... where the electricity comes from one side and exchanges energy with the plasma beam and drawn to
+// each other"): a plasma beam out of the front of the fist, two strands twisting round a soft core; from each of the
+// three nozzles a crackling arc, a new jagged path every 1/16 s, reaching across to the beam and joining it a little way
+// out; and sparks running out along the beam. Eleven additive ribbons a hand, in one draw (pass 1 only)
+static void drawClassicStream(App& a, const Pose& grip, int h, const float* glow, float t) {
+    // (out of the middle of the prong set, its arcs from the prongs' tips, when they're out; else, bare hands, out of the
+    // front of the gauntlet, its arcs from the three nozzles)
+    const bool set = a.classicCatchOk[h & 1];
+    const Vec3 dir = normalize(grip.q.rotate({0, 0, -1}));   // (the way the hand catches, as the rays shone)
+    Vec3 s1 = normalize(cross(dir, grip.q.rotate({0, 1, 0}))), s2 = cross(dir, s1);
+    Vec3 O{0, 0, 0};
+    for (int k = 0; k < 3; ++k) O = O + a.classicRayFrom[h & 1][k];
+    O = set ? a.classicCatchAt[h & 1] : O * (1.f / 3.f) + dir * 0.012f;
+    const float L = gauntletfx::kRayLength;
+    // the beam's line at u (0 at the fist .. 1 out), wandering a little
+    auto beam = [&](float u) {
+        const float w = 0.0025f * u;
+        return O + dir * (L * u) + s1 * (w * std::sin(u * 9.f - t * 11.f)) + s2 * (w * std::cos(u * 7.f - t * 13.f));
+    };
+    constexpr int N = 14;
+    // (all its ribbons drawn at once: one upload, one draw; the grader, 2026-12-17: eleven of each a hand an eye)
+    Vec3 store[11][N];
+    Renderer::Ribbon rb[11];
+    int nr = 0;
+    auto add = [&](int n, float w, const float c[4], bool taper) {
+        rb[nr] = Renderer::Ribbon{store[nr], n, w, {c[0], c[1], c[2], c[3]}, taper};
+        ++nr;
+    };
+    Vec3* pts = store[0];
+    // (its soft core)
+    for (int i = 0; i < N; ++i) pts[i] = beam(1.f - float(i) / (N - 1));   // (the far end first: it fades there)
+    const float core[4] = {glow[0] * 0.55f, glow[1] * 0.55f, glow[2] * 0.55f, 1};
+    add(N, 0.011f, core, true);
+    const float hot[4] = {0.55f + 0.45f * glow[0], 0.55f + 0.45f * glow[1], 0.55f + 0.45f * glow[2], 1};   // (its hot middle)
+    std::memcpy(store[1], store[0], sizeof(store[0]));
+    add(N, 0.0032f, hot, true);
+    // (two strands twisting round it, the other way to each other's turn, a little apart)
+    for (int sd = 0; sd < 2; ++sd) {
+        pts = store[nr];
+        for (int i = 0; i < N; ++i) {
+            const float u = 1.f - float(i) / (N - 1);
+            const float ph = (sd ? -1.f : 1.f) * (u * 15.f - t * 17.f) + sd * 1.7f, r = 0.0045f * (0.6f + 0.6f * u);
+            pts[i] = beam(u) + s1 * (r * std::cos(ph)) + s2 * (r * std::sin(ph));
+        }
+        const float fl = gauntletfx::flicker(t, sd + 5);
+        const float c[4] = {(0.35f + 0.65f * glow[0]) * fl, (0.35f + 0.65f * glow[1]) * fl, (0.35f + 0.65f * glow[2]) * fl, 1};
+        add(N, 0.0026f, c, true);
+    }
+    // (the arcs: from each nozzle out to the beam, jagged, a new path 16 times a second, bowed out a little)
+    const uint32_t cyc = (uint32_t)std::floor(t * 16.f);
+    constexpr int M = 9;
+    for (int k = 0; k < 3; ++k) {
+        const uint32_t sd = fxHash(cyc * 977u + (uint32_t)k * 6151u + (uint32_t)h * 31337u);
+        if (fxRnd(sd, 9) < 0.18f) continue;   // (now and then one gone a moment: it crackles)
+        const Vec3 n = set ? a.classicTip[h & 1][k] : a.classicRayFrom[h & 1][k];
+        pts = store[nr];
+        const Vec3 b = beam(0.25f + 0.55f * fxRnd(sd, 1));
+        Vec3 out = n - O;
+        out = out - dir * dot(out, dir);
+        out = length2(out) > 1e-10f ? normalize(out) : s1;
+        const Vec3 across = normalize(cross(dir, out));
+        for (int j = 0; j < M; ++j) {
+            const float v = float(j) / (M - 1), bow = std::sin(kPi * v);
+            const float jx = (fxRnd(sd, 10 + j) - 0.5f) * 0.012f * bow, jy = (fxRnd(sd, 30 + j) - 0.5f) * 0.012f * bow;
+            pts[j] = b + (n - b) * v + out * (0.016f * bow) + across * jx + dir * jy;   // (from the beam to the nozzle)
+        }
+        const float br = 0.6f + 0.4f * fxRnd(sd, 2);
+        const float c[4] = {(0.55f + 0.45f * glow[0]) * br, (0.55f + 0.45f * glow[1]) * br, (0.55f + 0.45f * glow[2]) * br, 1};
+        add(M, 0.0018f, c, false);
+    }
+    // (sparks running out along it, each round the beam its own way, fading as they go)
+    for (int i = 0; i < 3; ++i) {
+        float u = t * 1.6f + float(i) / 3.f;
+        u -= std::floor(u);
+        const float ang = 2.4f * float(i) + t * 6.f, r = 0.007f * (0.5f + u);
+        const Vec3 off = s1 * (r * std::cos(ang)) + s2 * (r * std::sin(ang));
+        store[nr][0] = beam(std::max(0.f, u - 0.08f)) + off * 0.8f;
+        store[nr][1] = beam(u) + off;
+        const float b = std::sin(kPi * u);
+        const float c[4] = {(0.5f + 0.5f * glow[0]) * b, (0.5f + 0.5f * glow[1]) * b, (0.5f + 0.5f * glow[2]) * b, 1};
+        add(2, 0.0022f, c, true);
+    }
+    a.gfx.drawRibbons(rb, nr);
+}
+static void drawCatchRays(App& a, const Pose& grip, int h, const float* glow, int seed) {
+    const float t = float(nowSeconds() - a.startTime) + 0.37f * float(seed);
+    const float sx = h == 0 ? -1.f : 1.f;
+    static const float kFrom[gauntletfx::kRays][2] = {{0.f, 0.011f}, {-0.0095f, -0.0055f}, {0.0095f, -0.0055f}};
+    const bool classic = a.classicRayOk[h & 1];   // (CLASSIC: from its three nozzles, as drawn; the same way out)
+    if (classic) drawClassicStream(a, grip, h, glow, t);
+    for (int k = 0; k < gauntletfx::kRays && !classic; ++k) {
+        const float fl = gauntletfx::flicker(t, k + 3 * (seed & 7));
+        const Vec3 o{sx * (-0.01f + kFrom[k][0]), kFrom[k][1], -0.045f};
+        const Vec3 e{sx * (-0.01f + 2.4f * kFrom[k][0]), 2.4f * kFrom[k][1], -0.045f - gauntletfx::kRayLength * (0.9f + 0.1f * fl)};
+        const Vec3 O = classic ? a.classicRayFrom[h & 1][k] : grip.transform(o);
+        const Vec3 E = classic ? O + grip.q.rotate(e - o) : grip.transform(e);
+        Vec3 pts[4];
+        for (int i = 0; i < 4; ++i) pts[i] = E + (O - E) * (float(i) / 3.f);   // (the far end first: it fades there)
+        const float c[4] = {(0.30f + 0.70f * glow[0]) * fl, (0.30f + 0.70f * glow[1]) * fl, (0.30f + 0.70f * glow[2]) * fl, 1};
+        a.gfx.drawRibbon(pts, 4, 0.0045f * (0.85f + 0.3f * fl), c, true);
+    }
+    const Vec3 fwd = grip.q.rotate({0, 0, -1});
+    for (int r = 0; r < 2; ++r) {   // (each ring 1.1 s from the cuff to the front of the fist, fading in and out)
+        float u = t * 0.9f + 0.5f * float(r);
+        u -= std::floor(u);
+        const float k = 0.30f * std::sin(kPi * u);
+        const float c[4] = {glow[0] * k, glow[1] * k, glow[2] * k, 1};
+        a.gfx.drawSpriteFlat(grip.transform({sx * -0.01f, 0.f, 0.03f - 0.08f * u}), 0.13f + 0.02f * u, c, fwd, 1);
+    }
+}
+// ... and a held ball's flare (r: its radius as drawn): a soft glow on it and six small sparks drawn in toward its middle,
+// each from its own way round, fading as it arrives. Seven additive draws
+static void drawHeldFlare(App& a, const Vec3& pos, float r, const float* glow, int seed) {
+    const float t = float(nowSeconds() - a.startTime);
+    const float soft[4] = {glow[0] * 0.30f, glow[1] * 0.30f, glow[2] * 0.30f, 1};
+    a.gfx.drawSprite(pos, r * 4.4f, soft, a.viewHead.p, 0);
+    constexpr int kSparks = 6;
+    for (int i = 0; i < kSparks; ++i) {
+        const float ph = gauntletfx::sparkPhase(t, i, kSparks);
+        const uint32_t cyc = (uint32_t)std::floor(t / gauntletfx::kSparkCycle + float(i) / kSparks);
+        const uint32_t sd = fxHash(cyc * 131u + (uint32_t)i * 7919u + (uint32_t)seed * 104729u);
+        const float z = 2.f * fxRnd(sd, 1) - 1.f, ang = 6.2832f * fxRnd(sd, 2), q = std::sqrt(std::max(0.f, 1.f - z * z));
+        const Vec3 d{q * std::cos(ang), z, q * std::sin(ang)};
+        const float rad = r * gauntletfx::sparkRadius(ph), b = gauntletfx::sparkBright(ph);
+        const Vec3 tail[2] = {pos + d * (rad + r * 0.3f), pos + d * rad};   // (its streak behind it, outward)
+        const float c[4] = {(0.25f + 0.75f * glow[0]) * b, (0.25f + 0.75f * glow[1]) * b, (0.25f + 0.75f * glow[2]) * b, 1};
+        a.gfx.drawRibbon(tail, 2, 0.003f + 0.0015f * b, c, true);
+    }
+}
+static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gmHeld, const DrawParams& dp, int pass, float trigger = 0.f,
+                         int h = 1, float squeeze = 1.f, bool own = false, bool bare = false, bool tether = false,
+                         const avatar::RigState* arm = nullptr, int fore = -1, const ClassicHeld& held = ClassicHeld{}) {
+    const int k = avatar::gauntletOf(d);
+    // CLASSIC's cuff has two ends (classic_gauntlet.py CUFF_TAIL). Where an arm is drawn in it (a body's, or your own
+    // forearm in your own cuff) its tail is drawn too, rounded in onto the sleeve: no rim standing off the arm. Where
+    // none is (your own bare hands through your eyes, a forearm too near your eyes to draw, gauntlets drawn alone) the
+    // cuff ends short, in a rolled rim and a dark dish: from your eyes the tail was a glossy ball behind your hand,
+    // larger than the fist (the sixth grade, 2026-12-16). fore: 1 an arm is drawn in it, 0 none, -1 as `arm` says
+    const bool tail = fore < 0 ? arm != nullptr : fore > 0;
+    a.classicRayOk[h & 1] = false;   // (set again below if it is CLASSIC, where it is drawn)
+    a.classicCatchOk[h & 1] = false;
     const bool man = avatar::bodyType(d) == 0;   // (A MAN'S HAND)
     const Mat4 manGrip = manGripOf(man);
-    const Mat4 bend = arm ? Mat4::fromPose(avatar::cuffBend(*arm, h)) : Mat4::identity();   // (THE WRIST BENDS, in gm's frame)
-    if (roundGauntlet(a, k, h, bare)) {   // (BARE HANDS: round the hand, no controller in it)
-        drawRoundGauntlet(a, k, gm, dp, pass, trigger, h, squeeze, own, man, bare, tether, arm ? &bend : nullptr);
+    const bool round = roundGauntlet(a, k, h, bare);
+    const int rims = round ? -1 : k;   // (the round gauntlets' cuffs: THE WRIST BENDS' turn)
+    const bool moved = arm && !own && !a.noWristMeets;
+    const Mat4 gm = moved ? gmHeld * handMoved(a, d, h, own, bare, arm) : gmHeld;
+    const Mat4 bend = !arm ? Mat4::identity()   // (THE WRIST BENDS, in gm's frame)
+                      : Mat4::fromPose(a.noWristMeets ? avatar::cuffBend(*arm, h) : avatar::cuffBendFor(*arm, h, rims, moved));
+    if (round) {   // (BARE HANDS: round the hand, no controller in it)
+        drawRoundGauntlet(a, k, gm, dp, pass, trigger, h, squeeze, own, man, bare, tether, arm ? &bend : nullptr, classicCuffWide(d), tail,
+                          held);
         return;
     }
     if (avatar::plateGauntlet(k) && a.gauntletHand[k].valid() && a.gauntletCuff[k].valid()) {
@@ -12040,8 +13235,17 @@ static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gm, const Draw
         // cuff's tuning moving the rest of the way (avatar.h). Drawn only: the bumper stays where it was
         const Mat4 fist = man ? gm * Mat4::fromPose(avatar::fistPose()) * manFist() : gm * Mat4::fromPose(avatar::fistPose());
         a.gfx.draw(a.gauntletHand[k], fist * g_lancerLocal, dp, pass);
-        a.gfx.draw(a.gauntletCuff[k], gm * bend * manGrip * Mat4::fromPose(avatar::cuffPose(false)) * g_lancerLocal, dp, pass);
+        if (k == kClassicGauntlet && a.grapple[k].ok && a.grapple[k].nozzles == 7) {   // (CLASSIC: its ray nozzles, .hinge)
+            for (int i = 0; i < 3; ++i) a.classicRayFrom[h & 1][i] = mulPoint(fist, a.grapple[k].nozzle[i]);
+            a.classicRayOk[h & 1] = true;
+        }
+        a.gfx.draw(a.gauntletCuff[k], gm * bend * plateCuffAt(k, man, classicCuffWide(d)) * g_lancerLocal, dp, pass);
+        if (k == kClassicGauntlet && tail && a.classicTail.valid())
+            a.gfx.draw(a.classicTail, gm * bend * plateCuffAt(k, man, classicCuffWide(d)) * g_lancerLocal, dp, pass);
         if (a.grapple[k].ok) drawGrapple(a, k, gm, fist, dp, pass, trigger, h == 0, tether);
+        if (k == kClassicGauntlet)   // (its gripper jaws, on the fist)
+            drawClassicJaws(a, gm, man ? Mat4::fromPose(avatar::fistPose()) * manFist() : Mat4::fromPose(avatar::fistPose()), dp,
+                            pass, classicJawOpen(trigger, squeeze, bare), held, man ? 1.10f : 1.f, kClassicRest);
         return;
     }
     if (k == 3 && (a.ctlModel[h & 1].valid() || bare) && a.ctlHand.valid()) {   // (BARE HANDS: the hand, no controller)
@@ -12114,7 +13318,9 @@ static float bareShut(const App& a, bool own, int h, float squeeze) {
 // AT REST (0.3.30): an untracked hand drawn hanging at its player's side with the glove on (avatar::restingHands),
 // for a body seen from outside (never your own hands, live); the rig's state, its lean, its arms' sizing and its hands
 // as last seen, as drawAvatarBody finds it by the same key (and its clock). heldHand: the hand the ball is held in
-static PlayerInput atRest(const App& a, const PlayerInput& in, int rigKey, int heldHand = -1) {
+static PlayerInput atRest(const App& a, const PlayerInput& in0, int rigKey, int heldHand = -1) {
+    PlayerInput in = in0;   // (THE WRIST MEETS THE ARM: the hand holding the ball keeps its gauntlet on it)
+    if (heldHand == 0 || heldHand == 1) in.hand[heldHand].holding = true;
     if (a.noRest || (in.hand[0].tracked && in.hand[1].tracked)) return in;
     const auto it = a.rigStates.find(rigKey);
     return avatar::restingHands(in, it != a.rigStates.end() ? &it->second : nullptr, nowSeconds(), heldHand);
@@ -12170,7 +13376,7 @@ static PlayerInput handsApart(const App& a, const PlayerInput& in, const AvatarD
             P[h][0].place = plate ? gm * Mat4::fromPose(avatar::fistPose()) * (man ? manFist() : Mat4::identity())
                                   : gm * manGrip;
             P[h][1].shape = cuff;
-            P[h][1].place = gm * manGrip * Mat4::fromPose(avatar::cuffPose(false));
+            P[h][1].place = gm * plateCuffAt(k, man, classicCuffWide(look));
             for (avatar::HandPart& p : P[h]) p.inv = avatar::affineInverse(p.place);
         }
         S = avatar::handsApartShift(P[0], parts, P[1], parts, 0.06f);
@@ -12288,18 +13494,16 @@ static AvatarLook drawMirror(App& a, int pass) {
         if (in.hand[h].tracked)
             drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, R, !back, in.avatar, in.hand[h].trigger,
                          in.hand[h].squeeze, true, in.hand[h].bare, true, foreOf(a, kMirrorRig, true));   // (THE WRIST BENDS)
+    if (a.toy.on && a.builderOpen) drawToyBallAt(a, pass, R, !back);   // (THE FUSHIGI BALL in the mirror too)
     if (pass != 1) return look;
-    // the mirror: a faint glass pane with a glowing frame, a light ring where the reflection stands
+    // the mirror: a faint glass pane, a light ring where the reflection stands
     const Vec3 n = a.mirrorNormal;
     const Quat mq = Quat::axisAngle({0, 1, 0}, std::atan2(n.x, n.z));   // quad +Z = n (toward the player)
     const Vec3 mc = a.mirrorPoint + Vec3{0, 1.05f, 0};
     const float glass[4] = {0.02f, 0.05f, 0.08f, 0.10f};
     a.gfx.drawPanel(Mat4::fromPose({mq, mc}, {1.2f, 2.1f, 1}), glass);
-    const float edge[4] = {look.rim[0] * 0.8f, look.rim[1] * 0.8f, look.rim[2] * 0.8f, 1};
-    const Vec3 side = mq.rotate({1, 0, 0});
-    a.gfx.drawBox(Mat4::fromPose({mq, mc + side * 0.6f}, {0.004f, 1.05f, 0.004f}), edge, true);
-    a.gfx.drawBox(Mat4::fromPose({mq, mc - side * 0.6f}, {0.004f, 1.05f, 0.004f}), edge, true);
-    a.gfx.drawBox(Mat4::fromPose({mq, mc + Vec3{0, 1.05f, 0}}, {0.6f, 0.004f, 0.004f}), edge, true);
+    // (no glowing frame round it: the owner, 2026-12-18, "the avatar builder has an outline for the mirror, it's super
+    // distracting and not necessary")
     Vec3 foot{in.head.p.x, a.mirrorPoint.y + 0.004f, in.head.p.z};
     Vec3 rf = foot - n * (2.f * dot(foot - a.mirrorPoint, n));
     const float ring[4] = {look.rim[0] * 0.5f, look.rim[1] * 0.5f, look.rim[2] * 0.5f, 1};
@@ -13535,6 +14739,7 @@ static void myWatch(App& a, int i) {
     base.expRoom = room.expRoom;
     base.players = room.players;
     m.rules = rulesOfSave(standardRules(base), room.rules);
+    if (room.rules.size() <= kSaveClassic + 2) m.rules.returnsHoming = false;   // (recorded before 0.3.32: its returns went straight; the 0.3.32 review)
     a.rv.m = std::move(m);
     a.rv.saved = true;
     a.rv.clipPath.clear();
@@ -14288,6 +15493,7 @@ static void clipWatch(App& a, int i) {
     t.expRoom = room.expRoom;
     t.players = room.players;
     m.rules = rulesOfSave(standardRules(t), room.rules);
+    if (room.rules.size() <= kSaveClassic + 2) m.rules.returnsHoming = false;   // (recorded before 0.3.32: its returns went straight; the 0.3.32 review)
     a.rv.m = std::move(m);
     a.rv.saved = true;
     const time_t when = (time_t)info.savedAt;
@@ -15011,6 +16217,231 @@ static void updateQueueKiosk(App& a, const PlayerInput& in) {
     a.prevQueuePoke = poked;
 }
 
+// THE FUSHIGI BALL (the owner, 2026-12-18: "use the fushigi mode on a ball we summon to the avatar builder to toss back
+// and forth between hands and play with like a fushigi ball ... allow it to be summoned from the sidelines to play with
+// while waiting. The summon ball button would appear only on the scorecard that you make visible by pushing in the left
+// thumbstick. only allow that ball to go between hands and glow at the non-fully charged level"). Yours alone: nothing
+// is sent and nothing goes in a replay. Where it can be: the avatar builder, or waiting in a room (the sidelines).
+// Summoned, it floats in front of your chest; the trigger near it takes it, held in the palm with its own turn kept
+// while the hand moves round it (FUSHIGI MODE), let go it flies with the hand's speed and the other hand's trigger
+// catches it; past an arm's reach, too low, too high or too long in the air it comes back to float in front of you
+static bool toyPlace(const App& a) { return a.builderOpen || a.net.localWaiting(); }
+// the queue screen beside the kiosk (the left stick's click): to the player's right, turned toward them
+static Pose queueScreenPose(const App& a) {
+    return queueKioskPose(a) * Pose{Quat::axisAngle({0, 1, 0}, deg2rad(-68.f)) * Quat::axisAngle({1, 0, 0}, deg2rad(-15.f)),
+                                    {0.68f, 0.36f, 0.34f}};
+}
+static float builderBottomL(const App& a);
+// the SUMMON BALL button: under the queue screen while waiting; in the avatar builder, a card of its own under the
+// left panel; both only while the left stick's click shows them
+static bool toyButtonShown(const App& a) { return a.showNames && toyPlace(a) && !a.rpPass; }
+static Pose toyButtonPose(const App& a) {
+    if (a.builderOpen) return a.builderPoseL * Pose{Quat{}, {0, builderBottomL(a) - 0.085f, 0.002f}};
+    return queueScreenPose(a) * Pose{Quat{}, {0, -0.27f * 0.5f - 0.06f, 0.0f}};
+}
+static constexpr float kToyBtnW = 0.30f, kToyBtnH = 0.065f;
+static Vec3 toyFloatSpot(const Pose& head) {
+    Vec3 f = head.q.rotate({0, 0, -1});
+    f.y = 0;
+    f = length(f) > 1e-3f ? normalize(f) : Vec3{1, 0, 0};
+    return head.p + f * 0.36f + Vec3{0, -0.36f, 0};
+}
+static Vec3 toyHoldPoint(const App& a, const PlayerInput& in, int h) {
+    const float kOnGlove = 0.045f - (1.f - a.shutK) * a.game.tun.projectileRadius;   // (as THE BALL ON THE GLOVE draws a held ball)
+    const Vec3 hl = a.game.holdLocal(h);
+    const float n = length(hl);
+    return in.hand[h].grip.transform(n > 1e-3f ? hl * ((n + kOnGlove) / n) : hl);
+}
+static void updateToyBall(App& a, const PlayerInput& in) {
+    App::ToyBall& t = a.toy;
+    const double now = nowSeconds();
+    const float dt = t.last > 0 ? clampf(float(now - t.last), 0.f, 0.05f) : 0.f;
+    t.last = now;
+    // (put away whenever where you are changes: the builder closed, the room left, your queued match begun, or from
+    // the builder to the sidelines; it never carries from one to the next: the owner, 2026-12-18, "the ball should
+    // not persist open between event")
+    const int place = a.builderOpen ? 1 : a.net.localWaiting() ? 2 : 0;
+    if (place != t.place) { t.on = false; t.held = -1; t.place = place; }
+    // the button: pointed at with the trigger, or pressed by hand
+    t.hover = -1;
+    bool press = false, poked = false;
+    const bool btnTrig = a.rawTrigger[a.pointerHand] > 0.7f;
+    if (toyButtonShown(a)) {
+        const Pose k = toyButtonPose(a);
+        const Vec3 nz = k.q.rotate({0, 0, 1});
+        if (a.aimValid[a.pointerHand] && !(a.menuOpen && a.menuHitValid)) {
+            const Vec3 o = a.aim[a.pointerHand].p, d = a.aim[a.pointerHand].q.rotate({0, 0, -1});
+            const float den = dot(d, nz);
+            if (den < -1e-3f) {
+                const float tt = dot(k.p - o, nz) / den;
+                const Vec3 lp = k.q.conj().rotate(o + d * tt - k.p);
+                if (tt > 0 && tt < 3 && std::fabs(lp.x) < kToyBtnW * 0.5f && std::fabs(lp.y) < kToyBtnH * 0.5f) t.hover = 0;
+            }
+        }
+        for (int h = 0; h < 2; ++h) {
+            if (!in.hand[h].tracked) continue;
+            const Vec3 lp = k.q.conj().rotate(in.hand[h].grip.p - k.p);
+            if (std::fabs(lp.x) < kToyBtnW * 0.5f && std::fabs(lp.y) < kToyBtnH * 0.5f && lp.z < 0.04f && lp.z > -0.10f) poked = true;
+        }
+        press = (btnTrig && !t.prevBtnTrig && t.hover == 0) || (poked && !t.prevBtnPoke);
+    }
+    t.prevBtnTrig = btnTrig;
+    t.prevBtnPoke = poked;
+    // adb test hook, like builder_toggle: a file toy_toggle in the files folder presses the button (the PICO emulator,
+    // which has no hand to press it, timing the builder with the ball floating in front of the head)
+    static int toyPoll = 0;
+    if (toyPlace(a) && ++toyPoll % 30 == 0 && dataDir(a)) {
+        const std::string f = std::string(dataDir(a)) + "/toy_toggle";
+        if (fileExists(f)) { fileRemove(f); press = true; LOGI("fushigi ball: toy_toggle"); }
+    }
+    if (press) {
+        t.on = !t.on;
+        t.held = -1;
+        if (t.on) {   // (summoned: floating in front of you, turning slowly)
+            t.mode = 0;
+            t.pos = toyFloatSpot(in.head);
+            t.vel = {0, 0, 0};
+            t.q = Quat{};
+        }
+        haptic(a, a.pointerHand, 0.4f, 0.03f);
+        LOGI("fushigi ball: %s", t.on ? "summoned" : "put away");
+    }
+    // each hand's palm, and how fast it goes (a toss's speed)
+    Vec3 hp[2];
+    for (int h = 0; h < 2; ++h) {
+        if (!in.hand[h].tracked) { t.handPrevOk[h] = false; continue; }
+        hp[h] = toyHoldPoint(a, in, h);
+        if (t.handPrevOk[h] && dt > 1e-4f) {
+            const Vec3 v = (hp[h] - t.handPrev[h]) / dt;
+            t.handVel[h] = t.handVel[h] + (v - t.handVel[h]) * (1.f - std::exp(-dt / 0.035f));
+        } else t.handVel[h] = {0, 0, 0};
+        t.handPrev[h] = hp[h];
+        t.handPrevOk[h] = true;
+    }
+    if (!t.on) { t.prevTrig[0] = t.prevTrig[1] = false; return; }
+    const Vec3 spot = toyFloatSpot(in.head);
+    if (t.held >= 0) {
+        const int h = t.held;
+        if (!in.hand[h].tracked || a.rawTrigger[h] < 0.3f) {   // let go: tossed with the hand's speed
+            t.held = -1;
+            t.mode = 1;
+            t.vel = t.handVel[h];
+            const float sp = length(t.vel);
+            if (sp > 7.f) t.vel = t.vel * (7.f / sp);
+            t.spin = Vec3{0, 0, 0};
+            t.lastHand = h;
+            t.releasedAt = now;
+        } else t.pos = hp[h];   // (its turn kept: FUSHIGI MODE)
+    }
+    if (t.held < 0) {
+        if (t.mode == 1) {   // tossed
+            t.vel.y -= 9.81f * dt;
+            t.pos += t.vel * dt;
+            const Vec3 off = t.pos - in.head.p;
+            const float out = std::sqrt(off.x * off.x + off.z * off.z);
+            if (out > 0.95f || off.y < -1.25f || off.y > 0.9f || now - t.releasedAt > 3.0) {   // (between your hands only)
+                t.mode = 2;
+                t.from = t.pos;
+                t.t0 = now;
+            }
+        } else if (t.mode == 2) {   // coming back to float in front of you
+            const float k = clampf(float(now - t.t0) / 0.4f, 0.f, 1.f), e = k * k * (3.f - 2.f * k);
+            t.pos = t.from + (spot - t.from) * e;
+            if (k >= 1.f) t.mode = 0;
+        } else {   // floating, a slow bob and turn
+            t.pos = spot + Vec3{0, 0.012f * std::sin(float(now) * 2.1f), 0};
+            t.q = Quat::axisAngle(normalize(Vec3{0.2f, 1.f, 0.1f}), 0.5f * dt) * t.q;
+        }
+        // caught: a hand's trigger pulled with its palm at the ball (not the hand that just let go of it, for a moment)
+        for (int h = 0; h < 2; ++h) {
+            if (!in.hand[h].tracked || a.rawTrigger[h] < 0.55f) continue;
+            if (h == t.lastHand && now - t.releasedAt < 0.2) continue;
+            if (length(hp[h] - t.pos) > 0.17f) continue;
+            t.held = h;
+            t.pos = hp[h];
+            haptic(a, h, 0.35f, 0.03f);
+            break;
+        }
+    }
+    {   // (empty until a hand holds it, lit in 0.15 s; let go, it empties in 0.6 s: the owner, 2026-12-18, "if you aren't
+        // touching the ball it should still be empty and grow up to the current glow when you grab it")
+        const float want = t.held >= 0 ? 1.f : 0.f;
+        t.life += (want - t.life) * std::min(1.f, dt / (want > t.life ? 0.15f : 0.6f));
+    }
+    {   // (kept a unit turn)
+        Quat& q = t.q;
+        const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        if (n > 1e-6f) { q.x /= n; q.y /= n; q.z /= n; q.w /= n; } else q = Quat{};
+    }
+}
+// the button, and the ball: lit between a kept touch's whole flubber and a grabbed ball's full charge, no glow past its
+// shell (the owner: "somewhere between these two in the charged level, not full outer glow")
+static void drawToyBallAt(App& a, int pass, const Mat4& pre, bool mirrored);
+static void drawToyBall(App& a, int pass) {
+    const App::ToyBall& t = a.toy;
+    if (pass == 1 && toyButtonShown(a)) {
+        const Pose k = toyButtonPose(a);
+        const float bg[4] = {0.02f, 0.02f, 0.03f, 0.9f}, btn[4] = {0.10f, 0.03f, 0.03f, 0.95f}, hov[4] = {0.75f, 0.15f, 0.10f, 0.98f};
+        const float white[4] = {1, 1, 1, 1};
+        a.gfx.drawPanel(Mat4::fromPose(k * Pose{Quat{}, {0, 0, -0.002f}}, {kToyBtnW + 0.02f, kToyBtnH + 0.02f, 1}), bg);
+        a.gfx.drawPanel(Mat4::fromPose(k, {kToyBtnW, kToyBtnH, 1}), t.hover == 0 ? hov : btn);
+        a.gfx.drawText(t.on ? "PUT BALL AWAY" : "SUMMON BALL", k * Pose{Quat{}, {0, 0, 0.004f}}, 0.028f, white);
+        if (a.toy.hover == 0 && a.aimValid[a.pointerHand]) {   // (the laser's dot on it)
+            const Vec3 o = a.aim[a.pointerHand].p, d = a.aim[a.pointerHand].q.rotate({0, 0, -1}), nz = k.q.rotate({0, 0, 1});
+            const float den = dot(d, nz);
+            if (den < -1e-3f) {
+                const float laser[4] = {1.0f, 0.3f, 0.2f, 1};
+                a.gfx.drawSphere(o + d * (dot(k.p - o, nz) / den), 0.008f, laser, true);
+            }
+        }
+    }
+    if (t.on) drawToyBallAt(a, pass, Mat4::identity(), false);
+}
+// ...the ball itself, through pre (the builder's mirror: its reflection, mirrored; SEE BACK: moved, not mirrored)
+static void drawToyBallAt(App& a, int pass, const Mat4& pre, bool mirrored) {
+    const App::ToyBall& t = a.toy;
+    const int L = std::max(0, a.net.localIndex());
+    // (your SIDE COLOR's, as the builder has it now; STANDARD: your end's)
+    const float* sc = avatar::sideColorRGB(avatar::sideColorOf(a.myAvatar));
+    const float* tc = sc ? sc : a.sideRGB[L & 1];
+    static const char* shotLife = std::getenv("PA_SHOTTOYLIFE");   // (pictures only: read once, not per draw)
+    const float life = shotLife ? (float)atof(shotLife) : t.life;
+    auto P = [&](const Vec3& v) {
+        const float* m = pre.m;
+        return Vec3{m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12], m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13],
+                    m[2] * v.x + m[6] * v.y + m[10] * v.z + m[14]};
+    };
+    const float r = a.game.tun.projectileRadius * a.shutK;   // (drawn as the closed game ball is)
+    const float lv = 0.75f;   // (its charge: between the kept touch, 0.6, and grabbed, 1)
+    const float tt = float(nowSeconds() - a.startTime);
+    if (pass == 0 && a.ballPlates.valid()) {   // the plates
+        DrawParams cp;
+        cp.forceShader = SH_LIT;
+        cp.mirrored = mirrored;
+        for (int k = 0; k < 3; ++k) { cp.tintMul[k] = 0.022f + 0.03f * tc[k]; cp.emissiveAdd[k] = tc[k] * (0.002f + 0.006f * lv * life); }
+        const Model& pm = mirrored && a.ballPlatesFar.valid() ? a.ballPlatesFar : a.ballPlates;   // (the mirror's: as far as 1.7 m)
+        a.gfx.draw(pm, pre * Mat4::fromPose({t.q, t.pos}, {r, r, r}), cp, pass);   // (the plates' model: radius 1)
+    }
+    if (life > 0.01f) {   // the flubber, whole and steady, wobbling as it turns; growing from a spark as it's taken
+        const float rr = r * (0.30f + 0.34f * life) / 0.08f, amp = 0.06f + 0.08f * life;
+        const float w[3] = {amp * std::sin(tt * 5.3f), amp * std::sin(tt * 6.1f + 1.f), amp * std::sin(tt * 4.7f + 2.f)};
+        DrawParams fp;
+        for (int c = 0; c < 3; ++c) fp.tintMul[c] = tc[c] * (3.2f * 0.85f * lv + 2.6f * 0.8f) * life;
+        fp.uvOff[0] = wrapUV(tt * 0.55);
+        fp.uvOff[1] = wrapUV(tt * 0.37);
+        const Quat wq = Quat::axisAngle(normalize(Vec3{0.3f, 1.f, 0.2f}), tt * 1.3f);
+        fp.mirrored = mirrored;
+        a.gfx.draw(a.projectile, pre * Mat4::fromPose({t.q * wq, t.pos}, {rr * (1.f + w[0]), rr * (1.f + w[1]), rr * (1.f + w[2])}), fp, pass);
+    }
+    if (pass == 1 && life > 0.01f) {   // its light inside the plates, short of a grabbed ball's: no glow past the shell
+        const float flick = 0.85f + 0.15f * std::sin(tt * 23.f) * std::sin(tt * 7.3f);
+        const float in[4] = {tc[0], tc[1], tc[2], 0.35f * life};
+        a.gfx.drawSphere(P(t.pos), r * 0.75f, in, true);
+        const float lit[4] = {tc[0], tc[1], tc[2], 0.45f * flick * life};
+        a.gfx.drawSphere(P(t.pos), r * 0.97f, lit, true);
+    }
+}
+
 // THE DUGOUT'S VIEWS: a panel where the JOIN QUEUE kiosk is at a waiting spot (in front of you; at a view, a little
 // right and lower, out of the look down at the court), its CHANGE VIEW button pointed at or pressed by hand
 static Pose dugoutPanelPose(const App& a) {
@@ -15233,8 +16664,7 @@ static void drawQueueStation(App& a, int myPos, int queued, const std::string ne
     // the screen: to the player's right (the kiosk's +X) and a little nearer, at about eye height, turned toward
     // them (68 degrees) with its top tilted back, clear of the court ahead
     const float W = 0.62f, H = 0.27f;
-    const Pose sc = k * Pose{Quat::axisAngle({0, 1, 0}, deg2rad(-68.f)) * Quat::axisAngle({1, 0, 0}, deg2rad(-15.f)),
-                             {0.68f, 0.36f, 0.34f}};
+    const Pose sc = queueScreenPose(a);   // (THE FUSHIGI BALL's button under it)
     auto at = [&](float u, float v) { return sc * Pose{Quat{}, {u, v, 0.004f}}; };
     const float frame[4] = {0.25f, 0.30f, 0.38f, 0.9f};
     a.gfx.drawPanel(Mat4::fromPose(sc * Pose{Quat{}, {0, 0, -0.003f}}, {W + 0.015f, H + 0.015f, 1}), frame);
@@ -15366,6 +16796,9 @@ static void fairMatchNotice(App& a) {
     else if (t.bouncesNow() && (t.wallsClassic || t.curveAssist || t.aimOffWalls) && !t.wallsClassicNow() && !t.curveAssistNow() &&
              !t.aimOffWallsNow())
         what = "CLASSIC, CURVE ASSIST AND AIM OFF WALLS: OFF (A PLAYER NEEDS 0.3.27)";   // (0.3.27)
+    else if (t.roomOptionsNow() && ((t.ballGrowth >= 4 && t.ballGrowthNow() != 4) || (t.strikeSpeed >= 3 && t.strikeSpeedNow() != 3)))
+        what = "CLASSIC BALL: REGULATION (A PLAYER NEEDS 0.3.32)";   // (THE CLASSIC BALL, 0.3.32; HOMING is every room's
+                                                                     //  default, not a choice: straight returns go unsaid)
     else if (a.game.octagon() && t.teamMode != TEAMS_FFA && !t.blitzTeamsNow())
         what = "TEAMS: FREE-FOR-ALL (A PLAYER NEEDS 0.3.24)";   // (FIREBALL BLITZ in teams, 0.3.24)
     else if (a.game.octagon() && t.teamMode != TEAMS_FFA && a.game.teamsNow() == TEAMS_FFA)
@@ -15378,6 +16811,9 @@ static void fairMatchNotice(App& a) {
 
 static void drawRoomPeople(App& a, int pass) {
     const RoomInfo* rm = currentRoom(a);
+    if (!rm && pass == 1 && a.showNames && !a.shotNames[1].empty())   // (pictures, --names: the other player's tag, as in a room)
+        for (int p = 1; p < a.game.np; ++p)
+            if (a.game.pl[p].in.headTracked) drawNameTag(a, playerLabel(a, p), a.game.pl[p].in.head.p + Vec3{0, 0.36f, 0});
     if (!rm) return;
     const bool inTank = a.net.inRoom() && !a.net.localWaiting();
     const uint32_t me = a.net.session();
@@ -15551,7 +16987,8 @@ static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q,
             drawGauntlet(a, ps.in.avatar, M(Mat4::fromPose(pin.hand[h].grip) * mirror), hp2, pass, pin.hand[h].trigger, h,
                          ps.isBot ? 1.f : pin.hand[h].squeeze, false, pin.hand[h].bare,
                          ps.ball.state == BallState::Held && ps.ball.heldHand == h,   // (a bot holds on: botsHoldOn)
-                         foreOf(a, rigBase + p, bodied));   // (THE WRIST BENDS)
+                         foreOf(a, rigBase + p, bodied), -1,   // (THE WRIST BENDS)
+                         classicHeldBall(a, g, p, h, pin.hand[h].grip, false));   // (CLASSIC's jaws on its ball)
         }
         const Ball& b = ps.ball;
         if (pass == 1 && b.state != BallState::Dead && b.pos.y > 0.f && (rmini == nullptr || rmini->slot[p] || rmini->isBot(p))) {
@@ -17183,13 +18620,79 @@ static void floorBakePrep(App& a) {
     if (a.floor.valid() && a.gfx.leanEnvironment() && !useReflect(a) && !useGrade(a)) floorBakeReady(a);
 }
 
+// PASSTHROUGH: PORTAL (the owner, 2026-12-14): the line from the court's centre to your own spawner (your end; in FOUR
+// CORNERS and FIREBALL BLITZ your own corner, in DIAMOND your own point), and where along it the virtual side begins
+// (passthrough_look.h): v the far side's plane for DrawParams::portal, r its other side (your own). Its window (the
+// WIDTH and HEIGHT dials, the owner, 2026-12-14 evening): wFar for the far side's own things (seen only through it),
+// wCourt for the court (your side whole); open (w 0) with both dials at 100%
+static void portalPlanes(const App& a, float v[4], float r[4], float wFar[4], float wCourt[4]) {
+    const Game& g = a.game;
+    const int L = std::max(0, std::min(kMaxPlayers - 1, a.net.localIndex()));
+    float ux = g.tun.spawner[L].x, uz = g.tun.spawner[L].z;
+    const float len = std::sqrt(ux * ux + uz * uz);
+    if (len < 0.5f) { ux = L == 0 ? -1.f : 1.f; uz = 0.f; } else { ux /= len; uz /= len; }   // (no spawner off the middle)
+    const float home = g.tun.spawner[L].x * ux + g.tun.spawner[L].z * uz;
+    float farD = 0.f;
+    for (int p = 0; p < std::max(2, g.np) && p < kMaxPlayers; ++p)
+        if (p != L) farD = std::max(farD, -(g.tun.spawner[p].x * ux + g.tun.spawner[p].z * uz));
+    if (farD < 1.f) farD = home;   // (nobody else placed: as far as you are)
+    float start = 0.f, soft = 1.f;
+    ptlook::portalPlane(a.ptPortal, home, farD, start, soft);
+    v[0] = ux; v[1] = uz; v[2] = start; v[3] = soft;
+    r[0] = -ux; r[1] = -uz; r[2] = -start; r[3] = soft;   // (1 - the far side's share)
+    float halfW = 0.f, top = 0.f;   // (the classic court 5 m across, 4.2 m to its roof; the wider rooms 8 m across)
+    ptlook::portalWindow(a.ptPortalW, a.ptPortalH, g.arenaKind == ARENA_CLASSIC ? 2.5f : 4.0f, 4.2f, halfW, top);
+    const bool open = halfW <= 0.f && top <= 0.f;
+    wFar[0] = wCourt[0] = halfW; wFar[1] = wCourt[1] = top; wFar[2] = wCourt[2] = 0.12f;
+    wFar[3] = open ? 0.f : 1.f; wCourt[3] = open ? 0.f : 2.f;
+}
+
+// PORTAL's window drawn: a thin glowing frame where it stands, so it reads as a portal and not a cut (the open sides
+// none; a side left open still has its corner posts up to the court's roof)
+static void drawPortalFrame(App& a, const float v[4], const float w[4]) {
+    if (w[3] <= 0.f) return;
+    const float ux = v[0], uz = v[1], px = -uz, pz = ux;   // (across the court)
+    const float hw = w[0] > 0.f ? w[0] : (a.game.arenaKind == ARENA_CLASSIC ? 2.5f : 4.0f), top = w[1] > 0.f ? w[1] : 4.2f;
+    const Vec3 c{ux * v[2], 0.01f, uz * v[2]};
+    const Vec3 pts[5] = {c + Vec3{-px * hw, 0, -pz * hw}, c + Vec3{-px * hw, top, -pz * hw}, c + Vec3{px * hw, top, pz * hw},
+                         c + Vec3{px * hw, 0, pz * hw}, c + Vec3{-px * hw, 0, -pz * hw}};
+    const float glow[4] = {0.35f, 1.0f, 1.25f, 1};
+    if (w[0] > 0.f) a.gfx.drawRibbon(pts, 4, 0.04f, glow, false);   // (the left post, the top, the right post)
+    else a.gfx.drawRibbon(pts + 1, 2, 0.04f, glow, false);         // (the width open: the top alone)
+}
+
+static void drawWorld(App& a, int pass);
+// ROOM AT EDGES and PEEK: the world toward the room (not the menus). PEEK: KEEP BALL (the owner, 2026-12-14): the ball,
+// the players and bots and the strike zones were left out of the world so far (Renderer::setKeepPhase); now drawn again
+// over the fade, whole, so they stay as solid as they were
+static void fadeWorldToRoom(App& a) {
+    a.gfx.fadeToRoom(a.ptFadeNow);
+    if (a.keepRedraw || !a.gfx.keepPhaseNow()) return;
+    a.gfx.setKeepPhase(2);
+    a.keepRedraw = true;
+    drawWorld(a, 0);
+    drawWorld(a, 1);
+    a.keepRedraw = false;
+    a.gfx.setKeepPhase(0);
+    a.gfx.setKeeper(false);
+}
+
 static void drawWorld(App& a, int pass) {
     if (a.spectating && !a.watchIp) { drawHub(a, pass); return; }
+    // the things that stay solid (Renderer::setKeeper; marked round them below): in a passthrough view they cover the
+    // room (the owner, 2026-12-14: "the arena and its contents become transparent as well": the ball, its shell, the
+    // strike-zone rings were glows, light added over the room with nothing of it hidden, and the zone's frost 30%)
+    a.gfx.setKeeper(false);
+    a.gfx.setSolidKeepers(!a.rttPass && (a.mrView || a.ptFadeNow > 0.f));
+    if (!a.keepRedraw) a.gfx.setKeepPhase(!a.rttPass && a.ptFadeNow > 0.f && a.ptRevealKeep ? 1 : 0);   // (PEEK: KEEP BALL)
     Game& g = a.game;
     const int L = a.net.localIndex();
     DrawParams dp;
     const float now = float(nowSeconds() - a.startTime);
     const int ptm = a.mrView ? a.ptMode : PT_OFF;
+    const bool portal = ptm == PT_PORTAL;   // PORTAL: the stadium, the court and all on the far side whole; your room on your side
+    float portalV[4] = {0, 0, 0, 0}, portalR[4] = {0, 0, 0, 0}, winFar[4] = {0, 0, 0, 0}, winCourt[4] = {0, 0, 0, 0};
+    if (portal) portalPlanes(a, portalV, portalR, winFar, winCourt);
     const int only = a.onlyPlayer;   // the win screen's close-ups: one player alone
     const bool keyBg = a.viewLayer >= 3 || only >= 0, minimal = a.viewLayer >= 2 || only >= 0, noWalls = a.viewLayer >= 1;
     const bool outline = ((ptm == PT_OUTLINE) || noWalls) && a.courtOutline.valid();
@@ -17300,12 +18803,13 @@ static void drawWorld(App& a, int pass) {
                 drawGauntlet(a, look, R * Mat4::fromPose(vin.hand[h].grip) * mirror, hp, pass, vin.hand[h].trigger, h,
                              vin.hand[h].squeeze, false, vin.hand[h].bare,
                              g.pl[p].ball.state == BallState::Held && g.pl[p].ball.heldHand == h,
-                             foreOf(a, floorRig(a, p), bodied));   // (THE WRIST BENDS)
+                             foreOf(a, floorRig(a, p), bodied), -1,   // (THE WRIST BENDS)
+                             classicHeldBall(a, g, p, h, vin.hand[h].grip, true));   // (CLASSIC's jaws on its ball)
             }
         }
         a.gfx.reflFadeAll[0] = a.gfx.reflFadeAll[1] = 0.f;
     }
-    if (pass == 1 && a.floor.valid() && !exp && !(a.mrView && a.ptFloor <= 0.01f) && !keyBg) {
+    if (pass == 1 && a.floor.valid() && !exp && !(a.mrView && !portal && a.ptFloor <= 0.01f) && !keyBg) {
         // glossy floor: mirrored light sources (and the balls) seen through the semi-transparent floor
         if (reflect && !minimal) {
             // The bake is the full, regulation-square open arena with its default ends.
@@ -17376,6 +18880,14 @@ static void drawWorld(App& a, int pass) {
                 sp.skip = a.floorSidesSkip;
                 drawCourtModel(a, a.floorSides, Mat4::identity(), sp, 1);
             }
+        } else if (portal && !drop(PROF_FLOOR)) {   // PORTAL: the far side's floor as in the stadium, yours COURT FLOOR
+            DrawParams ff = fp;
+            ff.alphaMul = 0.80f;
+            ff.portal = portalV;
+            ff.portalWin = winFar;
+            drawCourtModel(a, a.floor, Mat4::identity(), ff, 1);
+            fp.portal = portalR;
+            if (a.ptFloor > 0.01f) drawCourtModel(a, a.floor, Mat4::identity(), fp, 1);
         } else if (!drop(PROF_FLOOR)) drawCourtModel(a, a.floor, Mat4::identity(), fp, 1);
     }
     if (!a.mrView && !minimal && !keyBg && !drop(PROF_ENV)) drawDeck(a, pass);   // THE DECK: solid out to the stands
@@ -17383,6 +18895,15 @@ static void drawWorld(App& a, int pass) {
     // its sharpness; the owner, 2026-12-01, "try the stadium change": watched, it dropped to 86 a second and the
     // picture to its lowest step)
     if (!a.mrView && !minimal && !drop(PROF_ENV) && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.environment, outside, dp, pass);   // PASSTHROUGH: your room instead
+    if (portal && !minimal && !drop(PROF_ENV)) {   // PORTAL: the stadium on the far side, over a dark box (nothing of the room there)
+        DrawParams ep = dp;
+        ep.portal = portalV;
+        ep.portalWin = winFar;
+        a.gfx.draw(a.environment, outside, ep, pass);
+        const float dark[3] = {0.01f, 0.012f, 0.02f};   // (the stadium's clear colour)
+        if (pass == 0) a.gfx.drawBackdrop(portalV, dark, winFar);
+        if (pass == 1) drawPortalFrame(a, portalV, winFar);
+    }
     if (cutOn) a.gfx.setCut(cutN, cutPl, cutY0, 1.f, 0.14f, cutRoof);
     if (keyBg || drop(PROF_ARENA)) {
         // (nothing of the court)
@@ -17393,6 +18914,7 @@ static void drawWorld(App& a, int pass) {
     } else {
         DrawParams ap;
         ap.glassMul = a.mrView ? a.ptGlass : 1.f;   // PASSTHROUGH: GLASS WALLS
+        if (portal) { ap.portal = portalV; ap.portalWin = winCourt; }   // (PORTAL's window: your side whole, the far side through it)
         if (isDesktop(a) || a.shotGlass) ap.glowMul = a.dcGlass;   // (the PC spectator's ARENA GLASS)
         drawCourtModel(a, a.arena, Mat4::identity(), ap, pass);
     }
@@ -17448,17 +18970,20 @@ static void drawWorld(App& a, int pass) {
     if (pass == 1 && !drop(PROF_GLOWS)) {
         DrawParams xp;
         xp.uvOff[0] = wrapUV(now * 0.035);   // crowd lights twinkle (env_fx = crowd lights only; they sample a scrolling twinkle strip)
-        if (!a.mrView && !minimal && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.envFx, outside, xp, 1);   // (a replay: no stadium)
+        if (portal) { xp.portal = portalV; xp.portalWin = winFar; }   // (PORTAL: the far side's crowd lights)
+        if ((!a.mrView || portal) && !minimal && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.envFx, outside, xp, 1);   // (a replay: no stadium)
         DrawParams cp;   // static glow layers: light halos, holographic rings, end-zone energy, light beams
         DrawParams cg = cp;   // (the court's: the PC spectator's ARENA GLASS fades its hexagons and end-zone rings)
         if (isDesktop(a) || a.shotGlass) cg.glowMul = a.dcGlass;
+        if (portal) { cg.portal = portalV; cg.portalWin = winCourt; }   // (PORTAL's window: the far court's glow outside it gone)
         if (drop(PROF_BACKHEX))   // (GPU PROFILE: the back walls' hex, the thin sections at the back walls)
             for (size_t k = 0; k < a.courtFx.secMin.size() && k < 64; ++k)
                 if (a.courtFx.secMax[k].x - a.courtFx.secMin[k].x < 0.05f && std::fabs(a.courtFx.secMin[k].x) > 9.4f) cg.skip |= 1ull << k;
         if (cutOn) a.gfx.setCut(cutN, cutPl, cutY0, 1.f, 0.14f, cutRoof);
         if (!outline && !minimal && !exp) drawCourtModel(a, a.courtFx, Mat4::identity(), cg, 1);
         if (cutOn) a.gfx.setCut(0, nullptr, 0, 0, 0);
-        if (!a.mrView && !minimal && a.stadiumFx.valid() && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.stadiumFx, outside, cp, 1);
+        if (portal) { cp.portal = portalV; cp.portalWin = winFar; }
+        if ((!a.mrView || portal) && !minimal && a.stadiumFx.valid() && (!a.rpPass || a.rpStadium)) a.gfx.draw(a.stadiumFx, outside, cp, 1);
         // (no energy pulses along the neon any more: hidden inside the old thick tubes, they showed as streamers along the
         // soft lines; the owner, 2026-12-05: "how about we remove them instead of hiding them")
     }
@@ -17510,6 +19035,7 @@ static void drawWorld(App& a, int pass) {
             a.gfx.drawRibbon(arc, n, 0.0165f, clock <= 0.f ? red : col, false);
         }
     }
+    a.gfx.setKeeper(true);   // (from here to the strike zones: the players, their hands and shields, the balls, the zones)
     bool anyoneWatched = a.watchRoom.botMask != 0 || !a.watchRoom.members.empty();
     for (int p = 0; p < kMaxPlayers; ++p) anyoneWatched |= a.watchRoom.slot[p] != 0;
     for (int p = 0; p < g.np; ++p) {
@@ -17571,6 +19097,23 @@ static void drawWorld(App& a, int pass) {
             Pose headPose{headQ, hpose.p - headQ.rotate(Vec3{0, 1.66f, 0})};
             a.gfx.draw(a.head, Mat4::fromPose(headPose), bp, pass);
         }
+        // YOUR GAUNTLETS AS THE MIRROR SHOWS THEM (the owner, 2026-12-14, in the builder: "when i look down at my hands,
+        // the gauntlet doesn't match the mirror's gauntlet"): your own hands, drawn with no body, had no arm, so their
+        // cuffs stayed fixed straight on the hand, hollow, while your reflection's turned with the forearm (THE WRIST
+        // BENDS, 0.3.30) round the forearm in it. Now an arm worked out for your hands alone (kOwnHandsRig), the cuffs
+        // turned with it and a short forearm drawn in each (drawAvatarBody's foreOnly; none in a bare hand: the hand
+        // tracking draws its own). Your hands stay where they are tracked. Drawing only
+        const bool ownHands = p == L && ((!a.viewing && !a.rpPass) || a.shotBare);
+        const avatar::RigState* myArm = nullptr;
+        if (ownHands && !bodied && !a.noBend && !a.avModels.empty() && (vin.hand[0].tracked || vin.hand[1].tracked) &&
+            !drop(PROF_PLAYERS) && !(!a.viewing && drop(PROF_OWNHANDS))) {
+            int mask = 0;
+            for (int h = 0; h < 2; ++h)
+                if (vin.hand[h].tracked && !vin.hand[h].bare && !a.noOwnForearms) mask |= 1 << h;
+            g_ownForeDrawn = 0;
+            drawAvatarBody(a, vin, p, pass, Mat4::identity(), false, false, 0, kOwnHandsRig, nullptr, mask);
+            myArm = foreOf(a, kOwnHandsRig, true);
+        }
         for (int h = 0; h < 2 && !drop(PROF_PLAYERS) && !(p == L && !a.viewing && drop(PROF_OWNHANDS)); ++h) {
             if (!vin.hand[h].tracked) continue;
             Mat4 grip = Mat4::fromPose(vin.hand[h].grip);
@@ -17583,17 +19126,41 @@ static void drawWorld(App& a, int pass) {
             else { hp.tintMul[0] = 0.6f + 0.4f * teamCol[p][0]; hp.tintMul[1] = 0.6f + 0.4f * teamCol[p][1]; hp.tintMul[2] = 0.6f + 0.4f * teamCol[p][2]; }
             // (your own hand as the headset poses it, live only: a replay of you is drawn as it was, never with your
             // fingers of now, and so is a clip made from it; review 2026-12-03)
-            const bool ownHand = p == L && ((!a.viewing && !a.rpPass) || a.shotBare);
+            const bool ownHand = ownHands;
             drawGauntlet(a, look, grip * mirror, hp, pass, vin.hand[h].trigger, h, vin.hand[h].squeeze, ownHand,
                          vin.hand[h].bare,   // (BARE HANDS: no controller in a bare hand, anyone's)
                          ps.ball.state == BallState::Held && ps.ball.heldHand == h,   // (the tether: its ball held)
-                         foreOf(a, courtRig(a, p), bodied));   // (THE WRIST BENDS: the arms drawn above, this frame)
+                         ownHand && !bodied ? myArm   // (YOUR GAUNTLETS AS THE MIRROR SHOWS THEM)
+                                            : foreOf(a, courtRig(a, p), bodied),   // (THE WRIST BENDS: the arms drawn above, this frame)
+                         bodied || (ownHand && myArm && (g_ownForeDrawn & (1 << h))) ? 1 : 0,   // (CLASSIC's cuff: an arm in it?)
+                         classicHeldBall(a, g, p, h, vin.hand[h].grip, true));   // (CLASSIC's jaws on its ball)
+            // (GAUNTLET FX: the CLASSIC gauntlet's armed hand's catch rays and rings, anyone's within FAR AWAY; bare too)
+            if (pass == 1 && gauntletfx::shows(avatar::gauntletOf(look)) && !hp.distant && ps.ball.state != BallState::Dead &&
+                gauntletfx::armed(vin.hand[h].tracked, vin.hand[h].trigger, ps.ball.state == BallState::Held))
+                drawCatchRays(a, vin.hand[h].grip, h, hp.channels ? hp.channels[avatar::CH_GLOW] : teamCol[p], p * 2 + h);
             if (ps.hands[h].shieldUp) {
                 DrawParams sp;
                 sp.tintMul[0] = teamCol[p][0]; sp.tintMul[1] = teamCol[p][1]; sp.tintMul[2] = teamCol[p][2];
                 sp.emissiveAdd[0] = teamCol[p][0] * 0.4f; sp.emissiveAdd[1] = teamCol[p][1] * 0.4f; sp.emissiveAdd[2] = teamCol[p][2] * 0.4f;
                 sp.alphaMul = 0.7f;
                 a.gfx.draw(a.shield, grip * Mat4::fromPose(g.shieldLocal(h)) * shieldSizeM(g) * g_plateLocal, sp, pass);
+                if (pass == 1 && gauntletfx::shows(avatar::gauntletOf(look))) {   // (CLASSIC's SHIELD: its ring)
+                    // (on the pane, centred square off the shield's mount on the back of the glove, as drawn this frame:
+                    // the fist's or round the controller; else where the fist's would be)
+                    const Pose sl = g.shieldLocal(h);
+                    const Vec3 o = mulPoint(grip, sl.p), n = normalize(mulPoint(grip, sl.p + sl.q.rotate({0, 1, 0})) - o);
+                    const int hh = h & 1;
+                    Vec3 m = mulPoint(grip * mirror * Mat4::fromPose(avatar::fistPose()), kClassicMountFist);
+                    if (nowSeconds() - a.classicMountSeen[p][hh] < 0.1) {
+                        const Vec3 c = a.classicMountGm[p][hh];
+                        m = vin.hand[h].grip.transform({h == 0 ? -c.x : c.x, c.y, c.z});
+                    }
+                    const Vec3 ring = m + n * dot(o - m, n);
+                    const float* tc = teamCol[p];
+                    const float rc[4] = {tc[0] * 0.9f, tc[1] * 0.9f, tc[2] * 0.9f, 1};
+                    a.gfx.drawSpriteFlat(ring + n * 0.003f, kClassicShieldRing, rc, n, 1);
+                    a.gfx.drawSpriteFlat(ring - n * 0.003f, kClassicShieldRing * 0.86f, rc, n, 1);
+                }
             }
             // (BARE HANDS: the glass fits a fist, so it fades as a bare hand opens: the owner, 2026-12-05, on MOJO: "the
             // fingers go through the knuckle guards when they open, just a little weird looking". Drawn only: the guard
@@ -17607,21 +19174,23 @@ static void drawWorld(App& a, int pass) {
                 kp.tintMul[0] = 0.75f + 0.25f * teamCol[p][0]; kp.tintMul[1] = 0.75f + 0.25f * teamCol[p][1]; kp.tintMul[2] = 0.75f + 0.25f * teamCol[p][2];
                 kp.emissiveAdd[0] = teamCol[p][0] * 0.06f; kp.emissiveAdd[1] = teamCol[p][1] * 0.06f; kp.emissiveAdd[2] = teamCol[p][2] * 0.06f;
                 kp.alphaMul = 0.35f * shut;
-                // (THE KNUCKLE SHIELD: round the front of whichever fist drawGauntlet draws; the left mirrored)
+                // (THE KNUCKLE SHIELD: round the front of whichever fist drawGauntlet draws, where it draws it; the left
+                // mirrored)
                 const int gk = avatar::gauntletOf(look);
+                const Mat4 gmv = grip * mirror * handMoved(a, look, h, ownHand, vin.hand[h].bare, foreOf(a, courtRig(a, p), bodied));
                 Mat4 mx = Mat4::identity();
                 if (h == 0) mx.m[0] = -1;
                 const bool round = roundGauntlet(a, gk, h, vin.hand[h].bare);   // (a plate round the controller: as the CONTROLLER's)
                 if (!round && avatar::plateGauntlet(gk) && a.gauntletHand[gk].valid() && a.gauntletCuff[gk].valid() &&
                     a.plateShield.valid()) {
-                    a.gfx.draw(a.plateShield, grip * mirror, kp, pass);
+                    a.gfx.draw(a.plateShield, gmv, kp, pass);
                 } else if ((round || (gk == 3 && (a.ctlModel[h].valid() || vin.hand[h].bare) && a.ctlHand.valid())) && a.ctlShield.valid()) {
-                    a.gfx.draw(a.ctlShield, grip * mirror * ctlInHand(a, h) * mx, kp, pass);
+                    a.gfx.draw(a.ctlShield, gmv * ctlInHand(a, h) * mx, kp, pass);
                 } else if (&gauntletOf(a, look) == &a.lancer && a.ctlShield.valid()) {   // (THE LANCER: a little back)
-                    a.gfx.draw(a.ctlShield, grip * mirror * ctlInHand(a, h) * mx *
+                    a.gfx.draw(a.ctlShield, gmv * ctlInHand(a, h) * mx *
                                    Mat4::fromPose({Quat{}, normalize(kCtlShieldD) * -kLancerShieldBack}), kp, pass);
                 } else {
-                    a.gfx.draw(a.knuckle, grip * mirror * knuckleShift(g) * g_knuckleLocal, kp, pass);
+                    a.gfx.draw(a.knuckle, gmv * knuckleShift(g) * g_knuckleLocal, kp, pass);
                 }
             }
             if (a.shotHitboxes && pass == 1) {   // (pictures: what hits, over what is drawn)
@@ -17696,6 +19265,68 @@ static void drawWorld(App& a, int pass) {
                 for (int c = 0; c < 3; ++c) bp.tintMul[c] = 2.0f * (0.65f * fire[c] + 0.35f * teamCol[p][c]);
             }
             float s = b.scale * (g.tun.projectileRadius / 0.08f);   // visual sphere is 8 cm; collision radius 10 cm
+            // (THE BALL OPENS: once a frame, toward open in flight, closed otherwise; eased as drawn)
+            {
+                const double tn = nowSeconds();
+                const float dtO = clampf(float(tn - a.ballOpenAt[p]), 0.f, 0.1f);
+                a.ballOpenAt[p] = tn;
+                const bool wantOpen = b.state == BallState::Flying;
+                a.ballOpen[p] = wantOpen ? std::min(1.f, a.ballOpen[p] + dtO / 0.5f) : std::max(0.f, a.ballOpen[p] - dtO / 0.3f);
+                // (THE BALL'S LIFE: dark and empty at rest; a glove near it wakes it, a touch more; in hand alive; on the way
+                // home alive and rolling toward you; rising in 0.15 s, settling in 0.6 s)
+                const bool mine = p == a.net.localIndex() && !a.rpPass;
+                float want = 0.f;   // (off: empty, the owner, 2026-12-18: "when it's off, could it look empty")
+                if (b.state == BallState::Held) want = b.charged ? 0.85f : 0.55f;
+                else if (b.state == BallState::Returning) want = harmless ? 0.3f : 0.75f;
+                else if (b.state == BallState::Flying) want = 1.f;
+                // (a glove's reach or touch, a knock: no life yet, only the strike trying to catch: THE FLUBBER)
+                float spark = 0.f;
+                if (b.state == BallState::Idle || b.state == BallState::Spawning) {
+                    if (mine && (a.teeTouch[0] || a.teeTouch[1])) spark = 1.f;
+                    else if (mine && (a.reachCue[0] || a.reachCue[1])) spark = 0.35f;
+                    if (mine && g.grabbable(b) && length(a.teeNudge.off) > 0.004f) spark = 1.f;   // (knocked)
+                }
+                a.ballLife[p] += (want - a.ballLife[p]) * std::min(1.f, dtO / (want > a.ballLife[p] ? 0.15f : 0.6f));
+                a.ballSpark[p] += (spark - a.ballSpark[p]) * std::min(1.f, dtO / (spark > a.ballSpark[p] ? 0.05f : 0.35f));
+                if (!a.shotSpark)
+                    a.ballWarm[p] = spark >= 0.99f ? std::min(1.f, a.ballWarm[p] + dtO / 0.8f) : std::max(0.f, a.ballWarm[p] - dtO / 0.35f);
+                // (THE BALL TURNS WITH THE HAND: held, the plates turn as the hand does, not left facing the court while
+                // the hand turns round them: the owner, 2026-12-18, "your hand rotates around the ball")
+                if (!a.rpPass && b.state == BallState::Held && b.heldHand >= 0 && b.heldHand < 2 && vin.hand[b.heldHand].tracked) {
+                    const Quat gq = vin.hand[b.heldHand].grip.q;
+                    if (a.heldGripHand[p] == b.heldHand) {
+                        // (onto the ball's outermost turn: with BALL FEEL SPIN VISIBLE on, its spin's turn is drawn
+                        // outside ballRoll, and a turn given ballRoll went round the wrong axis: the owner's MOJO,
+                        // ballfeel=14, "the fushigi mode is still happening")
+                        Quat& q = (g.tun.ballFeel & BALL_SPIN) ? a.ballQ[p] : a.ballRoll[p];
+                        q = gq * a.heldGripQ[p].conj() * q;
+                        const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);   // (kept a unit turn)
+                        q.x /= n; q.y /= n; q.z /= n; q.w /= n;
+                    }
+                    a.heldGripQ[p] = gq;
+                    a.heldGripHand[p] = b.heldHand;
+                } else if (!a.rpPass) a.heldGripHand[p] = -1;
+                if (b.state == BallState::Returning) {   // (rolling home: about two and a half turns a second, toward you)
+                    const Vec3 hv{b.vel.x, 0.f, b.vel.z};
+                    const float hl = length(hv);
+                    if (hl > 0.05f) {
+                        Quat& q = (g.tun.ballFeel & BALL_SPIN) ? a.ballQ[p] : a.ballRoll[p];   // (as the hand's turn: outermost)
+                        q = Quat::axisAngle(normalize(cross(Vec3{0, 1, 0}, hv)), 15.f * dtO) * q;
+                        const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);   // (kept a unit turn)
+                        q.x /= n; q.y /= n; q.z /= n; q.w /= n;
+                    }
+                }
+            }
+            const float life = a.ballLife[p];
+            // (THE FLUBBER: striking, the light catches in short random bursts, about 16 a second, now and then a bigger one)
+            float strike = 0.f;
+            if (a.ballSpark[p] > 0.01f) {
+                const uint32_t tk = (uint32_t)(float(nowSeconds() - a.startTime) * 16.f);
+                const uint32_t sd = fxHash(tk * 977u + (uint32_t)p * 31u);
+                const bool on = a.shotSpark || fxRnd(sd, 1) < 0.18f + 0.3f * a.ballSpark[p] + 0.5f * a.ballWarm[p];   // (warming: catching more)
+                if (on) strike = a.ballSpark[p] * (fxRnd(sd, 3) < 0.15f || a.shotSpark ? 1.f : 0.35f + 0.45f * fxRnd(sd, 2));
+            }
+            const float open = a.ballOpen[p] * a.ballOpen[p] * (3.f - 2.f * a.ballOpen[p]);
             if (b.state == BallState::Spawning) {
                 float r = clampf((b.pos.y - g.tun.spawnLauncherHeight) / std::max(0.05f, g.idlePoint(p).y - g.tun.spawnLauncherHeight), 0.f, 1.f);
                 s *= 0.35f + 0.65f * std::min(1.f, r * 2.5f);
@@ -17723,6 +19354,47 @@ static void drawWorld(App& a, int pass) {
             // (a bot's ball in its fist as drawn: its arm turns through a throw, its rules' hand doesn't, Game::handPose)
             if (b.state == BallState::Held && ps.isBot && b.heldHand >= 0 && b.heldHand < 2 && !((feel & BALL_WEIGHT) && a.heldVisOn[p]))
                 bpos = vin.hand[b.heldHand].grip.transform(g.holdLocal(b.heldHand));
+            // CLASSIC'S CRADLE (the owner, 2026-12-16: "In front, between prongs"): a ball held in a CLASSIC hand drawn
+            // where its prongs clamp it, out in front of the knuckles (drawClassicJaws, just now, this hand: the hand
+            // drawn, its gauntlet CLASSIC); drawing only, the game holds it in the palm. Thrown or dropped, it eases
+            // from there onto its way in kCradleEase
+            if (b.state == BallState::Held && b.heldHand >= 0 && b.heldHand < 2) {
+                const int hh = b.heldHand;
+                if (nowSeconds() - a.cradleSeen[p][hh] < 0.1) {
+                    const Vec3 c = a.cradleGm[p][hh];
+                    const Vec3 at = vin.hand[hh].grip.transform({hh == 0 ? -c.x : c.x, c.y, c.z});
+                    a.cradleOff[p] = at - bpos;
+                    a.cradleLast[p] = nowSeconds();
+                    bpos = at;
+                } else {
+                    // (THE BALL ON THE GLOVE: the closed ball's solid plates swallowed the fingers, its centre 8 cm out of
+                    // the palm and its radius 10: the owner, 2026-12-18, "the ball seems to clip through the gauntlets".
+                    // Drawn pushed out of the palm by kOnGlove, resting on the fingers; the game holds it where it did,
+                    // and thrown or dropped it eases onto its way as the cradle's does)
+                    const float kOnGlove = 0.045f - (1.f - a.shutK) * g.ballRadius(p);   // (a smaller closed ball: nearer the palm)
+                    const Vec3 hl = g.holdLocal(hh);
+                    const float n = length(hl);
+                    if (n > 1e-3f) {
+                        const Vec3 off = vin.hand[hh].grip.q.rotate(hl * (kOnGlove * (1.f - a.ballOpen[p]) / n));
+                        a.cradleOff[p] = off;
+                        a.cradleLast[p] = nowSeconds();
+                        bpos = bpos + off;
+                    }
+                }
+            } else if (a.cradleLast[p] > 0.0) {
+                constexpr float kCradleEase = 0.12f;
+                const float t = float(nowSeconds() - a.cradleLast[p]) / kCradleEase;
+                if (t < 1.f) bpos = bpos + a.cradleOff[p] * ((1.f - t) * (1.f - t));
+                else a.cradleLast[p] = 0.0;
+            }
+            // (GAUNTLET FX: the CLASSIC gauntlet's catch, drawn gliding from where it was caught into the hand; not in a
+            // replay)
+            if (classicFxFor(a, p) && !a.rpPass && b.state == BallState::Held && a.glideAt[p] > 0.0) {
+                const float since = a.shotGlide >= 0.f ? a.shotGlide : float(nowSeconds() - a.glideAt[p]);
+                if (gauntletfx::gliding(since)) bpos = a.glideFrom[p] + (bpos - a.glideFrom[p]) * gauntletfx::glide(since);
+            }
+            // (THE TEE NUDGE: your ball on its stand, rocked by your touch; drawing only, your view only)
+            if (p == a.net.localIndex() && !a.rpPass && g.grabbable(b)) bpos += a.teeNudge.off;
             const Quat turn = (feel & BALL_SPIN) ? a.ballQ[p] : Quat{};
             Mat4 m = Mat4::fromPose({Quat{}, bpos}) * squash * Mat4::fromPose({turn, {0, 0, 0}}, {s, s, s});
             {
@@ -17730,18 +19402,59 @@ static void drawWorld(App& a, int pass) {
                 float tt = float(nowSeconds() - a.startTime);
                 pp.uvOff[0] = wrapUV(tt * 0.21 + a.trail[p].spinAngle * 0.05);
                 pp.uvOff[1] = wrapUV(tt * 0.13);
-                a.gfx.draw(a.projectile, m, pp, pass);
+                if (open > 0.01f) a.gfx.draw(a.projectile, Mat4::fromPose({Quat{}, bpos}) * squash * Mat4::fromPose({turn, {0, 0, 0}}, {s * open, s * open, s * open}), pp, pass);
             }
-            {   // the shell fragments spin with the ball (VFX_Projectile_Shell)
+            if (open > 0.01f) {   // the shell fragments spin with the ball (VFX_Projectile_Shell); (THE BALL OPENS: in flight)
                 float sl = length(b.spin);
                 Quat sq = (feel & BALL_SPIN) ? a.ballQ[p] : sl > 1e-3f ? Quat::axisAngle(b.spin / sl, a.trail[p].spinAngle) : Quat{};
                 // (its glow: the shell reaches 25% past what hits; on a grown ball no more than 2.5 cm past it, as on a
                 // regulation one, so a big ball doesn't look as if it touched what it didn't: the owner, 2026-11-26)
                 const float hr = g.ballRadius(p);
-                const float ss = s * ((feel & BALL_TRUE) ? 1.f : std::min(1.f, (hr + 0.025f) / (1.25f * std::max(hr, 1e-3f))));
+                const float ss = open * s * ((feel & BALL_TRUE) ? 1.f : std::min(1.f, (hr + 0.025f) / (1.25f * std::max(hr, 1e-3f))));
                 a.gfx.draw(a.shell, Mat4::fromPose({Quat{}, bpos}) * squash * Mat4::fromPose({sq, {0, 0, 0}}, {ss, ss, ss}), bp, pass);
             }
-            if ((feel & BALL_CORE) && pass == 0) {   // (BALL FEEL CORE SOLID: a lit core inside the plasma, 62% of what hits)
+            if (pass == 0 && open < 0.99f) {   // (THE BALL OPENS: closed, a lit solid charged ball as big as it hits, shrinking
+                DrawParams cp;                 // into the plasma as it opens)
+                cp.forceShader = SH_LIT;
+                // (dark gunmetal with a hint of the team's colour, their folds in their own shadow; THE BALL'S LIFE lights them
+                // a little from inside)
+                for (int k = 0; k < 3; ++k) { cp.tintMul[k] = 0.022f + 0.03f * teamCol[p][k]; cp.emissiveAdd[k] = teamCol[p][k] * (0.002f + 0.006f * life); }
+                const float cs = (s / std::max(1e-4f, vis)) * 0.08f * (1.f - open) * a.shutK;   // (the plates shrink into the plasma as it opens)
+                // (past kPlatesNear the light plates: a ball across the court is a few pixels, its 22 thousand triangles
+                // wasted; a Quest 2's or PICO's GPU was 93-96% busy before them)
+                constexpr float kPlatesNear = 1.0f;   // (the two side by side at a metre: alike; held, in reach: full)
+                // (from the eye this pass draws for: a replay's or spectator's camera, not the player's head; the
+                // picture switches read once; the 0.3.32 review)
+                static const bool shotNear = std::getenv("PA_SHOTNEARPLATES") != nullptr, shotFar = std::getenv("PA_SHOTFARPLATES") != nullptr;
+                const bool farB = length(bpos - a.gfx.eyePos()) > kPlatesNear * std::max(1.f, b.scale) && a.ballPlatesFar.valid() && !shotNear;
+                const Model& pm = farB || shotFar ? a.ballPlatesFar : a.ballPlates;
+                if (pm.valid()) a.gfx.draw(pm, Mat4::fromPose({Quat{}, bpos}) * squash * Mat4::fromPose({turn * a.ballRoll[p], {0, 0, 0}}, {cs, cs, cs}), cp, pass);
+            }
+            const float flub = std::max(life, std::max(strike * 0.6f, a.ballWarm[p] * 0.7f)) * (1.f - open);
+            if (flub > 0.01f && !harmless) {   // THE FLUBBER: the plasma inside the plates, between their floor (0.92 of what
+                // hits) and their outside, wobbling as it turns; striking, flickering and unsettled; held, steady and whole
+                const float tt = float(nowSeconds() - a.startTime);
+                const float hitR = s / std::max(1e-4f, vis) * 0.08f * a.shutK;
+                // (the owner, 2026-12-18: "oh i liked this ball not solid black core, i thought the flubber plasma centered
+                // inside would come out nice": the shell hollow, the flubber floating in its middle, seen through the seams)
+                const float settle = std::max(clampf(life / 0.6f, 0.f, 1.f), a.ballWarm[p]);   // (formed: 1; only striking: 0, small and jumpy)
+                const uint32_t tk = (uint32_t)(tt * 16.f);
+                const uint32_t sd = fxHash(tk * 613u + (uint32_t)p * 17u);
+                // (formed: about two thirds of the ball, a blob bulging and turning; striking: a small flare that jumps)
+                const float rr = hitR * (0.30f + 0.12f * strike + (0.64f - 0.30f) * settle) / 0.08f;
+                const float amp = 0.06f + 0.08f * settle;
+                const float w[3] = {amp * std::sin(tt * 5.3f + p), amp * std::sin(tt * 6.1f + 1.f + p), amp * std::sin(tt * 4.7f + 2.f + p)};
+                const Vec3 jump = Vec3{fxRnd(sd, 1) - 0.5f, fxRnd(sd, 2) - 0.5f, fxRnd(sd, 3) - 0.5f} * (hitR * 0.25f * (1.f - settle));
+                DrawParams fp = bp;
+                const float k = b.charged ? 1.f : 0.5f;
+                for (int c = 0; c < 3; ++c) fp.tintMul[c] = teamCol[p][c] * (3.2f * life + 2.6f * std::max(strike, 0.8f * a.ballWarm[p])) * k;
+                fp.uvOff[0] = wrapUV(tt * 0.55 + p * 0.3);
+                fp.uvOff[1] = wrapUV(tt * 0.37);
+                const Quat wq = Quat::axisAngle(normalize(Vec3{0.3f, 1.f, 0.2f}), tt * 1.3f);
+                a.gfx.draw(a.projectile, Mat4::fromPose({Quat{}, bpos + jump}) * squash * Mat4::fromPose({turn * a.ballRoll[p] * wq, {0, 0, 0}},
+                           {rr * (1.f + w[0]), rr * (1.f + w[1]), rr * (1.f + w[2])}), fp, pass);
+            }
+            if ((feel & BALL_CORE) && pass == 0 && open > 0.01f) {   // (BALL FEEL CORE SOLID: a lit core inside the plasma, 62% of what hits)
                 DrawParams cp;
                 cp.forceShader = SH_LIT;
                 for (int k = 0; k < 3; ++k) { cp.tintMul[k] = teamCol[p][k] * (b.charged ? 0.8f : 0.35f); cp.emissiveAdd[k] = teamCol[p][k] * (b.charged ? 0.38f : 0.12f); }
@@ -17764,8 +19477,11 @@ static void drawWorld(App& a, int pass) {
                 // electric arcs crackling over the plasma sphere: jagged great-circle segments, re-rolled ~18x/s
                 const float now2 = float(nowSeconds() - a.startTime);
                 const uint32_t tick = (uint32_t)(now2 * 18.f);
-                const float R0 = g.ballRadius(p) * 1.08f * vis;
-                const int nArcs = harmless ? 0 : b.charged ? 3 : 1;
+                // (THE BALL OPENS: closed, two sparks crackle inside its plates, seen through the seams; open, over the plasma)
+                const bool shut = open < 0.5f;
+                const float R0 = g.ballRadius(p) * (shut ? (life >= 0.6f ? 0.72f : 0.45f) * a.shutK : 1.08f * vis);   // (closed: round the flubber inside)
+                // (THE BALL'S LIFE; THE FLUBBER: striking, a spark or two with each catch)
+                const int nArcs = harmless ? 0 : shut ? (life >= 0.6f ? (b.charged ? 3 : 1) : strike > 0.3f ? 2 : life >= 0.2f ? 1 : 0) : b.charged ? 3 : 1;
                 for (int k = 0; k < nArcs; ++k) {
                     uint32_t sd = fxHash(tick * 131u + (uint32_t)p * 7919u + (uint32_t)k * 104729u);
                     Vec3 ax = normalize(Vec3{fxRnd(sd, 1) - 0.5f, fxRnd(sd, 2) - 0.5f, fxRnd(sd, 3) - 0.5f} + Vec3{1e-3f, 0, 0});
@@ -17786,13 +19502,41 @@ static void drawWorld(App& a, int pass) {
                 }
             }
             if (pass == 1) {
+                // (THE BALL OPENS: closed, the core is the whole ball, as big as it hits; open, the core inside the plasma)
                 float core[4] = {teamCol[p][0], teamCol[p][1], teamCol[p][2], 0.9f};
-                if (!b.charged) core[3] = 0.25f;
-                a.gfx.drawSphere(bpos, g.ballRadius(p) * 0.55f * vis, core, true);
+                if (!b.charged) core[3] = 0.25f + 0.2f * (1.f - open);   // (THE BALL OPENS: closed, its light inside the plates)
+                const float tt = float(nowSeconds() - a.startTime);
+                const float flick = 0.85f + 0.15f * std::sin(tt * 23.f + p) * std::sin(tt * 7.3f);
+                const float ck = b.charged ? 1.f : 0.5f;
+                if (open > 0.01f) { core[3] *= open; a.gfx.drawSphere(bpos, g.ballRadius(p) * 0.55f * vis, core, true); }
+                if (open < 0.99f) {
+                    // (closed: the flubber's own glow round it, inside, striking and warming)
+                    const float warm = a.ballWarm[p];
+                    float in[4] = {teamCol[p][0], teamCol[p][1], teamCol[p][2], std::min(0.9f, 0.5f * strike + 0.35f * warm) * ck * (1.f - open)};
+                    if (in[3] > 0.005f) a.gfx.drawSphere(bpos, g.ballRadius(p) * (0.4f + 0.35f * warm) * a.shutK, in, true);
+                    // (grabbed, coming home: fully charged, the light filling every seam, the owner, 2026-12-18: "once
+                    // grabbed it should be full charged core and lit up like this ... The strike glow should go beyond
+                    // the ball")
+                    float lit[4] = {teamCol[p][0], teamCol[p][1], teamCol[p][2], 0.9f * clampf(life / 0.6f, 0.f, 1.f) * flick * ck * (1.f - open)};
+                    if (lit[3] > 0.005f) {
+                        a.gfx.drawSphere(bpos, g.ballRadius(p) * 0.97f * a.shutK, lit, true);
+                        float halo[4] = {teamCol[p][0] * 1.1f, teamCol[p][1] * 1.1f, teamCol[p][2] * 1.1f, lit[3]};
+                        // (its glow past the shell; close to the eye no wider than about 20 degrees, the 0.3.32 review:
+                        // the own held ball's halo filled 35-45 degrees of each eye on a GPU already near full. Always
+                        // at least twice the ball's size, so it still reaches beyond it)
+                        const float rb = g.ballRadius(p) * a.shutK;
+                        const float hr = std::max(2.f * rb, std::min(3.6f * rb, 0.35f * length(bpos - a.gfx.eyePos())));
+                        a.gfx.drawSprite(bpos, hr, halo, a.viewHead.p, 0);
+                    }
+                }
             }
+            if (pass == 1 && classicFxFor(a, p) && b.state == BallState::Held &&   // (GAUNTLET FX: CLASSIC's held ball's flare)
+                length(bpos - a.viewHead.p) < kFarAway && a.profSkip != PROF_PLAYERSFAR)
+                drawHeldFlare(a, bpos, g.ballRadius(p) * vis, teamCol[p], p);
         }
     }
     if (oct && only < 0 && !drop(PROF_BALLS)) drawFireballs(a, pass, teamCol);
+    if (only < 0 && !a.rttPass && !drop(PROF_BALLS)) drawToyBall(a, pass);   // (THE FUSHIGI BALL: with the balls, in their depth)
     if (oct && only < 0 && !a.rttPass) drawBlitzHelp(a, pass);
     if (pass == 1 && only < 0)
         for (int p = 0; p < g.np; ++p)
@@ -17823,6 +19567,8 @@ static void drawWorld(App& a, int pass) {
         }
         a.gfx.draw(a.strikezone, Mat4::fromPose({rq, g.strikeZoneCenter(p)}, {zs, zs, zs}), zp, pass);
     }
+    a.gfx.setKeeper(false);
+    if (a.keepRedraw) return;   // (PEEK: KEEP BALL, drawn again over the fade: nothing else)
     if (!minimal && !drop(PROF_REST) && !a.rpPass) drawRoomPeople(a, pass);   // (a replay: only who played in it)
     if (pass == 1 && a.shotQueue >= 0) {   // (--scene queue: a waiting spot's kiosk and queue screen, sample names)
         const std::string next[2] = {"YOU", "SPARKY"};
@@ -18031,13 +19777,13 @@ static void drawWorld(App& a, int pass) {
             const float amber[4] = {1.0f, 0.75f, 0.2f, 1};
             a.gfx.drawText(note, {faceP0, {-1.5f * sx, 1.9f, 0}}, 0.12f, amber);
         }
-        if (!a.rttPass && a.ptFadeNow > 0.f) a.gfx.fadeToRoom(a.ptFadeNow);   // the world toward the room, not the menus
+        if (!a.rttPass && a.ptFadeNow > 0.f) fadeWorldToRoom(a);   // the world toward the room, not the menus
         if (!a.rttPass && !drop(PROF_MENU)) drawMenu(a);
     }
     // (TRAINING's board replaces the scoreboard above, whose block also draws the menu: the menu, then, from here;
     // it was never drawn during a lesson, its card, pause and result pages all invisible in the headset)
     if (pass == 1 && !minimal && a.trainer.active() && !a.rttPass) {
-        if (a.ptFadeNow > 0.f) a.gfx.fadeToRoom(a.ptFadeNow);
+        if (a.ptFadeNow > 0.f) fadeWorldToRoom(a);
         drawMenu(a);
     }
     if (!a.rttPass) drawBuilder(a, pass);
@@ -18493,6 +20239,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
             t.gutter = a.ownRules.gutter;   // (THE GUTTER, 0.3.27)
             t.wallsClassic = a.ownRules.wallsClassic; t.curveAssist = a.ownRules.curveAssist;   // (0.3.27)
             t.aimOffWalls = a.ownRules.aimOffWalls;
+            t.returnsHoming = a.ownRules.returnsHoming;   // (RETURNS, 0.3.32: the host's snapshots set it)
             t.pickupOldWay = false;   // (THE PICKUP, 0.3.29: an older host's way stays in its room)
             a.guestRules = false;
             if (a.game.match == MatchState::WaitingForPlayers || a.net.mode() == Net::Mode::Offline) a.game.reset(a.game.pl[1].isBot);
@@ -18554,6 +20301,8 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
         a.game.pl[0].in.avatar = a.botLooks[0];   // (a bot in the host's corner, after MOVE PLAYERS)
     updateHub(a, in[L]);
     updateQueueKiosk(a, in[L]);
+    updateToyBall(a, in[L]);   // (THE FUSHIGI BALL)
+    updateMoveStats(a);        // (MOVE MY STATS: a key come from another install)
     updateDugoutPanel(a, in[L]);   // (THE DUGOUT'S VIEWS)
     updateLobby(a, in[L]);
     if (a.net.mode() == Net::Mode::Spectate) {
@@ -18696,7 +20445,9 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
     recordStep(a, dt);
     handleEvents(a);
     reachCue(a);   // (THE REACH ROUND THE FIST: your ball brightens in reach)
+    classicTick(a);   // (BUZZ: CLASSIC)
     settleBuzz(a);   // (BUZZ BY BALL SIZE, 0.3.30)
+    teeNudgeTick(a, dt);   // (THE TEE NUDGE)
     {   // the last 10 seconds of a timed match or round: a very soft tick each second (owner, 2026-10-27)
         const Game& g = a.game;
         const int left = g.match == MatchState::InProgress && g.tun.timed() && !g.overtime && g.roundClock > 0.f && !inLobby(a)
@@ -18840,7 +20591,10 @@ static bool renderFrame(App& a) {
                 }
             }
         }
-        if (a.hasPassthrough && !a.ptFailed && !a.spectating && a.ptPeekOn && a.peekHeld) target = 0.95f;   // PEEK (Y)
+        if (a.hasPassthrough && !a.ptFailed && !a.spectating && a.ptPeekOn && a.peekHeld) {   // PEEK (Y)
+            a.ptRevealKeep = a.ptPeekKeep && target <= 0.f;   // (KEEP BALL; the room at the edges: all of it fades)
+            target = 0.95f;
+        } else if (target > 0.f) a.ptRevealKeep = false;
         a.ptReveal += (target - a.ptReveal) * std::min(1.f, dt * (target > a.ptReveal ? 10.f : 4.f));
         if (a.ptReveal < 0.003f) a.ptReveal = 0.f;
     }
@@ -19333,7 +21087,7 @@ static void saveSettings(App& a) {
         fprintf(fp, "advanced=%d\nshield=%d\npitch=%.1f\nfwd=%.3f\nup=%.3f\nvolume=%d\nhand=%d\nfx=%d\nhideoutside=%d\nvoice=%d\nmutespec=%d\nmuteplayers=%d\nmuteall=%d\nonline=%d\nbotfill=%d\npassthrough=%d\nptfloor=%.2f\nptglass=%.2f\nptroom=%.2f\nptmono=%d\nptedges=%d\nptreveal=%d\nptpeek=%d\nteam=%s\nserver=%s\nstatsnotice=%d\ncrowd=%d\nshields=%d\nknuckles=%d\nmatchtime=%.0f\nroundtime=%.0f\nturn=%d\nbotlevel=%d\nbotadapt=%d\nbotmatch=%.2f\nrecord=%d\nbotmeet=%d\nroomfeel=%d\nexperimental=%d\nexproom=%d\nteams=%d\noneturns=%d\nhealth=%d\nfireballs=%d\noctplayers=%d\ndiscord=%d\nprivatetalk=%d\nheadselfie=%d\nselfie=%d\nselfiecorner=%d\nselfiesize=%d\nselfieround=%d\nselfiecam=%d\n",
                 R.advanced ? 1 : 0, a.game.tun.shieldPlacement, a.tunePitchDeg, a.tuneFwd, a.tuneUp, a.volume,
                 a.pointerHand, a.fxLevel, a.hideOutside ? 1 : 0, a.voiceMode, a.muteSpectators ? 1 : 0, a.mutePlayers ? 1 : 0,
-                a.muteAll ? 1 : 0, a.onlinePref ? 1 : 0, a.botFill ? 1 : 0, a.ptMode, a.ptFloor, a.ptGlass, a.ptRoom, a.ptMono ? 1 : 0, a.ptEdges ? 1 : 0, a.ptEdgeReveal ? 1 : 0, a.ptPeekOn ? 1 : 0, a.team.c_str(),
+                a.muteAll ? 1 : 0, a.onlinePref ? 1 : 0, a.botFill ? 1 : 0, a.ptMode, a.ptFloor, a.ptGlass, a.ptRoom, a.ptMono ? 1 : 0, a.ptEdges ? 1 : 0, a.ptEdgeReveal ? 1 : 0, ptlook::peekToCfg(a.ptPeekOn, a.ptPeekKeep), a.team.c_str(),
                 (a.serverOverride.empty() ? a.serverAddr : a.serverSaved).c_str(),
                 a.statsNoticeSeen ? 1 : 0, a.crowdMode, R.shields ? 1 : 0,
                 R.knuckleMode, R.basicMatchTime,
@@ -19343,14 +21097,15 @@ static void saveSettings(App& a) {
                 R.oneTurns ? 1 : 0, R.health,
                 R.fireBalls, R.octPlayers, a.discordOn ? 1 : 0,
                 a.net.privateTalk() ? 1 : 0, a.headSelfie ? 1 : 0, a.selfieOn ? 1 : 0, a.selfieCorner, a.selfieSize, a.selfieRound ? 1 : 0, a.selfieCam);
+        fprintf(fp, "ptportal=%d\nptportalw=%.1f\nptportalh=%.1f\n", a.ptPortal, a.ptPortalW, a.ptPortalH);   // (PASSTHROUGH > PORTAL, 2026-12-14)
         fprintf(fp, "replays=%d\nreplaybots=%d\ncliptall=%d\nclipauto=%d\n", a.replaysOn ? 1 : 0,
                 a.replaysBots ? 1 : 0, a.clipTall ? 1 : 0, a.clipAuto ? 1 : 0);   // (REPLAYS, 0.3.28)
         fprintf(fp, "lookahead=%d\n", a.net.lookAhead() ? 1 : 0);
         fprintf(fp, "trainmine=%d\n", a.trainMine ? 1 : 0);   // (CUSTOM TRAINING: the lessons page's mode)
-        fprintf(fp, "strikespeed=%d\n", R.strikeSpeed);
+        fprintf(fp, "strikespeed=%d\n", R.strikeSpeed >= 3 ? 0 : R.strikeSpeed);   // (RETURNS ONLY: its own line, below)
         fprintf(fp, "foulline=%d\n", R.foulShift);
         fprintf(fp, "maiden=%d\naimassist=%d\nstrikezone=%d\nballgrowth=%d\nroundswin=%d\nbotplay=%d\n", R.maiden ? 1 : 0, R.aimAssist,
-                R.strikeZone, R.ballGrowth, R.advancedRoundsToWin, R.botPlay);   // (ROOMS AND THEIR OPTIONS, BOT STYLE)
+                R.strikeZone, std::min(3, R.ballGrowth), R.advancedRoundsToWin, R.botPlay);   // (ROOMS AND THEIR OPTIONS, BOT STYLE)
         fprintf(fp, "shieldsize=%d\n", R.shieldSize);   // (SHIELD SIZE)
         fprintf(fp, "ballfeel=%d\n", R.ballFeel & BALL_FEEL_ALL);   // (BALL FEEL, the room's)
         fprintf(fp, "wallslively=%d\nwallgrip=%d\nbankassist=%d\n", R.wallsLively ? 1 : 0, R.wallGrip ? 1 : 0, R.bankAssist);   // (BOUNCES)
@@ -19358,12 +21113,18 @@ static void saveSettings(App& a) {
         fprintf(fp, "gutter=%d\n", std::max(0, std::min(3, R.gutter)));   // (THE GUTTER, 0.3.27)
         fprintf(fp, "wallsclassic=%d\ncurveassist=%d\n", R.wallsClassic ? 1 : 0, R.curveAssist ? 1 : 0);   // (CLASSIC, CURVE ASSIST, 0.3.27)
         fprintf(fp, "aimoffwalls=%d\n", R.aimOffWalls ? 1 : 0);   // (AIM OFF WALLS, 0.3.27)
+        // (THE CLASSIC BALL, 0.3.32: after strikespeed and ballgrowth, which hold REGULATION for an older game to read)
+        // (returnsstraight, 2026-12-17: homing returns are the rule, so only a host's chosen STRAIGHT is saved; the old
+        // returnshoming line, 0 by default before then, is not read: it turned homing off on MOJO, the owner's report)
+        fprintf(fp, "classicgrowth=%d\nstrikereturns=%d\nreturnsstraight=%d\n", R.ballGrowth >= 4 ? 1 : 0, R.strikeSpeed >= 3 ? 1 : 0,
+                R.returnsHoming ? 0 : 1);
         fprintf(fp, "ctltilt=%d\nctltwist=%d\nctlturn=%d\n", a.ctlTilt, a.ctlTwist, a.ctlTurn);   // (CONTROLLER ANGLE)
         fprintf(fp, "barehands=%d\nhandmixed=%d\nfasthands=%d\nbarerelease=%d\n", a.bareHands, a.bareMixed, a.fastHands,
                 a.bareRelease);   // (BARE HANDS)
         fprintf(fp, "ctlup=%d\nctlfwd=%d\nctlout=%d\n", a.ctlUp, a.ctlFwd, a.ctlOut);             // (HAND POSITION, cm)
         fprintf(fp, "ballsound=%d\n", a.ballSound ? 1 : 0);   // (BALL IN FLIGHT, 0.3.24)
         fprintf(fp, "buzzbysize=%d\n", a.buzzBySize ? 1 : 0);   // (BUZZ BY BALL SIZE, 0.3.30)
+        fprintf(fp, "buzzclassic=%d\n", a.buzzClassic ? 1 : 0);   // (BUZZ: CLASSIC, 0.3.32)
         fprintf(fp, "ballsize=%d\n", a.ballSoundSize ? 1 : 0);   // (BALL SOUND BY SIZE, 0.3.30)
         fprintf(fp, "musicmenu=%d\nmusicgame=%d\nmusicvol=%d\n", a.musicMenu ? 1 : 0, a.musicGame ? 1 : 0, a.musicVolume);   // (MUSIC)
         fprintf(fp, "sounds=%d\n", a.soundsVolume);   // (GAME SOUNDS, 0.3.27)
@@ -19380,6 +21141,7 @@ static void saveSettings(App& a) {
         fprintf(fp, "dcreflect=%d\n", a.dcReflect ? 1 : 0);
         fprintf(fp, "customsetup=%d\n", a.customSetup ? 1 : 0);   // (SIMPLE SETUP, 0.3.26)
         fprintf(fp, "units=%d\n", a.usUnits ? 1 : 0);   // (UNITS, 0.3.29: 1 STANDARD)
+        fprintf(fp, "coderain=%d\n", coderain::toCfg(a.codeRain));   // (CODE RAIN, 2026-12-14)
         fprintf(fp, "talkintro=%d\n", a.talkIntroDone ? 1 : 0);   // (THE TALK PANEL, 0.3.30: talked once, or NO THANKS)
         for (int r = 0; r < 4; ++r)   // (MY SAVES: room, slot, then the options in saveOfRules' order)
             for (int k = 0; k < 3; ++k) {
@@ -19446,7 +21208,7 @@ static void loadSettings(App& a) {
                 c = *end == ',' ? end + 1 : end;
             }
             if (vals.size() >= 2 + kSaveFields && vals[0] >= 0 && vals[0] < 4 && vals[1] >= 0 && vals[1] < 3)
-                a.roomSaves[vals[0]][vals[1]].assign(vals.begin() + 2, vals.begin() + std::min(vals.size(), 2 + kSaveFields + 8));   // (0.3.27: and any after, THE GUTTER)
+                a.roomSaves[vals[0]][vals[1]].assign(vals.begin() + 2, vals.begin() + std::min(vals.size(), 2 + kSaveFields + 16));   // (0.3.27: and any after, THE GUTTER)
             continue;
         }
         if (std::strncmp(line, "avlight=", 8) == 0) {   // AVATAR LIGHT's step, kept for the build that took it (PICO)
@@ -19479,6 +21241,8 @@ static void loadSettings(App& a) {
         float v;
         if (sscanf(line, "%31[^=]=%f", key, &v) != 2) continue;
         std::string k = key;
+        // (GAUNTLET FX, 0.3.32: apart from the chain below, which is at the compiler's limit)
+        if (gauntletfx::retiredCfgKey(k.c_str())) continue;   // (GAUNTLET FX's old line: CLASSIC's own now, no setting)
         if (k == "cfgver") a.cfgVersion = (int)v;
         else if (k == "advanced") a.game.tun.advanced = v != 0;
         else if (k == "shield") a.game.tun.shieldPlacement = ((int)v) & 3;
@@ -19496,6 +21260,7 @@ static void loadSettings(App& a) {
         else if (k == "octplayers") a.game.tun.octPlayers = std::max(2, std::min(4, (int)v));
         else if (k == "discord") a.discordOn = v != 0;
         else if (k == "units") a.usUnits = v != 0;   // (UNITS, 0.3.29)
+        else if (k == "coderain") a.codeRain = coderain::fromCfg((float)v);   // (CODE RAIN)
         else if (k == "dcglass") a.dcGlass = clampf(v, 0.1f, 1.f);
         else if (k == "dcscore") a.dcScore = std::max(0, std::min(2, (int)v));
         else if (k == "dcpip") a.dcPip = std::max(0, std::min(2, (int)v));
@@ -19525,6 +21290,7 @@ static void loadSettings(App& a) {
         else if (k == "crowd") a.crowdMode = std::max(0, std::min(2, (int)v));
         else if (k == "ballsound") a.ballSound = v != 0;
         else if (k == "buzzbysize") a.buzzBySize = v != 0;   // (BUZZ BY BALL SIZE, 0.3.30)
+        else if (k == "buzzclassic") a.buzzClassic = v != 0;   // (BUZZ: CLASSIC, 0.3.32)
         else if (k == "ballsize") a.ballSoundSize = v != 0;   // (BALL SOUND BY SIZE)
         else if (k == "musicmenu") a.musicMenu = v != 0;   // (MUSIC)
         else if (k == "musicgame") a.musicGame = v != 0;
@@ -19561,6 +21327,9 @@ static void loadSettings(App& a) {
         else if (k == "wallsclassic") a.game.tun.wallsClassic = v != 0;   // (CLASSIC, 0.3.27)
         else if (k == "curveassist") a.game.tun.curveAssist = v != 0;     // (CURVE ASSIST, 0.3.27)
         else if (k == "aimoffwalls") a.game.tun.aimOffWalls = v != 0;     // (AIM OFF WALLS, 0.3.27)
+        else if (k == "classicgrowth") { if (v != 0) a.game.tun.ballGrowth = 4; }   // (THE CLASSIC BALL, 0.3.32)
+        else if (k == "strikereturns") { if (v != 0) a.game.tun.strikeSpeed = 3; }
+        else if (k == "returnsstraight") {}   // (no longer a choice, 2026-12-19: read and passed over)
         else if (k == "throwpower") a.game.tun.throwPower = std::max(0, std::min(3, (int)v));   // (THROW POWER, 0.3.25; 2 FULL EFFORT)
         else if (k == "customsetup") { a.customSetup = v != 0; a.customSetupRead = true; }   // (SIMPLE SETUP, 0.3.26)
         else if (k == "knucklereturns") a.game.tun.knuckleReturns = std::max(0, std::min(3, (int)v));
@@ -19585,7 +21354,10 @@ static void loadSettings(App& a) {
         else if (k == "ptmono") a.ptMono = v != 0;
         else if (k == "ptedges") a.ptEdges = v != 0;
         else if (k == "ptreveal") a.ptEdgeReveal = v != 0;
-        else if (k == "ptpeek") a.ptPeekOn = v != 0;
+        else if (k == "ptpeek") ptlook::peekFromCfg((int)v, a.ptPeekOn, a.ptPeekKeep);   // (2: KEEP BALL)
+        else if (k == "ptportal") a.ptPortal = ptlook::portalSizeFromCfg(v);
+        else if (k == "ptportalw") a.ptPortalW = ptlook::portalDialFromCfg(v);   // (PORTAL's WIDTH and HEIGHT)
+        else if (k == "ptportalh") a.ptPortalH = ptlook::portalDialFromCfg(v);
         else if (k == "statsnotice") a.statsNoticeSeen = v != 0;
         else if (k == "talkintro") a.talkIntroDone = v != 0;   // (THE TALK PANEL)
         else if (k == "voice") a.voiceMode = std::max(0, std::min(2, (int)v));
@@ -19854,6 +21626,7 @@ struct ShotView {
     std::string dcshot;       // --dcshot meet|bump|win|play: the desktop spectator's broadcast moment (its camera and overlay)
     int dcview = -1;          // --dcview N: that preset camera (1 side .. 7, kDcViewName) for the broadcast moment's picture
     float glass = -1;         // --glass 0.35: the PC spectator's ARENA GLASS in the picture
+    std::string names;        // --names A,B: PLAYERS' NAMES on, with these names for blue and orange (the FAQ's pictures)
     int queue = -1;           // --queue SPOT: that waiting spot's kiosk and queue screen (sample queue)
     int waitView = 0;         // --waitview V: with --queue, watching from that view (VIEWS WHILE WAITING)
     int foul = 0;             // --foul N: the FOUL LINE option (-2 .. 2) in the picture
@@ -19889,6 +21662,9 @@ struct ShotView {
     int handsTouch = -1;
     float touchGap = -1.f;
     bool noApart = false, noElbow = false, noTwist = false;   // --notwist: FOREARM TWIST off
+    bool noWristJoint = false;   // --nowristjoint: THE WRIST JOINT off (pictures: the arms as before it)
+    bool noWristMeets = false;   // --nowristmeets
+    bool noOwnForearms = false;   // --noforearms
     bool noRest = false;        // --norest: AT REST off (an untracked hand as before: the bind pose, no glove)
     bool noBend = false;        // --nobend: THE WRIST BENDS off (a cuff as before: fixed on the hand)
     float wristTurn = 0.f;      // --wristturn DEG (--scene meet): the posed player's hands turned at the wrist (+: the fingers up)
@@ -19899,6 +21675,7 @@ struct ShotView {
     bool hitboxes = false;   // --hitboxes: the knuckle guards' and shields' hit boxes over them (green, red)
     bool knuckles = false;   // --knuckles: the knuckle glass on every hand, outside a match too
     int heldBall = -1;       // --heldball H: blue's ball held in hand H (0 left, 1 right)
+    int shieldUp = -1;       // --shieldup H: blue's shield up on hand H (pictures: CLASSIC's shield on the back of the glove)
     float bareOpen = -1.f;   // --barehands O: blue's hands bare, as the headset gives them, O of the way open (0 as round
                              // a controller, 1 straight); orange's bare too, its grip open from 0.5 (others' view of one)
     float punchT = -1.f;     // --punch T: blue's ball as punched T s ago (THE PUNCH LANDS: its flash and squash)
@@ -19908,6 +21685,9 @@ struct ShotView {
     float armScale = -1.f;   // --armscale X: the avatars' arms sized X (ARM SIZING; a picture has no time to measure them)
     bool swingTest = false;   // --swingtest: the head snaps round just before the picture (the hair mid-swing)
     float armsUp = -1;        // --armsup DEG: the tuning scene's hands raised this far (0 forward, 90 overhead)
+    float facePitch = 60.f, faceTilt = 20.f;   // (--pose face: the raised hand's turn, degrees)
+    Vec3 faceAt{-0.10f, -0.10f, -0.22f};   // PA_FACEAT=X,Y,Z,PITCH,TILT (--pose face: the raised hand, from the eyes)
+    bool ownHands = false;    // --ownhands: --scene builder with --armsup: your own hands drawn too, through your eyes
     float armsIn = 0;         // --armsin M (--scene builder with --armsup, or --pose reach): the hands M metres further in
     float blink = -1.f;   // --blink V: every avatar's eyelids held V shut (0 open .. 1 shut; BLINKING checks)
     float swingDeg = 60.f, swingHold = 0.1f;   // --swingdeg D, --swinghold S: how far it turned, how long ago (action scene)
@@ -19919,13 +21699,19 @@ struct ShotView {
                              // out to the sides; straight up overhead; fists together at the chest (the suits at the
                              // armpits); a punch; the right hand up over the head and across it
     int poseWho = 0;         // --posewho 1: --pose on the right (blue) player instead, in blue's colours
-    bool passthrough = false;   // --passthrough MODE (1 ARENA, 2 WINDOW, 3 OUTLINE): drawn over a stand-in room (a checkerboard)
+    bool passthrough = false;   // --passthrough MODE (1 ARENA, 2 WINDOW, 3 OUTLINE, 4 PORTAL): drawn over a stand-in room (a checkerboard)
     int ptMode = 1;
+    int ptSize = ptlook::PORTAL_HALF;   // --ptsize N: PORTAL's size (0 FAR END, 1 HALF COURT, 2 CLOSE)
+    float ptWin[2] = {1.f, 1.f};   // --ptwin W H: PORTAL's WIDTH and HEIGHT (0.3..1)
+    int peek = 0;               // --peek 1|2: PEEK held (1 ON: all fades, 2 KEEP BALL), at its full fade
     float ptRoom = 1.f;         // --ptroom: ROOM BRIGHTNESS in the picture
     int marks = -1;             // --marks STYLE (0 ring, 1 scorch): BALL MARKS on the floor and walls, at several ages
     int gfx = -1;               // --gfx msaa2|msaa4,grade,bloom,ao,vignette,noreflect (or none): GRAPHICS in the picture
     int skip = 0;               // --skip N: GPU PROFILE's part N left out (PROF_*: 1 floor reflections, 3 floor, ...)
     bool noFar = false;         // --nofar: every avatar with all its triangles (FAR AWAY off, to compare)
+    float rainT = -1.f;         // --raintime T: CODE RAIN's clock at T s (frames of its motion); --norain: CODE RAIN off
+    bool noRain = false;
+    float glideT = -1.f;        // --glide T (with --heldball H): blue's ball T s into its catch's glide, from 30 cm out
     // --motion FILE TAKE SECONDS (--scene builder): a MOTION LOG's take (1 the first) replayed in the builder's mirror up to
     // that moment, through the game's own rig, the picture's camera the head then (unless --view); --look overrides the
     // look recorded. --motionout CSV: each frame's arms measured on the way (motion_log.h)
@@ -19997,6 +21783,12 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
     glDepthFunc(GL_LEQUAL);
     glClearColor(0.01f, 0.012f, 0.02f, 1);
     if (v.passthrough) { a.mrView = true; a.ptMode = std::max(1, std::min(PT_COUNT - 1, v.ptMode)); a.ptFloor = kPtModeFloor[a.ptMode]; glClearColor(0, 0, 0, 0); }
+    a.ptPortal = v.ptSize;
+    a.ptPortalW = v.ptWin[0]; a.ptPortalH = v.ptWin[1];
+    if (v.peek && v.passthrough) {   // (PEEK held, faded all the way: 0.95)
+        a.ptFadeNow = 0.95f;
+        a.ptPeekOn = true; a.ptPeekKeep = a.ptRevealKeep = v.peek == 2;
+    }
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     Pose eye{Quat::axisAngle({0, 1, 0}, -1.5707963f), a.game.tun.start[0] + Vec3{-0.6f, 1.7f, 0}};   // facing the opponent (+X)
     if (v.custom) eye = {Quat::axisAngle({0, 1, 0}, deg2rad(v.yaw)) * Quat::axisAngle({1, 0, 0}, deg2rad(v.pitch)), v.p};
@@ -20005,6 +21797,9 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
     a.noRest = v.noRest;     // (--norest: AT REST off)
     a.noBend = v.noBend;     // (--nobend: THE WRIST BENDS off)
     a.noTwist = v.noTwist;   // (--notwist: FOREARM TWIST off)
+    if (v.noWristJoint) avatar::rigTuning().wristPivot = false;   // (--nowristjoint)
+    a.noWristMeets = v.noWristMeets;
+    a.noOwnForearms = v.noOwnForearms;
     a.shotHitboxes = v.hitboxes;   // (--hitboxes)
     a.shotKnuckles = v.knuckles;   // (--knuckles)
     if (!v.ballFeel.empty()) {   // (--ballfeel)
@@ -20043,8 +21838,16 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
     a.shotArmScale = v.armScale;   // (--armscale: ARM SIZING as given)
     a.shotEyesOpen = true;   // (BLINKING: a picture's eyes open)
     a.shotBlink = v.blink;   // (... or, --blink V, held that far shut)
+    a.shotRainT = v.rainT >= 0.f ? v.rainT : 2.0f;   // (CODE RAIN: a picture's clock held, 2 s in unless --raintime)
+    if (v.noRain) a.codeRain = false;
     a.game.tun.foulShift = std::max(-2, std::min(2, v.foul));         // (--foul: the FOUL LINE moved)
     if (v.queue >= 0) a.shotQueue = v.queue & 7;   // (--queue: the queue screen)
+    if (!v.names.empty()) {   // (--names: the name tags on, and the names given; the big screen shows them too)
+        a.showNames = true;
+        const size_t c = v.names.find(',');
+        a.shotNames[0] = v.names.substr(0, c);
+        a.shotNames[1] = c == std::string::npos ? std::string() : v.names.substr(c + 1);
+    }
     if (v.queue >= 0) a.waitView = std::max(0, std::min(kWaitViews - 1, v.waitView));   // (--waitview: from a view)
     const float ty = std::tan(deg2rad(v.fovY) * 0.5f), tx = ty * W / H;
     a.gfx.beginEye(Mat4::viewFromPose(eye), Mat4::projection(-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty), 0.05f, 2000.f), eye.p);
@@ -20482,11 +22285,17 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         b1.scale = 1.f;
         b1.pos = g.launcherPoint(1, 1);
         g.pl[1].hands[1].shieldUp = true;
+        if (v.shieldUp >= 0) g.pl[0].hands[v.shieldUp & 1].shieldUp = true;
         if (v.heldBall >= 0) {   // (--heldball: blue holds its ball)
             b0.state = BallState::Held;
             b0.heldHand = v.heldBall & 1;
             b0.scale = 1.f;
             b0.pos = g.pl[0].in.hand[v.heldBall & 1].grip.transform(g.holdLocal(v.heldBall & 1));   // (in the palm, as held)
+            if (v.glideT >= 0.f) {   // (--glide: caught 30 cm out in front of the fist, T s ago)
+                a.glideAt[0] = 1.0;
+                a.glideFrom[0] = g.pl[0].in.hand[v.heldBall & 1].grip.transform({0.f, 0.f, -0.30f});
+                a.shotGlide = v.glideT;
+            }
         }
         if (v.scene == "exp") { g.tun.experimental = true; g.tun.expRoom = 0; g.useArena(ARENA_DIAMOND, a.classicCol); }   // the EXPERIMENTAL rooms
         if (v.scene == "expcorners") { g.tun.experimental = true; g.tun.expRoom = 1; g.useArena(ARENA_CORNERS, a.classicCol); }
@@ -20555,6 +22364,11 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             AvatarDesc d = avatar::preset(p ? 12 : 10);
             for (int n = 1; n <= avatar::nationCount(); ++n)
                 if (v.nations[p] == avatar::nation(n)->code) avatar::setNation(d, n);
+            if (p == 0 && !v.look.empty()) {   // (--look: blue's look, for pictures)
+                std::string t = v.look;
+                for (char& c : t) if (c == ',') c = '\n';
+                avatar::fromText(t, d);
+            }
             looks[p] = d;
             g.pl[p].in.avatar = d;
             g.pl[p].in.headTracked = true;
@@ -20725,8 +22539,26 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                                                               -std::cos(up) * 0.62f})};
             }
         }
+        if (v.pose == "face") {   // (--pose face: the owner's MOJO pose, 2026-12-14: the left hand up by the face, the elbow
+            const Vec3 f = eye.q.rotate({0, 0, -1});   // bent about 90 degrees; the right hand forward at the chest)
+            const Quat q = Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z));
+            in.hand[0].tracked = in.hand[1].tracked = true;
+            Vec3 at = v.faceAt;
+            float pitch = v.facePitch, tilt = v.faceTilt;
+            if (const char* e = std::getenv("PA_FACEAT")) std::sscanf(e, "%f,%f,%f,%f,%f", &at.x, &at.y, &at.z, &pitch, &tilt);
+            in.hand[0].grip = {q * Quat::axisAngle({0, 0, 1}, deg2rad(-tilt)) * Quat::axisAngle({1, 0, 0}, deg2rad(pitch)),
+                               eye.p + q.rotate(at - Vec3{v.armsIn, 0, 0})};
+            in.hand[1].grip = {q * Quat::axisAngle({1, 0, 0}, deg2rad(10.f)), eye.p + q.rotate(Vec3{0.16f, -0.45f, -0.38f})};
+        }
         a.localIn = in;
         a.viewHead = eye;
+        if (v.ownHands && (v.armsUp >= 0 || v.pose == "face")) {   // (--ownhands: your own hands too, through your eyes, as the headset draws them)
+            a.viewing = false;
+            a.viewIn[0] = in;
+            a.viewInValid[0] = true;
+            a.game.pl[0].in = in;
+            a.game.pl[0].isBot = false;
+        }
         if (v.motionFile.empty()) openBuilder(a, in);
         else {   // MOTION LOG: a take replayed in the mirror up to --motion's moment (motion_log.h)
             const std::vector<motionlog::Take> takes = motionlog::load(v.motionFile.c_str());
@@ -20748,7 +22580,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 openBuilder(a, first);   // (placed as it was when the take began: in front of its first head)
                 FILE* mo = v.motionOut.empty() ? nullptr : std::fopen(v.motionOut.c_str(), "w");
                 // (the torso's frame: out from the shoulder to the arm's side, back, down; the wrist's bend: the
-                // forearm against the controller's own line, as a straight wrist would hold it)
+                // forearm against the controller's own line, as a straight wrist would hold it: Rig::wristBend, about the joint)
                 if (mo) std::fprintf(mo, "t,arm,in_body_cm,elbow_out_cm,elbow_back_cm,elbow_down_cm,hand_out_cm,hand_fwd_cm,"
                                          "hand_down_cm,elbow_deg,wrist_bend_deg,arm_scale,upper_front_x,upper_front_y,"
                                          "upper_front_z,fore_roll_deg\n");
@@ -20769,9 +22601,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                         const float side = k ? 1.f : -1.f;
                         const Vec3 S = iq.rotate(r.upper[k].a - r.torso.p), E = iq.rotate(r.upper[k].b - r.torso.p),
                                    W = iq.rotate(r.fore[k].b - r.torso.p);
-                        const Vec3 back = p.hand[k].grip.q.rotate(normalize(Vec3{0, -0.047f, 1.f}));
                         const float elbowDeg = rad2deg(std::acos(clampf(dot(normalize(S - E), normalize(W - E)), -1.f, 1.f)));
-                        const float bend = rad2deg(std::acos(clampf(dot(normalize(r.upper[k].b - r.fore[k].b), back), -1.f, 1.f)));
+                        const float bend = r.wristBend[k];   // (THE WRIST JOINT: the bend as drawn, about the joint)
                         // (the upper arm's front as its mesh is turned: the inner elbow's way, round the bone; and the
                         // forearm's twist: a flip of either turns the arm inside out)
                         const Vec3 ya = normalize(r.upper[k].a - r.upper[k].b);
@@ -20887,6 +22718,27 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             glViewport(0, 0, W, H);
             a.gfx.beginEye(Mat4::viewFromPose(eye), Mat4::projection(-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty), 0.05f, 2000.f), eye.p);
         }
+        // (developer pictures: PA_SHOTSTRIKES=n, player 1's strikes held, its ball grown to match; PA_SHOTOPEN=1, the balls
+        // drawn open as in flight: THE BALL OPENS, the owner's "what does it look like as the strike zone and ball grow?")
+        if (const char* e = std::getenv("PA_SHOTSTRIKES")) {
+            const int n = std::max(0, atoi(e));
+            if (a.game.np == 2) a.game.pl[1].strikesAgainst = n; else a.game.pl[0].strikesFor = n;
+            a.game.pl[0].ball.scale = a.game.strikeScale(n);
+        }
+        if (std::getenv("PA_SHOTOPEN"))
+            for (int p = 0; p < kMaxPlayers; ++p) { a.ballOpen[p] = 1.f; a.ballOpenAt[p] = nowSeconds(); }
+        if (const char* e = std::getenv("PA_SHOTSPARK")) {   // (PA_SHOTSPARK=0..1: THE FLUBBER striking, caught for the picture)
+            a.shotSpark = true;
+            for (int p = 0; p < kMaxPlayers; ++p) { a.ballSpark[p] = (float)atof(e); a.ballOpenAt[p] = nowSeconds(); }
+            if (const char* w = std::getenv("PA_SHOTWARM")) for (int p = 0; p < kMaxPlayers; ++p) a.ballWarm[p] = (float)atof(w);
+        }
+        if (const char* e = std::getenv("PA_SHOTSHUTK")) a.shutK = (float)atof(e);   // (the closed ball's drawn size)
+        if (std::getenv("PA_SHOTTOY")) {   // (PA_SHOTTOY=1: THE FUSHIGI BALL floating 40 cm in front of the picture's camera)
+            a.toy.on = true; a.toy.held = -1; a.toy.mode = 0; a.showNames = true;   // (and its card: the left stick's click)
+            a.toy.pos = std::getenv("PA_SHOTTOYFLOAT") ? toyFloatSpot(eye) : eye.transform({0, 0, -0.40f});
+        }
+        if (const char* e = std::getenv("PA_SHOTLIFE"))   // (PA_SHOTLIFE=0..1: THE BALL'S LIFE, held for the picture)
+            for (int p = 0; p < kMaxPlayers; ++p) { a.ballLife[p] = (float)atof(e); a.ballOpenAt[p] = nowSeconds(); }
         drawWorld(a, 0);
         drawWorld(a, 1);
         if (std::getenv("PA_BENCH")) {   // (developer: the CPU's cost of drawing this picture's world, a part at a time)
@@ -21043,7 +22895,11 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         }
         a.gfxPage = v.menu == "graphics";
         if (a.gfxPage) a.roomFeel = 2;
-        if (v.menu == "passthrough") { a.settingsOpen = true; a.ptPage = true; a.hasPassthrough = true; a.ptMode = PT_WINDOW; a.ptFloor = 1.f; }
+        if (v.menu == "passthrough") {   // (--passthrough MODE too: that mode picked, PORTAL's sizes shown; 2026-12-14)
+            a.settingsOpen = true; a.ptPage = true; a.hasPassthrough = true;
+            a.ptMode = v.passthrough ? a.ptMode : PT_WINDOW; a.ptFloor = v.passthrough ? a.ptFloor : 1.f;
+            if (v.peek) { a.ptFadeNow = 0.f; a.ptPeekKeep = v.peek == 2; }   // (the page's PEEK button as --peek has it)
+        }
         a.helpOpen = v.menu == "help" || v.menu.rfind("credits", 0) == 0;
         a.creditsOpen = v.menu.rfind("credits", 0) == 0;   // (HOW TO PLAY > CREDITS)
         if (v.menu == "name") { a.nameEdit = true; a.editTarget = 0; a.nameBuf = "MOJO"; }
@@ -21294,6 +23150,10 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 a.gfx.beginEye(Mat4::viewFromPose(eye), Mat4::projection(-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty), 0.05f, 2000.f), eye.p);
             }
         }
+        if (v.menu == "movestats" || v.menu == "movestatscode") {   // MOVE MY STATS, before and with a code
+            a.statsOpen = a.moveStatsOpen = a.shotOnline = true;
+            if (v.menu == "movestatscode") a.net.shotMoveCode("K7QM4X", 600);
+        }
         if (v.menu == "stats") {   // MY STATS with a made-up career
             a.statsOpen = true; a.myCareerOk = true;
             Net::CareerStats& c = a.myCareer;
@@ -21459,7 +23319,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
     if (!f) return 3;
     fprintf(f, "P6\n%d %d\n255\n", W, H);
     FILE* fa = nullptr;
-    if (alphaOut) {
+    if (alphaOut || v.passthrough) {   // (passthrough: the game image's coverage, white = your room hidden; 2026-12-14)
         fa = fopen((std::string(out) + ".alpha.pgm").c_str(), "wb");
         if (fa) fprintf(fa, "P5\n%d %d\n255\n", W, H);
     }
@@ -21475,6 +23335,9 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 for (int k = 0; k < 3; ++k) c[k] = (uint8_t)((c[k] * c[3] + bg * (255 - c[3])) / 255);
             }
             if (v.passthrough) {   // premultiplied over the stand-in room, as the compositor does
+                if (fa) fputc(c[3], fa);
+                solid += c[3] >= 250;
+                clear += c[3] == 0;
                 const int room = (((x / 48) + (y / 48)) & 1) ? 150 : 105;
                 const int warm[3] = {int((room + 12) * v.ptRoom), int(room * v.ptRoom), int((room - 14) * v.ptRoom)};
                 for (int k = 0; k < 3; ++k) c[k] = (uint8_t)std::min(255, c[k] + (255 - c[3]) * warm[k] / 255);
@@ -21483,7 +23346,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         }
     fclose(f);
     if (fa) fclose(fa);
-    if (alphaOut) LOGI("selftest: alpha %.1f%% solid, %.1f%% clear", 100.0 * solid / ((double)W * H), 100.0 * clear / ((double)W * H));
+    if (alphaOut || v.passthrough) LOGI("selftest: alpha %.1f%% solid, %.1f%% clear", 100.0 * solid / ((double)W * H), 100.0 * clear / ((double)W * H));
     LOGI("selftest: wrote %s (GL error 0x%x)", out, err);
     shutDown(a);
     return err == GL_NO_ERROR ? 0 : 4;
@@ -23833,6 +25696,10 @@ int main(int argc, char** argv) {
     const char* serverArg = nullptr;
     ShotView view;
     for (int i = 1; i < argc; ++i) {
+        // (CODE RAIN's: --raintime T its clock, --norain off; apart from the chain below, which is at the compiler's limit)
+        if (!strcmp(argv[i], "--raintime") && i + 1 < argc) { view.rainT = (float)atof(argv[++i]); continue; }
+        if (!strcmp(argv[i], "--norain")) { view.noRain = true; continue; }
+        if (!strcmp(argv[i], "--glide") && i + 1 < argc) { view.glideT = (float)atof(argv[++i]); continue; }
         if (!strcmp(argv[i], "--selftest") && i + 1 < argc) selftestOut = argv[++i];
         else if (!strcmp(argv[i], "--barecheck")) return bareCheck(a);   // (BARE HANDS: the grip's arithmetic)
         else if (!strcmp(argv[i], "--releasecheck")) return releaseCheck(a);   // (RELEASE: FINGERS against SWING)
@@ -23882,11 +25749,16 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--noelbow")) view.noElbow = true;
         else if (!strcmp(argv[i], "--elbowhang") && i + 1 < argc) view.elbowHang = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--rig") && i + 1 < argc) view.rig = argv[++i];
-        else if (!strcmp(argv[i], "--notwist")) view.noTwist = true;
+        else if (!strcmp(argv[i], "--notwist") || !strcmp(argv[i], "--nowristjoint"))   // (one link: the chain's depth)
+            (argv[i][4] == 't' ? view.noTwist : view.noWristJoint) = true;
+        else if (!strcmp(argv[i], "--nowristmeets")) view.noWristMeets = true;
+        else if (!strcmp(argv[i], "--noforearms")) view.noOwnForearms = true;
+        else if (!strcmp(argv[i], "--forearm") && i + 1 < argc) g_ownForearm = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--hitboxes")) view.hitboxes = true;
         else if (!strcmp(argv[i], "--knuckles")) view.knuckles = true;
         else if (!strcmp(argv[i], "--barehands") && i + 1 < argc) view.bareOpen = (float)atof(argv[++i]);   // (BARE HANDS)
-        else if (!strcmp(argv[i], "--heldball") && i + 1 < argc) view.heldBall = atoi(argv[++i]);
+        else if ((!strcmp(argv[i], "--heldball") || !strcmp(argv[i], "--shieldup")) && i + 1 < argc)   // (one branch: the chain's depth)
+            (argv[i][2] == 'h' ? view.heldBall : view.shieldUp) = atoi(argv[i + 1]), ++i;
         else if (!strcmp(argv[i], "--glassfull")) g_glassFull = true;   // (... the knuckle glass not faded, as before)
         else if (!strcmp(argv[i], "--ballfeel") && i + 1 < argc) view.ballFeel = argv[++i];
         else if (!strcmp(argv[i], "--punch") && i + 1 < argc) view.punchT = (float)atof(argv[++i]);
@@ -23897,9 +25769,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--armscale") && i + 1 < argc) view.armScale = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--armsup") && i + 1 < argc) view.armsUp = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--armsin") && i + 1 < argc) view.armsIn = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--ownhands")) view.ownHands = true;   // (--scene builder: your own hands as well)
         else if (!strcmp(argv[i], "--dcshot") && i + 1 < argc) view.dcshot = argv[++i];
         else if (!strcmp(argv[i], "--dcview") && i + 1 < argc) view.dcview = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--glass") && i + 1 < argc) view.glass = (float)atof(argv[++i]);   // ARENA GLASS in the picture
+        else if (!strcmp(argv[i], "--names") && i + 1 < argc) view.names = argv[++i];   // name tags on, these names
         else if (!strcmp(argv[i], "--queue") && i + 1 < argc) view.queue = atoi(argv[++i]);   // a waiting spot's queue screen
         else if (!strcmp(argv[i], "--waitview") && i + 1 < argc) view.waitView = atoi(argv[++i]);   // ... seen from a view
         else if (!strcmp(argv[i], "--foul") && i + 1 < argc) view.foul = atoi(argv[++i]);     // the FOUL LINE option
@@ -23993,6 +25867,13 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--marks") && i + 1 < argc) view.marks = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--face") && i + 2 < argc) { view.face = (atoi(argv[i + 1]) & 1) | (atoi(argv[i + 2]) << 1); i += 2; }
         else if (!strcmp(argv[i], "--passthrough") && i + 1 < argc) { view.passthrough = true; view.ptMode = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--ptsize") && i + 1 < argc) view.ptSize = ptlook::portalSizeFromCfg((float)atoi(argv[++i]));
+        else if (!strcmp(argv[i], "--ptwin") && i + 2 < argc) {
+            view.ptWin[0] = ptlook::portalDialFromCfg((float)atof(argv[i + 1]));
+            view.ptWin[1] = ptlook::portalDialFromCfg((float)atof(argv[i + 2]));
+            i += 2;
+        }
+        else if (!strcmp(argv[i], "--peek") && i + 1 < argc) view.peek = std::max(0, std::min(2, atoi(argv[++i])));
         else if (!strcmp(argv[i], "--ptroom") && i + 1 < argc) view.ptRoom = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--bug-report") && i + 2 < argc) { bugServer = argv[i + 1]; bugNoteArg = argv[i + 2]; i += 2; }
         else if (!strcmp(argv[i], "--player-report") && i + 2 < argc) { bugServer = argv[i + 1]; bugNoteArg = argv[i + 2]; i += 2; playerReport = true; }

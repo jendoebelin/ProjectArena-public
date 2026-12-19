@@ -70,7 +70,11 @@ The Crowd (2026-10-21; games from 0.3.7 on): fans follow live matches on their p
                                 (u8); for players 0-3 their colour (RGB), team (u8), points (i16), health (u8), out
                                 (u8); the four countries (4 x u8); players 2 and 3's names (16) and this match so far
                                 (8 x u16, as above). With two players the ends are the players; with four in teams
-                                the two teams (points 0 and 1: the teams' scores)
+                                the two teams (points 0 and 1: the teams' scores). Then (games from 0.3.32) THE
+                                EFFORT CARD's level + 1 (u8; 187 bytes). Two players (games from 0.3.32, 88 bytes):
+                                after the 82, 2 (u8), the room (u8: 0 SQUARE, 1 DIAMOND), the rounds to win (u8; 0
+                                a TIMED MATCH), THE EFFORT CARD's level + 1 (u8: 1 LESSER, 2 STANDARD, 3 HARDER, 4
+                                YOUR OWN; 0 not said), the match's or a round's time (u16 s, 0 none)
   CROWD   17  server -> host    body (twice a second while anyone watches): fans watching (u16), cheers for end 0
                                 and end 1 in the last half second (2 x u16), hype 0 and 1 (2 x u8, 0..100), fans
                                 waving each end's flag (2 x u16)
@@ -106,6 +110,12 @@ sanitised; nothing is logged except connects / disconnects (no packet contents).
 Run:  python3 projectarena_relay.py [--port 47780] [--max-clients 200] [--crowd 127.0.0.1:47781]
 The Crowd's WebSocket (--crowd) is plain ws:// on a local port: a web server in front (Caddy, see
 deploy/setup_crowd.sh) adds HTTPS and passes /ws to it. --crowd-origin limits which web pages may connect.
+#live-arenas (2026-12-16, --match-alerts FILE, with --crowd): The Crowd's live arenas in the community Discord
+server's #live-arenas channel, through its webhook (the FILE; class MatchAlerts): one status message edited in place
+and a short alert when the first arena opens; the names The Crowd shows, each arena's room and rules, nothing more.
+Usage watch (2026-12-16): per UTC day the peaks online, in rooms and in the lobby, the players and the bytes sent, in
+usage.json beside --stats; one log line a day; --server-alerts FILE: a message to the owner's private #server-alerts
+when a rush lasts several days (class Usage).
 Bug reports: the game sends them over TCP to the same port: b"PABUG1\\n", u32 length (<= 200 kB), UTF-8 text;
 answered "OK\\n". Saved as text files in --reports (default ./bug_reports), at most 20 per address per hour.
 Player reports (REPORT PLAYER in the game) arrive the same way; the relay adds the reported name's current address(es)
@@ -133,6 +143,17 @@ MUTED PLAYERS (0.3.23; a mute the player keeps on their own headset):
                                  the two without a KEY, or two who haven't met (no game packets between them, or
                                  with the same host, in the last 10 minutes: from 2026-11-21). Worked out when asked;
                                  nothing is stored.
+MOVE MY STATS (0.3.32; the owner, 2026-12-16: one player's stats were split over installs, each with its own key):
+  MOVECODE 23  player -> server  (no body, with a KEY sent) a code to move this player's key to another install
+               server -> player  body: the code (6 ASCII, MOVE_ALPHABET), seconds it lasts (u16); 6 zeros: refused
+                                 (no KEY yet, or asked again within 5 s). The code and the key it stands for are kept in
+                                 memory only, for MOVE_SECONDS, and used once; never written anywhere
+  MOVEKEY  24  player -> server  body: a code (6 ASCII) typed into the other install
+               server -> player  body: result (u8: 0 the key follows, 1 no such code or it ran out, 2 too many tries:
+                                 MOVE_TRIES an address in 10 minutes), then the key (16 bytes) on 0. The game saves it
+                                 as its key (its own kept aside) and sends KEY again
+  A player's name is also put on their lesson rows (and career row) whenever their KEY arrives or they rename online, so
+  the lesson boards show the name they play under now, not one from when they passed a lesson (the owner, 2026-12-16).
 Testing: --lag MS --jitter MS --loss PERCENT make the relay behave like a long internet path (forwarded game packets
 are delayed by lag plus a smoothly drifting 0..jitter ms, kept in order, and a share is dropped). Never on a public server.
 """
@@ -140,6 +161,7 @@ import argparse
 import asyncio
 import re
 import base64
+import datetime
 import hashlib
 import hmac
 import json
@@ -164,6 +186,11 @@ LIVE, CROWD = 16, 17
 TRAIN, BOARDREQ, BOARD = 18, 19, 20
 SOUNDVOTE = 21              # player -> server (0.3.16)  body: u8 length, the sound's file name, i8 vote (-1, 0, 1)
 MUTECODE = 22               # player <-> server (0.3.23): MUTED PLAYERS' codes (see the protocol above)
+MOVECODE, MOVEKEY = 23, 24  # player <-> server (0.3.32): MOVE MY STATS (see the protocol above)
+MOVE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'   # (no 0/O, 1/I: read off one headset, typed into another)
+MOVE_SECONDS, MOVE_TRIES = 600, 8
+GAME_INPUT, GAME_SPECTATE = 3, 6   # the game's MSG_INPUT (a room's player to its host) and MSG_SPECTATE (the lobby's
+                                   # spectator to every live host; app/src/net.cpp): the usage watch's rooms and lobby
 # SOUND STUDIO's library (the game's sound events, app/assets_open/audio/events.txt; a sound is made for one of them)
 SOUND_EVENTS = ('Spawn', 'SpawnRise', 'Grab', 'Caught', 'ThrowSlow', 'ThrowMed', 'ThrowFast', 'ThrowFull', 'ThrowFail',
                 'Bounce', 'ShieldBlock', 'ShieldBreak', 'KnuckleBlock', 'HitPlayerOpponent', 'HitPlayerSelf', 'Returned',
@@ -291,6 +318,7 @@ def ip_text(v):
 
 class Client:
     __slots__ = ('addr', 'token', 'vip', 'version', 'app', 'name', 'seen', 'bucket', 'bucket_t', 'host_until', 'joined', 'key', 'tank',
+                 'room_t', 'spect_t', 'raw_key', 'last_move',
                  'last_match', 'last_req', 'trains', 'last_board', 'sound_votes', 'last_mute', 'peers')
 
     def __init__(self, addr, vip, version, name):
@@ -300,7 +328,10 @@ class Client:
         self.seen = self.bucket_t = self.joined = time.monotonic()
         self.bucket = RATE
         self.host_until = 0.0   # (hosting: the host's rate, while its LIVE keeps coming)
+        self.room_t = self.spect_t = -1e9   # (the usage watch: its last INPUT to a host, its last SPECTATE)
         self.key, self.tank, self.last_match, self.last_req = None, (0, 0), -1e9, -1e9
+        self.raw_key = None     # (MOVE MY STATS: the KEY as sent, in memory only, for a MOVECODE asked on this connection)
+        self.last_move = -1e9
         self.trains, self.last_board = 0, -1e9
         self.sound_votes = 0    # (SOUND STUDIO: votes from this connection)
         self.last_mute = -1e9   # (MUTECODE: the last request answered)
@@ -513,6 +544,15 @@ class Stats:
         self.db.commit()
         return better
 
+    def rename(self, key, name):
+        """The name a player goes by now on their lesson rows and career row (the lesson boards showed the name a lesson
+        was passed under: the owner, 2026-12-16). Returns the rows changed."""
+        n = self.db.execute('UPDATE training SET name = ? WHERE key = ? AND name IS NOT ?', (name, key, name)).rowcount
+        n += self.db.execute('UPDATE players SET name = ? WHERE key = ? AND name IS NOT ?', (name, key, name)).rowcount
+        if n:
+            self.db.commit()
+        return n
+
     def board(self, key, lesson, kind, n=10):
         """(the top n [(name, value)], the asker's place (0: none), its value, how many are on the board)"""
         if lesson == 0:   # overall: each player's lessons' best accuracies added up
@@ -640,14 +680,17 @@ class Relay(asyncio.DatagramProtocol):
         self.log = log
         self.transport = None
         self.stats = {'forwarded': 0, 'dropped': 0}
+        self.bytes_out = 0                      # (the usage watch: every byte sent, UDP and The Crowd's WebSocket)
         self.name_refused = {}                  # address -> when its blocked name was last logged
         self.pending, self.confirms = {}, {}   # host vip -> its result waiting for a confirmation (and the reverse)
+        self.move_codes, self.move_tries = {}, {}   # MOVE MY STATS: code -> (key, when made); address -> its wrong tries
         self.crowd = None                       # The Crowd (fans on phones), when --crowd is on
 
     def connection_made(self, transport):
         self.transport = transport
 
     def send(self, addr, ptype, body=b''):
+        self.bytes_out += 5 + len(body)
         self.transport.sendto(struct.pack('<IB', MAGIC, ptype) + body, addr)
 
     def forward(self, out, addr):
@@ -655,6 +698,7 @@ class Relay(asyncio.DatagramProtocol):
             self.stats['dropped'] += 1
             return
         self.stats['forwarded'] += 1
+        self.bytes_out += len(out)
         if self.lag or self.jitter:
             # like a real path: the extra delay drifts smoothly (not per packet), and packets stay in order
             now = time.monotonic()
@@ -740,6 +784,8 @@ class Relay(asyncio.DatagramProtocol):
                 self.log('join   %-16s %s v%d (%d online)' % (name, c.app or 'pre-0.3.11', version,
                                                              len(self.by_addr)))
             c.version, c.name, c.seen = version, name, now
+            if c.key is not None and self.player_stats is not None:   # (a rename online: the lesson boards too)
+                self.player_stats.rename(c.key, c.name)
             v = self.latest.get() if self.latest else b''
             self.send(addr, WELCOME, c.token + struct.pack('<I', c.vip) + bytes([len(v)]) + v)
             return
@@ -774,6 +820,9 @@ class Relay(asyncio.DatagramProtocol):
         if ptype == MUTECODE:
             self.mute_codes(c, body, now)
             return
+        if ptype in (MOVECODE, MOVEKEY):
+            self.move_message(c, ptype, body, now)
+            return
         if ptype in (KEY, TANK, MATCH, STATSREQ, CONFIRM, DELETE, MYSTATS, TRAIN, BOARDREQ):
             self.stats_message(c, ptype, body, now)
             return
@@ -784,6 +833,11 @@ class Relay(asyncio.DatagramProtocol):
         if len(payload) > MAX_PAYLOAD or struct.unpack_from('<I', payload)[0] != GAME_MAGIC:
             self.stats['dropped'] += 1
             return
+        if len(payload) > 5:                     # (the usage watch: in a room, or watching from the lobby)
+            if payload[5] == GAME_INPUT:
+                c.room_t = now
+            elif payload[5] == GAME_SPECTATE:
+                c.spect_t = now
         out = struct.pack('<IBI', MAGIC, DELIVER, c.vip) + payload
         if dst == BROADCAST and self.crowd is not None and len(payload) > 5 and payload[5] == 1:
             self.crowd.beacon(c, payload, now)   # The Crowd: older hosts' matches from their beacons
@@ -834,10 +888,53 @@ class Relay(asyncio.DatagramProtocol):
             out += struct.pack('<I', v) + code
         self.send(c.addr, MUTECODE, bytes(out))
 
+    def move_message(self, c, ptype, body, now):
+        """MOVE MY STATS (0.3.32): a short code for this player's key, good once for MOVE_SECONDS, typed into another
+        install to give it the same key. Codes and keys in memory only."""
+        for k in [k for k, (_, t) in self.move_codes.items() if now - t > MOVE_SECONDS]:
+            del self.move_codes[k]
+        if ptype == MOVECODE:
+            if c.raw_key is None or now - c.last_move < 5:
+                self.send(c.addr, MOVECODE, bytes(6) + struct.pack('<H', 0))
+                return
+            c.last_move = now
+            for k in [k for k, (key, _) in self.move_codes.items() if key == c.raw_key]:
+                del self.move_codes[k]   # (one code a key at a time: the newest)
+            code = ''.join(secrets.choice(MOVE_ALPHABET) for _ in range(6))
+            while code in self.move_codes:
+                code = ''.join(secrets.choice(MOVE_ALPHABET) for _ in range(6))
+            self.move_codes[code] = (c.raw_key, now)
+            self.send(c.addr, MOVECODE, code.encode('ascii') + struct.pack('<H', MOVE_SECONDS))
+            self.log('stats: a move code asked for')   # (no name: the 0.3.32 review)
+            return
+        if len(body) < 6:
+            return
+        ip = c.addr[0]
+        tries = [t for t in self.move_tries.get(ip, []) if now - t < 600]
+        if len(tries) >= MOVE_TRIES:
+            self.move_tries[ip] = tries
+            self.send(c.addr, MOVEKEY, bytes([2]))
+            return
+        code = bytes(body[:6]).decode('ascii', 'replace').upper()
+        got = self.move_codes.pop(code, None)
+        if got is None:
+            tries.append(now)
+            self.move_tries[ip] = tries
+            if len(self.move_tries) > 4096:   # (the expired dropped, not everyone's count: the 0.3.32 review)
+                self.move_tries = {a: v for a, v in self.move_tries.items() if v and now - v[-1] < 600}
+            self.send(c.addr, MOVEKEY, bytes([1]))
+            self.log('stats: a move code typed that is not one')
+            return
+        self.send(c.addr, MOVEKEY, bytes([0]) + got[0])
+        self.log('stats: a move code taken (a player\'s stats moved to another install)')
+
     def stats_message(self, c, ptype, body, now):
         st = self.player_stats
         if ptype == KEY and len(body) >= 16:
             c.key = st.ident(body[:16]) if st is not None else hashlib.sha256(body[:16]).hexdigest()
+            c.raw_key = bytes(body[:16])
+            if st is not None:
+                st.rename(c.key, c.name)
             for o in self.by_addr.values():   # abuse check: one player connected from two places at once
                 if o is not c and o.key == c.key:
                     self.log('stats: the same player is connected twice: %s (%s) and %s (%s)' %
@@ -1072,6 +1169,12 @@ class Crowd:
                 t, ot, hi, bl, fa, ca, sk, top = struct.unpack_from('<8H', body, 138 + 32 * i)
                 ps[2 + i]['m'] = {'throws': t, 'on': ot, 'hits': hi, 'blocks': bl, 'faced': fa, 'catches': ca,
                                   'strikes': sk, 'top': round(top * 0.036)}
+            if len(body) >= 82 + 104 + 1:   # (0.3.32: THE EFFORT CARD's level + 1, after the four players)
+                m.info['eff'] = body[186]
+        elif len(body) >= 82 + 6 and body[82] == 2:   # the rules (games from 0.3.32, two players): the room (0 SQUARE,
+            # 1 DIAMOND), the rounds to win (ROUNDS), THE EFFORT CARD's level + 1, the match's or a round's time (u16 s)
+            m.info.update({'room': body[83], 'rtw': body[84], 'eff': body[85],
+                           'tsec': struct.unpack_from('<H', body, 86)[0]})
         self.careers(c, m, now)
         self.announce(m)
 
@@ -1300,7 +1403,10 @@ class Crowd:
         try:
             if fan.writer.transport.get_write_buffer_size() > 65536:   # a stalled phone: skip it
                 return
-            fan.writer.write(ws_frame(json.dumps(obj, separators=(',', ':'))))
+            frame = ws_frame(json.dumps(obj, separators=(',', ':')))
+            fan.writer.write(frame)
+            if self.relay is not None:
+                self.relay.bytes_out += len(frame)
         except Exception:
             pass
 
@@ -1683,6 +1789,358 @@ class Push:
         self.db.commit()
 
 
+# ------------------------------------------- #live-arenas: The Crowd's live arenas in Discord (2026-12-16)
+# The owner's choice (2026-12-16): the community Discord server's #live-arenas channel shows when people are playing,
+# with what The Crowd shows publicly and its notifications say (the host's name, the players' names, the room and its
+# rules in the game's words; the same arenas: online ones, as The Crowd lists them). Nothing else about anyone: no
+# addresses, keys or statistics, and no count of players beyond those in the listed arenas. (Inside the relay and its
+# files the feature keeps its first name, match-alerts.) Two kinds of message, through the channel's webhook
+# (--match-alerts FILE: the webhook's address, one line, readable by the server's account only; the relay re-reads it
+# when it changes, and without it does nothing):
+#   1. one STATUS message, edited in place (at most once every ALERTS_EDIT_EVERY seconds, and only when what it says
+#      changed): each live arena (room, rules, host, players, match on or waiting) and how many play in them;
+#   2. an ALERT, a new short message, for each arena as it opens (its host, room and rules; so a member with the
+#      channel's notifications on is told), deleted as soon as that arena closes (the owner, 2026-12-16), so the
+#      channel keeps the status message and an alert for each arena open now.
+# The messages' ids are kept in a small state file beside the webhook file (match_alerts_state.json), so a restarted
+# relay edits the same status message. All of Discord is on a background thread: the game's loop only hands over a
+# snapshot (a few strings, once a second). A failure is logged once and tried again later; a 429 waits retry_after.
+# The webhook's address is a secret (whoever has it can post in the channel): it is never logged or printed.
+ALERTS_EDIT_EVERY = 20.0     # seconds between status edits at most
+ALERTS_MAX_UP = 10           # alerts up at once at most (one per open arena; the owner, 2026-12-16)
+ALERTS_RETRY = 60.0          # seconds before trying again after a failure (Discord down, a timeout, ...)
+ALERTS_REFUSED_WAIT = 600.0  # seconds before trying again after the webhook was refused (401, 403: deleted?)
+ALERTS_TIMEOUT = 10          # seconds per request
+ALERTS_RECHECK = 30.0        # seconds between looks at the webhook file (changed, added, removed)
+ALERTS_MAX_ARENAS = 15       # arenas listed in the status message (the rest: "and N more")
+CROWD_URL = 'https://crowd.aftersparc.com'
+WEBHOOK_RE = re.compile(r'^https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/(\d+)/([\w-]+)$')
+
+
+ROOM_NAMES = ('THE SQUARE', 'THE DIAMOND', 'FOUR CORNERS', 'FIREBALL BLITZ')   # (the game's kRoomTitle, as players say them)
+EFFORT_SHOWN = {1: 'LESSER EFFORT', 3: 'HARDER EFFORT'}   # (as the game's rules line: STANDARD and YOUR OWN say nothing)
+
+
+def alerts_view(crowd, relay):
+    """what the channel may show, from The Crowd's list (the arenas it shows, nothing more): per arena the host, the room
+    (None from a host before 0.3.32, which doesn't say it), the rules in the game's words, the players and whether a
+    match is on. Names as The Crowd shows them, a blocked one as PLAYER."""
+    words = relay.bans.words if relay is not None and getattr(relay, 'bans', None) is not None else ()
+    shown = lambda n: n if n and not name_blocked(n, words) else 'PLAYER'
+    arenas = []
+    for m in (crowd.matches.values() if crowd is not None else ()):
+        i = m.info
+        if not i:
+            continue
+        four = i.get('np') == 4 and len(i.get('p', ())) == 4
+        people = [p.get('n') for p in i.get('p', ()) if p.get('n') not in (None, '', 'OPEN', 'BOT')]
+        bot = bool(i.get('bot')) and not four
+        if bot:
+            people = people[:1]                # one-on-one against the bot: the bot's slot is no player
+        on = i.get('st') in (1, 2, 3, 5) and (len(people) >= 2 or bot)
+        rules = []
+        if four:
+            room = ROOM_NAMES[3] if i.get('room') == 3 else ROOM_NAMES[2]
+            tm = i.get('tm', 0) or 0
+            tm = ((tm & 3) if tm & 128 else 0) if i.get('room') == 3 else tm & 3
+            rules.append('2 V 2' if tm == 1 else '3 V 1' if tm == 2 else 'FREE-FOR-ALL')
+            if i.get('hotdog'):
+                rules.append('HOTDOG: NO SHIELDS')
+        else:
+            room = ROOM_NAMES[i['room']] if i.get('room') in (0, 1) else None
+            mins = (i.get('tsec') or 0) // 60
+            if i.get('free'):
+                rules.append('FREE PLAY')
+            elif i.get('adv'):
+                rules.append('BEST OF %d' % (2 * i['rtw'] - 1) if i.get('rtw') else 'ROUNDS')
+                if on and (i.get('rnd') or 0) > 0:
+                    rules.append('ROUND %d' % i['rnd'])
+                if mins:
+                    rules.append('%d MIN ROUNDS' % mins)
+            else:
+                rules.append('TIMED MATCH' + (' · %d MIN' % mins if mins else ''))
+            if 'hotdog' in i and not i.get('old'):
+                rules.append('HOTDOG: NO SHIELDS' if i['hotdog'] else 'SHIELDS')
+            if 'kg' in i and not i.get('old'):
+                rules.append('KNUCKLE GUARDS' if i['kg'] else 'NO KNUCKLE GUARDS')
+            if bot:
+                rules.append('PLAYING THE BOT')
+        if i.get('eff') in EFFORT_SHOWN:
+            rules.append(EFFORT_SHOWN[i['eff']])
+        arenas.append({'id': i.get('id') or getattr(m, 'id', None), 'host': shown(i.get('host')), 'room': room, 'rules': rules,
+                       'players': [shown(n) for n in people], 'on': on})
+    arenas.sort(key=lambda a: (not a['on'], a['host']))
+    return {'arenas': arenas}
+
+
+def alerts_status(view):
+    """the status message's text (the embed's description) for a view: per arena two short lines, then how many play"""
+    arenas = view['arenas']
+    if not arenas:
+        return 'No one is playing right now.'
+    lines = []
+    for a in arenas[:ALERTS_MAX_ARENAS]:
+        state = '\U0001F7E2 Match on' if a['on'] else '\U0001F7E1 Waiting for players'
+        where = '**%s** · %s\'S ARENA' % (a['room'], a['host']) if a['room'] else '**%s\'S ARENA**' % a['host']
+        who = (' vs ' if len(a['players']) == 2 and a['on'] else ', ').join(a['players']) or '-'
+        lines.append('%s · %s · %s\n%s' % (where, state, who, ' · '.join(a['rules'])))
+    if len(arenas) > ALERTS_MAX_ARENAS:
+        lines.append('and %d more' % (len(arenas) - ALERTS_MAX_ARENAS))
+    n = sum(len(a['players']) for a in arenas)
+    lines.append('**%d** playing in %d arena%s' % (n, len(arenas), '' if len(arenas) == 1 else 's'))
+    return '\n\n'.join(lines)
+
+
+def alerts_alert(view, arena=None):
+    """an arena's alert text (as The Crowd's notifications word it, with the room and the rules); no arena given: the
+    first with a match on, else the first"""
+    a = arena or next((a for a in view['arenas'] if a['on'] and len(a['players']) >= 2), None) or view['arenas'][0]
+    where = a['room'] or 'an arena'
+    rules = (': ' + ' · '.join(a['rules'])) if a['rules'] else ''
+    if a['on'] and len(a['players']) == 2:
+        what = '**%s** vs **%s** is live in %s%s' % (a['players'][0], a['players'][1], where, rules)
+    elif a['on'] and len(a['players']) > 2:
+        what = '%s & **%s** are playing %s%s' % (', '.join('**%s**' % n for n in a['players'][:-1]), a['players'][-1],
+                                                 where, rules)
+    else:
+        what = '**%s** opened %s%s' % (a['host'], where, rules)
+    return '%s. Hop in, or watch and cheer on The Crowd: <%s>' % (what, CROWD_URL)
+
+
+def alerts_http(method, url, body=None):
+    """one request to Discord: (status, the answer's JSON or None, headers). No redirects; ALERTS_TIMEOUT seconds."""
+    data = json.dumps(body, separators=(',', ':')).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        'Content-Type': 'application/json', 'User-Agent': 'ProjectArena-relay/1.0'})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=ALERTS_TIMEOUT) as r:
+            raw, st, hd = r.read(), r.status, dict(r.headers)
+    except urllib.error.HTTPError as e:
+        raw, st, hd = e.read() or b'', e.code, dict(e.headers or {})
+    try:
+        js = json.loads(raw) if raw else None
+    except ValueError:
+        js = None
+    return st, js, hd
+
+
+class MatchAlerts:
+    """#live-arenas (see above). update() is all the relay's loop calls; step() does the Discord work, on the thread
+    start() makes (the tests call it themselves, with their own clock and a fake Discord)."""
+    NAME = 'match-alerts'                      # (the log's word; ServerAlerts, below, shares this class's webhook code)
+    PREFIXES = ('live-arenas=', 'match-alerts=')   # (a discord.local.cfg line copied as it is: read too)
+
+    def __init__(self, path, log=print, http=alerts_http, state_path=None):
+        self.path, self.log, self.http = path, log, http
+        self.state_path = state_path or os.path.join(os.path.dirname(os.path.abspath(path)), 'match_alerts_state.json')
+        self.url, self.hook_id, self.mtime, self.checked = None, None, None, -1e9
+        self.status_id = None
+        self.alerts = {}                       # alert message id -> the arena it announced (its id; None: not known)
+        self.sent = None                       # the status text Discord has (None: not known, edit it once)
+        self.last_edit, self.hold_until = -1e9, 0.0
+        self.failing = None                    # what failed last ('' after it worked again): logged once
+        self.view, self.view_t = None, None
+        import threading
+        self.lock, self.wake, self.thread = threading.Lock(), threading.Event(), None
+        self.load_state()
+
+    # --- the relay's side (its loop): cheap, never waits
+    def update(self, view):
+        with self.lock:
+            self.view = view
+        self.wake.set()
+
+    def start(self):
+        import threading
+        self.thread = threading.Thread(target=self.run, name='match-alerts', daemon=True)
+        self.thread.start()
+
+    def run(self):
+        while True:
+            self.wake.wait(1.0)
+            self.wake.clear()
+            try:
+                self.step(time.monotonic())
+            except Exception as e:             # (never the thread down: the next round tries again)
+                self.fail('error', type(e).__name__, time.monotonic(), ALERTS_RETRY)
+
+    # --- the webhook file and the state file
+    def scrub(self, text):
+        text = str(text)
+        for s in (self.url, self.url.rsplit('/', 1)[-1] if self.url else None):
+            if s:
+                text = text.replace(s, '<webhook>')
+        return text
+
+    def read_hook(self, now):
+        if now - self.checked < ALERTS_RECHECK:
+            return
+        self.checked = now
+        try:
+            mtime = os.stat(self.path).st_mtime
+        except OSError:
+            mtime = None
+        if mtime == self.mtime:
+            return
+        self.mtime, url = mtime, None
+        if mtime is not None:
+            try:
+                with open(self.path, encoding='utf-8-sig') as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith(self.PREFIXES):
+                            line = line.split('=', 1)[1].strip()
+                        if WEBHOOK_RE.match(line):
+                            url = line
+                            break
+            except OSError as e:
+                self.log(self.NAME + ': the webhook file can\'t be read (%s)' % type(e).__name__)
+        if url is None:
+            if self.url is not None or mtime is not None:
+                self.log(self.NAME + ': OFF (%s)' % ('no webhook file' if mtime is None else
+                                                    'the webhook file holds no Discord webhook address'))
+            self.url = None
+            return
+        hook_id = WEBHOOK_RE.match(url).group(1)
+        if self.hook_id is not None and hook_id != self.hook_id:   # another webhook: it can't edit the old messages
+            self.status_id, self.alerts, self.sent = None, {}, None
+            self.log(self.NAME + ': a new webhook: a new status message (delete the old one in Discord by hand)')
+        self.url, self.hook_id, self.sent = url, hook_id, None
+        self.save_state()
+        self.log(self.NAME + ': ON')
+
+    def load_state(self):
+        try:
+            with open(self.state_path, encoding='utf-8') as f:
+                s = json.load(f)
+            self.hook_id = str(s['hook']) if s.get('hook') else None
+            self.status_id = str(s['status']) if s.get('status') else None
+            al = s.get('alerts', ())
+            al = al.items() if isinstance(al, dict) else ((a, None) for a in al)   # (a list: the first version's)
+            self.alerts = {str(k): (str(v) if v else None) for k, v in list(al)[-20:] if k}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+
+    def save_state(self):
+        tmp = self.state_path + '.new'
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump({'hook': self.hook_id, 'status': self.status_id, 'alerts': self.alerts}, f)
+            os.replace(tmp, self.state_path)
+        except OSError as e:
+            self.log(self.NAME + ': the state file can\'t be written (%s)' % type(e).__name__)
+
+    # --- Discord
+    def fail(self, what, why, now, wait):
+        self.hold_until = now + wait
+        if self.failing != what:               # once, until it works again
+            self.failing = what
+            self.log(self.NAME + ': %s (%s); trying again in %d s' % (what, self.scrub(why), wait))
+
+    def call(self, method, path, body, now):
+        """one request: the answer's JSON (or {}) when it worked, 'gone' for 404, None when it failed (logged once,
+        held back for a while)"""
+        try:
+            st, js, hd = self.http(method, self.url + path, body)
+        except Exception as e:                 # (a timeout, no network, ...: never the URL in the log)
+            self.fail('Discord not reached', type(e).__name__, now, ALERTS_RETRY)
+            return None
+        if st == 429:
+            wait = None
+            try:
+                wait = float((js or {}).get('retry_after'))
+            except (TypeError, ValueError, AttributeError):
+                pass
+            if wait is None:
+                try:
+                    wait = float({k.lower(): v for k, v in (hd or {}).items()}.get('retry-after'))
+                except (TypeError, ValueError):
+                    wait = 5.0
+            self.fail('Discord says too many requests', '429', now, min(max(wait, 1.0), 600.0))
+            return None
+        if st == 404:
+            return 'gone'
+        if st in (401, 403):
+            self.fail('the webhook was refused: deleted or replaced?', str(st), now, ALERTS_REFUSED_WAIT)
+            return None
+        if not 200 <= st < 300:
+            self.fail('Discord answered %d' % st, str(st), now, ALERTS_RETRY)
+            return None
+        if self.failing:
+            self.log(self.NAME + ': Discord reached again')
+        self.failing = ''
+        return js if isinstance(js, dict) else {}
+
+    def status_body(self, text, live, now_wall):
+        return {'username': 'Project Arena', 'allowed_mentions': {'parse': []}, 'content': '',
+                'embeds': [{'title': 'Live arenas', 'url': CROWD_URL, 'description': text,
+                            'color': 0x1ab3ff if live else 0x4e5058,
+                            'footer': {'text': 'Project Arena · kept up to date by the server · the title opens The Crowd'},
+                            'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now_wall))}]}
+
+    def step(self, now, now_wall=None):
+        """one round: the webhook file, then the alert, the old alerts, the status message (each when it's due)"""
+        self.read_hook(now)
+        if self.url is None or now < self.hold_until:
+            return
+        with self.lock:
+            view = self.view
+        if view is None:
+            return
+        open_now = bool(view['arenas'])
+        open_ids = {a['id'] for a in view['arenas']}
+        # 1. an alert deleted as soon as its arena has closed (the owner, 2026-12-16: "if mojo's room is closed, get
+        # rid of it"; The Crowd drops an arena 5 s after its host stops sending)
+        for mid, aid in list(self.alerts.items()):
+            if aid not in open_ids:
+                r = self.call('DELETE', '/messages/%s' % mid, None, now)
+                if r is None:
+                    return
+                del self.alerts[mid]           # (deleted, or gone already)
+                self.save_state()
+        # 2. an alert for each newly open arena (its room and rules), one a round, at most ALERTS_MAX_UP up at once
+        up = set(self.alerts.values())
+        new = next((a for a in view['arenas'] if a['id'] not in up), None)
+        if new is not None and len(self.alerts) < ALERTS_MAX_UP:
+            r = self.call('POST', '?wait=true', {'username': 'Project Arena', 'allowed_mentions': {'parse': []},
+                                                 'content': alerts_alert(view, new)}, now)
+            if r is None:
+                return
+            if r == 'gone':
+                self.fail('the webhook was not found: deleted?', '404', now, ALERTS_REFUSED_WAIT)
+                return
+            if r.get('id'):
+                self.alerts[str(r['id'])] = new['id']
+                self.save_state()
+        # 3. the status message: when it changed, at most once every ALERTS_EDIT_EVERY seconds
+        text = alerts_status(view)
+        if text == self.sent or now - self.last_edit < ALERTS_EDIT_EVERY:
+            return
+        body = self.status_body(text, open_now, time.time() if now_wall is None else now_wall)
+        self.last_edit = now
+        if self.status_id:
+            r = self.call('PATCH', '/messages/%s' % self.status_id, body, now)
+            if r is None:
+                return
+            if r != 'gone':
+                self.sent = text
+                return
+            self.status_id = None              # deleted in Discord: a new one
+        r = self.call('POST', '?wait=true', body, now)
+        if r is None:
+            return
+        if r == 'gone':
+            self.fail('the webhook was not found: deleted?', '404', now, ALERTS_REFUSED_WAIT)
+            return
+        if r.get('id'):
+            self.status_id = str(r['id'])
+            self.save_state()
+        self.sent = text
+
+
+
 REPORT_MAX = 200000
 REPORT_RATE = 20             # per address per hour
 
@@ -1701,6 +2159,251 @@ def wav_ok(data):
     return False
 
 
+# ---- the usage watch (2026-12-16, the owner: "let's monitor for usage spikes that continue multiple days"; the plan:
+# docs/CONTINGENCY.md, "A rush of players"). Per UTC day: the most players online at once, in rooms (hosting, or
+# sending a host their inputs) and in the lobby (spectating: the lobby's overview subscribes to every arena, the
+# costliest place to be, see docs/SERVER.md), how many different names joined, and the bytes the relay sent (UDP, The
+# Crowd's WebSocket, SOUND STUDIO's files). Kept in usage.json beside the statistics, the last USAGE_DAYS days; today's
+# names only as salted hashes (the salt lives with today's record and goes with it at the day's end: only the count is
+# kept). One journal line a day. The levels are judged on whole days, so an evening's spike is no alert; a level passed
+# several days running is a message to the owner's private #server-alerts (--server-alerts FILE, a webhook file as
+# #live-arenas' is), once per change of level, never daily. Never a player's name, never an address.
+USAGE_DAYS = 60              # days kept in usage.json
+USAGE_SAVE_EVERY = 60.0      # seconds between saves of today's record (and the mid-day look at the levels)
+USAGE_NAMES = 50000         # most distinct players counted in a day (class Usage: a bound on its memory)
+USAGE_RECENT = 5.0           # seconds after its last INPUT / SPECTATE that a player still counts as in a room / the lobby
+FREE_TB = 10.0               # Oracle's free outbound a month (docs/SUPPLY_CHAIN.md, "Scaling")
+# The levels: (measure, at least, days in a row). A level holds when any of its lines does. online / lobby: the day's
+# peak players; pace: the month's outbound so far / its days elapsed * the month's days, in TB. 50 online / 25 in the
+# lobby are half of what one core carries well (docs/SERVER.md's table); 180 is near --max-clients 200.
+USAGE_WATCH = (('online', 50, 3), ('lobby', 25, 3), ('pace', 6.0, 3))
+USAGE_ACT = (('online', 100, 2), ('lobby', 40, 2), ('pace', 8.5, 2), ('online', 180, 1))
+USAGE_WORDS = {'online': 'peak players online', 'lobby': 'peak spectators in the lobby', 'pace': 'the month\'s outbound pace (TB)'}
+USAGE_STEPS = {   # (docs/CONTINGENCY.md, "A rush of players", in short)
+    'watch': 'First steps (docs/CONTINGENCY.md, "A rush of players"): set an Oracle budget alert; get the relay update '
+             'that sends lobby spectators fewer snapshots ready.',
+    'act': 'Now (docs/CONTINGENCY.md, "A rush of players"): fewer snapshots to the lobby (relay update), then raise '
+           '--max-clients or a bigger Oracle shape (4 cores free); watch the month against 10 TB.',
+}
+
+
+def usage_gb(b):
+    return '%.1f GB' % (b / 1e9) if b < 1e12 else '%.2f TB' % (b / 1e12)
+
+
+def usage_month(days, i):
+    """(the month's bytes up to and with days[i], its pace in TB): bytes so far / days elapsed * the month's days"""
+    d = days[i]['day']
+    so_far = sum(r.get('bytes', 0) for r in days[:i + 1] if r['day'][:7] == d[:7])
+    y, m, dom = int(d[:4]), int(d[5:7]), int(d[8:10])
+    length = (datetime.date(y + m // 12, m % 12 + 1, 1) - datetime.date(y, m, 1)).days
+    return so_far, so_far / dom * length / 1e12
+
+
+def usage_line(days, i):
+    r = days[i]
+    so_far, pace = usage_month(days, i)
+    return ('usage %s: peak %d online (%d in rooms, %d in the lobby), %d players, %s out; month so far %s, pace %s '
+            'of %g TB' % (r['day'], r.get('online', 0), r.get('rooms', 0), r.get('lobby', 0), r.get('players', 0),
+                          usage_gb(r.get('bytes', 0)), usage_gb(so_far), usage_gb(pace * 1e12), FREE_TB))
+
+
+def usage_level(days):
+    """('act' / 'watch' / 'normal', the line that holds (measure, at least, days) or None) for days (oldest first): a
+    line holds when its measure was at least that much on each of the last N days, N days in a row (a day missing, the
+    relay down: the run starts again)"""
+    def run(measure, least):
+        n = 0
+        for i in range(len(days) - 1, -1, -1):
+            v = usage_month(days, i)[1] if measure == 'pace' else days[i].get(measure, 0)
+            if v < least:
+                break
+            if n and (datetime.date.fromisoformat(days[i + 1]['day']) - datetime.date.fromisoformat(days[i]['day'])).days != 1:
+                break
+            n += 1
+        return n
+    for level, lines in (('act', USAGE_ACT), ('watch', USAGE_WATCH)):
+        for line in lines:
+            if run(line[0], line[1]) >= line[2]:
+                return level, line
+    return 'normal', None
+
+
+def usage_message(level, line, days):
+    """the #server-alerts message for a change of level: the level, the measure, the last days' figures, the first
+    steps. Counts only: no player's name, no address."""
+    if level == 'normal':
+        head = '**Project Arena server: back to normal.** No usage level is passed any more.'
+    else:
+        what = USAGE_WORDS[line[0]] + ' at %g or more' % line[1]
+        head = '**Project Arena server: %s** (%s%s).' % (level.upper(), what,
+                                                         ' for %d days in a row' % line[2] if line[2] > 1 else ' today')
+    last = []
+    for i in range(max(0, len(days) - 4), len(days)):
+        r = days[i]
+        last.append('%s: %d online (%d in rooms, %d in the lobby), %s out, month\'s pace %s' % (
+            r['day'][5:], r.get('online', 0), r.get('rooms', 0), r.get('lobby', 0), usage_gb(r.get('bytes', 0)),
+            usage_gb(usage_month(days, i)[1] * 1e12)))
+    text = head + '\nLast days: ' + ' · '.join(last) + ' (of %g TB free a month).' % FREE_TB
+    return text + ('\n' + USAGE_STEPS[level] if level in USAGE_STEPS else '')
+
+
+class Usage:
+    """the usage watch (see above). tick() is all the relay's loop calls (every 2 s); the files are small."""
+    RANK = {'normal': 0, 'watch': 1, 'act': 2}
+
+    def __init__(self, path, log=print, alerts=None, clock=time.time):
+        self.path, self.log, self.alerts, self.clock = path, log, alerts, clock
+        # (today's players: salted name hashes in memory only, the salt never written (the 0.3.32 review: kept beside
+        # the hashes in usage.json, a list of names could be tried against them); a restart keeps the day's count so far
+        # as a floor, never the names. At most USAGE_NAMES of them: a client renaming every HELLO can't grow it forever)
+        self.days, self.today, self.names, self.salt, self.floor = [], None, set(), secrets.token_hex(8), 0
+        self.level, self.line = 'normal', None
+        self.counted, self.saved = 0, -1e9      # the relay's byte counters at the last tick (0: it just started)
+        self.load()
+
+    def load(self):
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                s = json.load(f)
+            self.days = [d for d in s.get('days', ()) if isinstance(d, dict) and isinstance(d.get('day'), str)][-USAGE_DAYS:]
+            t = s.get('today')
+            if isinstance(t, dict) and isinstance(t.get('day'), str):   # (a restart: today's record goes on)
+                self.today = {k: t.get(k, 0) for k in ('day', 'online', 'rooms', 'lobby', 'bytes')}
+                p = t.get('players', 0)
+                self.floor = p if isinstance(p, int) and p >= 0 else 0
+            if s.get('level') in self.RANK:
+                self.level, self.line = s['level'], tuple(s['line']) if s.get('line') else None
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
+    def save(self):
+        today = self.record() if self.today else None
+        tmp = self.path + '.new'
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump({'days': self.days, 'today': today, 'level': self.level, 'line': self.line}, f)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            self.log('usage: %s can\'t be written (%s)' % (os.path.basename(self.path), type(e).__name__))
+
+    def tick(self, relay, mono=None):
+        mono = time.monotonic() if mono is None else mono
+        wall = self.clock()
+        day = time.strftime('%Y-%m-%d', time.gmtime(wall))
+        if self.today is not None and self.today['day'] != day:
+            self.close()
+        if self.today is None:
+            self.today, self.names, self.salt = {'day': day, 'online': 0, 'rooms': 0, 'lobby': 0, 'bytes': 0}, set(), \
+                secrets.token_hex(8)
+            self.floor = 0
+        t, rooms, lobby = self.today, 0, 0
+        for c in relay.by_addr.values():
+            if c.host_until > mono or mono - c.room_t < USAGE_RECENT:
+                rooms += 1
+            elif mono - c.spect_t < USAGE_RECENT:
+                lobby += 1
+            if c.name and len(self.names) < USAGE_NAMES:
+                self.names.add(hashlib.sha256((self.salt + c.name).encode()).hexdigest()[:12])
+        t['online'], t['rooms'], t['lobby'] = max(t['online'], len(relay.by_addr)), max(t['rooms'], rooms), max(t['lobby'], lobby)
+        total = relay.bytes_out + (relay.sounds.bytes_out if getattr(relay, 'sounds', None) is not None else 0)
+        t['bytes'] += max(0, total - self.counted)
+        self.counted = total
+        if wall - self.saved >= USAGE_SAVE_EVERY:
+            self.saved = wall
+            self.check(live=True)
+            self.save()
+
+    def record(self):
+        return dict(self.today, players=max(self.floor, len(self.names)))
+
+    def close(self):
+        """today is over (or a past day found at start): its record kept, its journal line, the levels judged"""
+        self.days = (self.days + [self.record()])[-USAGE_DAYS:]
+        self.today, self.names, self.floor = None, set(), 0
+        self.log(usage_line(self.days, len(self.days) - 1))
+        self.check(live=False)
+        self.save()
+
+    def check(self, live):
+        """the level from the whole days; mid-day (live) today's figures so far count too, but only to raise it (a
+        180-player evening is ACT at once; going down waits for the day's end)"""
+        days = self.days + [self.record()] if live and self.today else self.days
+        level, line = usage_level(days)
+        if level == self.level or (live and self.RANK[level] < self.RANK[self.level]):
+            return
+        self.level, self.line = level, line
+        self.log('usage: level %s%s' % (level.upper(), ' (%s >= %g, %d day%s)' % (line[0], line[1], line[2], '' if line[2] == 1
+                                                                               else 's') if line else ''))
+        if self.alerts is not None:
+            self.alerts.post(usage_message(level, line, days))
+
+
+class ServerAlerts(MatchAlerts):
+    """#server-alerts: the usage watch's messages, posted in order on MatchAlerts' thread and webhook code; each kept in
+    server_alerts_state.json beside the webhook file until Discord has it (a restart or Discord down loses none)."""
+    NAME = 'server-alerts'
+    PREFIXES = ('server-alerts=',)
+    QUEUE_MAX = 10
+
+    def __init__(self, path, log=print, http=alerts_http, state_path=None):
+        self.queue = []
+        super().__init__(path, log, http, state_path or
+                         os.path.join(os.path.dirname(os.path.abspath(path)), 'server_alerts_state.json'))
+
+    def start(self):
+        import threading
+        self.thread = threading.Thread(target=self.run, name='server-alerts', daemon=True)
+        self.thread.start()
+
+    def post(self, text):
+        with self.lock:
+            self.queue = (self.queue + [text])[-self.QUEUE_MAX:]
+        self.save_state()
+        self.wake.set()
+
+    def load_state(self):
+        try:
+            with open(self.state_path, encoding='utf-8') as f:
+                s = json.load(f)
+            self.hook_id = str(s['hook']) if s.get('hook') else None
+            self.queue = [str(t) for t in s.get('queue', ())][-self.QUEUE_MAX:]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+
+    def save_state(self):
+        with self.lock:                         # (the loop's post and the thread both save)
+            tmp = self.state_path + '.new'
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump({'hook': self.hook_id, 'queue': self.queue}, f)
+                os.replace(tmp, self.state_path)
+            except OSError as e:
+                self.log('server-alerts: the state file can\'t be written (%s)' % type(e).__name__)
+
+    def step(self, now, now_wall=None):
+        self.read_hook(now)
+        if self.url is None or now < self.hold_until:
+            return
+        with self.lock:
+            text = self.queue[0] if self.queue else None
+        if text is None:
+            return
+        r = self.call('POST', '?wait=true', {'username': 'Project Arena server', 'allowed_mentions': {'parse': []},
+                                             'content': text[:1900]}, now)
+        if r is None:
+            return
+        if r == 'gone':
+            self.fail('the webhook was not found: deleted?', '404', now, ALERTS_REFUSED_WAIT)
+            return
+        with self.lock:
+            if self.queue and self.queue[0] == text:
+                self.queue.pop(0)
+        self.save_state()
+
+
 class Sounds:
     """SOUND STUDIO's library: the sounds in --sounds, their catalog and the players' votes (in the statistics file)."""
 
@@ -1710,6 +2413,7 @@ class Sounds:
         self.seen = None
         self.items = []             # (file, size, sha256 hex, data), oldest first
         self.recent = {}            # address -> request times (in memory only)
+        self.bytes_out = 0          # (the usage watch: the catalog and the sounds sent)
         if stats is not None:
             stats.db.execute('CREATE TABLE IF NOT EXISTS sound_votes (sound TEXT, key TEXT, vote INTEGER, updated INTEGER, '
                              'PRIMARY KEY (sound, key))')
@@ -1808,11 +2512,14 @@ class Sounds:
             out = b'PASND1\n' + b''.join(('%s\t%d\t%s\t%d\n' % (n, size, sha, mine.get(n, 0))).encode('ascii')
                                          for n, size, sha, _ in self.items) + b'END\n'
             writer.write(out)
+            self.bytes_out += len(out)
         elif cmd == 2:   # one sound
             n = (await asyncio.wait_for(reader.readexactly(1), 10))[0]
             name = (await asyncio.wait_for(reader.readexactly(n), 10)).decode('ascii', 'replace')
             it = self.find(name)
-            writer.write(struct.pack('<I', 0xFFFFFFFF) if it is None else struct.pack('<I', it[1]) + it[3])
+            out = struct.pack('<I', 0xFFFFFFFF) if it is None else struct.pack('<I', it[1]) + it[3]
+            writer.write(out)
+            self.bytes_out += len(out)
 
 
 def sound_admin(args, log):
@@ -1920,6 +2627,12 @@ async def main():
                     'that turned them on (its VAPID key is kept beside it, FILE.vapid)')
     ap.add_argument('--push-contact', default='https://github.com/jendoebelin/ProjectArena-public',
                     help='The Crowd: the contact the browsers\' push services see (a mailto: or https: address)')
+    ap.add_argument('--match-alerts', default='', help='#live-arenas (Discord): a file holding the channel webhook\'s '
+                    'address (secret: readable by the relay only); the relay re-reads it when it changes, does nothing '
+                    'without it, and keeps its message ids in match_alerts_state.json beside it')
+    ap.add_argument('--server-alerts', default='', help='the usage watch (#server-alerts, the owner\'s private Discord '
+                    'channel): a file holding its webhook\'s address (secret, as --match-alerts\'); without it the usage '
+                    'is only logged (a line a day; the record: usage.json beside --stats)')
     ap.add_argument('--sounds', default='sound_library', help='SOUND STUDIO: the folder of sounds players can try and vote on')
     ap.add_argument('--sound-totals', action='store_true', help='owner: print every library sound\'s votes and exit')
     ap.add_argument('--sound-remove', default='', help='owner: take this sound (its file name) out of the library and exit')
@@ -1965,6 +2678,18 @@ async def main():
         crowd = Crowd(relay, stamp, args.crowd_origin, push)
         await asyncio.start_server(crowd.handle, h or '127.0.0.1', int(p), limit=16384)
         stamp('the crowd: WebSocket %s (origins: %s)' % (args.crowd, ', '.join(args.crowd_origin) or 'any'))
+    alerts = None
+    if args.match_alerts and crowd is not None:   # (#live-arenas shows what The Crowd shows: on with --crowd only)
+        alerts = MatchAlerts(args.match_alerts, stamp)
+        alerts.start()
+        stamp('match-alerts: on while %s holds the channel\'s webhook (looked at every %d s)'
+              % (os.path.abspath(args.match_alerts), ALERTS_RECHECK))
+    server_alerts = None
+    if args.server_alerts:
+        server_alerts = ServerAlerts(args.server_alerts, stamp)
+        server_alerts.start()
+        stamp('server-alerts: on while %s holds the channel\'s webhook' % os.path.abspath(args.server_alerts))
+    usage = Usage(os.path.join(os.path.dirname(os.path.abspath(args.stats)), 'usage.json'), stamp, server_alerts)
     if args.lag or args.jitter or args.loss:
         stamp('TEST MODE: +%g ms lag, +0..%g ms jitter, %g%% loss on forwarded game packets' % (args.lag, args.jitter, args.loss))
     k, half = 0, 0
@@ -1973,9 +2698,20 @@ async def main():
         half += 1
         if crowd is not None:
             crowd.tick(half)
+        if alerts is not None and half % 2 == 0:   # (once a second: a snapshot handed to its thread, nothing waits)
+            try:                                   # (never the relay down for it: the 0.3.32 review)
+                alerts.update(alerts_view(crowd, relay))
+            except Exception as e:
+                if half % 3600 == 0:
+                    stamp('alerts: %s' % type(e).__name__)
         if half % 4:
             continue
         relay.sweep()
+        try:                                       # (the usage watch; never the relay down for it)
+            usage.tick(relay)
+        except Exception as e:
+            if k % 1800 == 0:
+                stamp('usage: %s' % type(e).__name__)
         k += 1
         if k % 43200 == 0 and relay.player_stats is not None:   # once a day (k counts 2 s steps)
             relay.player_stats.purge()

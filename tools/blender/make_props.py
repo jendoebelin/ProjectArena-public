@@ -6,7 +6,7 @@
   lancer / ctlhand / knuckleguard grip frame (+X right, +Z thumb up, +Y forward); the knuckle guard matches the
                                  bumper box (centre (-0.022, 0.137, 0.010), half (0.064, 0.029, 0.048) here)
   shield                         shield frame: plate in X (+-0.20) by Y (+-0.32), thin along Z
-  gauntlet_4..6_*                the grapple gauntlets, in the grip frame (see grapple())
+  gauntlet_4..7_*                the grapple gauntlets, in the grip frame (see grapple())
   grapple_beam / grapple_flare   the grapple's plasma, in their own unit frames
   guitar                         AIR GUITAR's hologram, in its own frame (see guitar())
   head                           head frame: eyes at the origin, looking +Y
@@ -30,6 +30,7 @@ from mathutils import Euler, Matrix, Vector  # noqa: E402
 import common  # noqa: E402
 import ctlhand_spec  # noqa: E402
 import live_hand_spec  # noqa: E402
+import classic_gauntlet  # noqa: E402
 
 
 def ball(b):
@@ -617,7 +618,7 @@ def _gauntlet_part(style, part):
     return lambda b: gauntlet(b, style, part)
 
 
-# ---------------------------------------------------------------- the grapple gauntlets (GAUNTLET 4-6)
+# ---------------------------------------------------------------- the grapple gauntlets (GAUNTLET 4-7)
 # Plate gauntlets whose fingers open when the trigger is pulled, and a plasma tether from an emitter in the front of
 # the fist to the ball (app/src/main.cpp drawGauntlet). Built in the lancer's grip frame like gauntlet(), in parts:
 #   gauntlet_K_hand   what stays put: the glove, the grip, the knuckle and back plates, the thumb wing, the emitter
@@ -625,12 +626,18 @@ def _gauntlet_part(style, part):
 #   gauntlet_K_cuff   the wrist pieces (an existing style's cuff, dressed)
 #   gauntlet_K_fist   the hand and the fingers closed, in one: the game's HANDS APART shape
 #   gauntlet_K_rig    not drawn: per finger a triangle (hinge, hinge + rest direction, hinge + open direction), then
-#                     the emitter's (point, point + forward, point + up); uv0.x = (index + 0.5) / 10, 0.95 the emitter.
+#                     the emitter's (point, point + forward, point + up); uv0.x = (index + 0.5) / 10, 0.95 the emitter;
+#                     CLASSIC's three ray nozzles' faces the same way, 0.96, 0.97, 0.98 (up, then the two below)
 #                     tools/build_open_assets.py writes it as gauntlet_K.hinge
 # style 4 GRAPPLER: heavy plates, hooked talons, hydraulic pistons along the back of the hand
 #       5 ARC CLAW: slim plates, pointed tips, glowing joint nodes and lines
 #       6 REGALIA: gilt-edged ornate plates with filigree, a faceted jewel on the back of the hand, smaller jewels
-GRAPPLE_OPEN = {4: (64, 20), 5: (72, 22), 6: (58, 18)}   # how far the fingers and the thumb open (degrees)
+#       7 CLASSIC (0.3.32; the owner, 2026-12-16: "can you make the hand version?", brief v3 for Chad, CLASSIC_GAUNTLET_BRIEF.md;
+#         made again the same day as one flowing piece: classic_gauntlet.py): smooth shells over every finger bone, a
+#         raised knuckle ridge with a glow stripe, three overlapping lames with glow bands over the back of the hand, a
+#         close cuff with a raised collar and a glow channel, a palm plate, three ray nozzles sunk in a recess in the
+#         plate over the front of the palm (where GAUNTLET FX: CLASSIC's rays start)
+GRAPPLE_OPEN = {4: (64, 20), 5: (72, 22), 6: (58, 18), 7: (62, 20)}   # how far the fingers and the thumb open (degrees)
 GRAPPLE_SPLAY = (10, 3.5, -3.5, -10)                      # and how far the fingers fan apart as they open
 
 
@@ -639,6 +646,18 @@ def _rot_about(q, pivot, axis, ang):
 
 
 def grapple(b_out, style, part):
+    if style == 7:   # CLASSIC: its own make (classic_gauntlet.py), in this grip frame
+        if part == 'cuff':   # (about the forearm's end, in the grip's own axes: the game sets it there)
+            classic_gauntlet.fist_cuff(b_out)
+        elif part == 'tail':   # (the cuff's tail, drawn where an arm is drawn in the cuff: classic_gauntlet.py CUFF_TAIL)
+            classic_gauntlet.fist_tail(b_out)
+        elif part in ('j0', 'j1', 'j2', 'jm'):   # (the gripper prongs and their collar and yokes: classic_gauntlet.py jaws)
+            classic_gauntlet.jaws(b_out, part, _shaped)
+        else:
+            classic_gauntlet.fist(b_out, part, _shaped, GRAPPLE_OPEN[7], GRAPPLE_SPLAY)
+            if part == 'rig':   # (... and the prongs' hinges: gauntlet_7.hinge's jaw and jawpt lines)
+                classic_gauntlet.jaws(b_out, part, _shaped)
+        return
     dummy = common.Builder('_grapple_unused')
     U = Vector((0, 0.5, 0.866))
     F = Vector((0, 0.866, -0.5))
@@ -886,7 +905,14 @@ def grapple(b_out, style, part):
 # it rides in uv1.x (main()); tools/build_open_assets.py makes gauntlet_K_live_<side>_a / _b of them, skinned models whose
 # bones are those joints (two parts: the game skins nine bones a draw). The glove under the armour is the hand itself.
 # The same lames, knuckle and back plates, thumb and cuff as gauntlet() and grapple(), each style's own details.
-LIVE_STYLES = (0, 1, 2, 4, 5, 6)
+LIVE_STYLES = (0, 1, 2, 4, 5, 6, 7)
+# CLASSIC's ray nozzles round the controller: the middle of their recess's floor on the hand, the way they face and
+# their up, in the middle metacarpal's frame (HB, joint 11; OpenXR's axes, the right hand: the left's x mirrored): in
+# the plate over the hand's side between the index knuckle and the thumb, facing out of the plate there (close to the
+# way the grip's forward is in the owner's hand round the controller: live_hand_spec.ref_hand), LIVE_K its size.
+# The numbers are classic_gauntlet.py's (LIVE_EMIT, with NOZZLE_OUT and
+# NOZZLE_RING); app/src/main.cpp classicLiveNozzle has the same
+CLASSIC_LIVE_EMIT = classic_gauntlet.LIVE_EMIT
 
 
 def _hb(v):
@@ -1027,6 +1053,9 @@ def live_gauntlet(style):
     def make(b):
         S = live_hand_spec
         jp = _JointParts(b.name)
+        if style == 7:   # CLASSIC: its own make (classic_gauntlet.py)
+            classic_gauntlet.live(jp)
+            return jp.parts
         JP = [_hb(S.at(j)) for j in range(26)]
         JX = [_hb(S.axis(j, 0)) for j in range(26)]
         JY = [_hb(S.axis(j, 1)) for j in range(26)]
@@ -1606,7 +1635,9 @@ PROPS = [('projectile', ball), ('projectile_shell', shell), ('spawner', spawner)
          ('gauntlet_2_hand', _gauntlet_part(2, 'hand')), ('gauntlet_2_cuff', _gauntlet_part(2, 'cuff')),
          ('knuckleguard', knuckleguard), ('shield', shield), ('head', head), ('torso', torso)]
 PROPS += [('gauntlet_%d_%s' % (k, part), _grapple_part(k, part))
-          for k in (4, 5, 6) for part in ('hand', 'cuff', 'f0', 'f1', 'f2', 'f3', 'f4', 'fist', 'rig')]
+          for k in (4, 5, 6, 7) for part in ('hand', 'cuff', 'f0', 'f1', 'f2', 'f3', 'f4', 'fist', 'rig')]
+PROPS += [('gauntlet_7_tail', _grapple_part(7, 'tail'))]   # (CLASSIC's cuff's tail)
+PROPS += [('gauntlet_7_%s' % part, _grapple_part(7, part)) for part in ('j0', 'j1', 'j2', 'jm')]   # (CLASSIC's gripper prongs)
 PROPS += [('grapple_beam', grapple_beam), ('grapple_flare', grapple_flare)]
 PROPS += [('guitar', guitar)]
 PROPS += [('gauntlet_%d_live' % k, live_gauntlet(k)) for k in LIVE_STYLES]   # (every gauntlet round the controller)
@@ -1617,7 +1648,7 @@ PROPS += [('gauntlet_%d_live' % k, live_gauntlet(k)) for k in LIVE_STYLES]   # (
 # per joint it rides (the knuckle plate and the back plate: j11, the middle metacarpal), and the hand round the
 # controller they are built on to see them against (not exported). PA_PROPS_SCULPT=<such a file> builds the props
 # found in it from it, as they stand there (moved, sculpted, their modifiers applied), the rest as ever.
-_LIVE_NAMES = {0: 'STRIKER', 1: 'TITAN', 2: 'PHANTOM', 4: 'GRAPPLER', 5: 'ARC CLAW', 6: 'REGALIA'}
+_LIVE_NAMES = {0: 'STRIKER', 1: 'TITAN', 2: 'PHANTOM', 4: 'GRAPPLER', 5: 'ARC CLAW', 6: 'REGALIA', 7: 'CLASSIC'}
 _JOINT_NAMES = ['palm', 'wrist: the cuff', 'thumb root: the wing', 'thumb 1', 'thumb 2', 'thumb tip',
                 'index metacarpal', 'index 1', 'index 2', 'index 3', 'index tip',
                 'knuckle plate', 'middle 1', 'middle 2', 'middle 3', 'middle tip',

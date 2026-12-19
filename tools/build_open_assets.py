@@ -90,6 +90,8 @@ def load_npz(path):
 def weld(g):
     """Unindexed corners -> unique vertices + indices (rounded to sub-mm / 1e-4 uv)."""
     key = np.c_[np.round(g['pos'] * 2e4), np.round(g['nrm'] * 1e3), np.round(g['uv0'] * 1e4), np.round(g['uv1'] * 2e4)]
+    if 'col' in g:   # (a model with shaded faces, build_props: a vertex of each shade its own)
+        key = np.c_[key, g['col']]
     _, first, inv = np.unique(key.astype(np.int64), axis=0, return_index=True, return_inverse=True)
     return {k: v[first] for k, v in g.items()}, inv.reshape(-1).astype(np.uint32)
 
@@ -207,6 +209,8 @@ def write_mdl(path, groups, lm_tex=None, lm_scale=1.0, mats_override=None):
         v = np.zeros(n, dtype=[('p', '<f4', 3), ('n', '<f4', 3), ('u0', '<f4', 2), ('u1', '<f4', 2), ('c', 'u1', 4)])
         v['p'], v['n'], v['u0'], v['u1'] = g['pos'], g['nrm'], g['uv0'], g['uv1']
         v['c'] = 255
+        if 'col' in g:   # (shaded faces, build_props: the occlusion the game's light takes from the vertex colour)
+            v['c'][:, :3] = g['col'][:, None]
         verts.append(v)
         idxs.append(idx + nv)
         secs.append((ni, len(idx), mi))
@@ -345,6 +349,25 @@ def seat_light_line(groups):
     P[:, 1] += 0.031
     g['pos'] = P
     print('  stadium: the light line moved onto the dais (%d corners)' % len(P))
+
+
+def drop_ceiling_wires(groups):
+    """No wires or pole up into the dark (the owner, 2026-12-17 on MOJO: "the guidewires are still coming from the lights
+    and the jumbotron"; 12-15: "those wouldn't be necessary"): the light ring's four corner wires and the screen pod's
+    pole, halo_trim pieces reaching up to make_arena.py's old WIRE_TOP (15.2 m), are left out. make_arena.py builds
+    none from then on; an older export is cut here."""
+    g = groups.get('halo_trim')
+    if g is None:
+        return
+    pid = _parts(g)
+    top = g['pos'][:, 1].reshape(-1, 3).max(1)
+    tall = {p for p in np.unique(pid) if top[pid == p].max() > 14.0}
+    if not tall:
+        return
+    keep = np.repeat(~np.isin(pid, list(tall)), 3)
+    for k in g:
+        g[k] = g[k][keep]
+    print('  stadium: the ceiling\'s wires and pole left out (%d pieces)' % len(tall))
 
 
 def soft_lines(groups):
@@ -693,7 +716,9 @@ PROP_FRAMES = {
     'gauntlet_2': lambda p, n: frames.to_model(frames.LANCER, p, n),
     **{'gauntlet_%d_%s' % (k, part): (lambda p, n: frames.to_model(frames.LANCER, p, n)) for k in range(3) for part in ('hand', 'cuff')},
     **{'gauntlet_%d_%s' % (k, part): (lambda p, n: frames.to_model(frames.LANCER, p, n))   # the grapple gauntlets
-       for k in (4, 5, 6) for part in ('hand', 'cuff', 'f0', 'f1', 'f2', 'f3', 'f4', 'fist')},
+       for k in (4, 5, 6, 7) for part in ('hand', 'cuff', 'f0', 'f1', 'f2', 'f3', 'f4', 'fist')},
+    'gauntlet_7_tail': lambda p, n: frames.to_model(frames.LANCER, p, n),   # (CLASSIC's cuff's tail: as its cuff)
+    **{'gauntlet_7_%s' % part: (lambda p, n: frames.to_model(frames.LANCER, p, n)) for part in ('j0', 'j1', 'j2', 'jm')},   # (CLASSIC's prongs)
     'knuckleguard': lambda p, n: frames.to_model(frames.KNUCKLE, p, n),
     'shield': lambda p, n: frames.to_model(frames.PLATE, p, n),
     'head': frames.head_to_model,
@@ -718,6 +743,7 @@ def build_props(name='props.npz'):
         mask_head = head_frame(d2, [str(n) for n in d2['names']], [str(n) for n in d2['objects']])
     for model in sorted(set(obj_of)):
         groups = {}
+        shade, shaded = {}, False
         for mi, full in enumerate(names):
             if obj_of[mi] != model:
                 continue
@@ -733,9 +759,18 @@ def build_props(name='props.npz'):
             g['nrm'].append(nrm)
             g['uv0'].append(d['uv0'][sel])
             g['uv1'].append(d['uv1'][sel])
+            # SHADED FACES (CLASSIC's cuff, its dished end): a material named <palette name>.shadeNN is that palette
+            # material, its faces' vertex colour NN hundredths (the baked occlusion the game's light takes from it:
+            # the colour and its reflections that much darker; 255 on every other face, as on every other model)
+            sm = re.search(r'\.shade(\d+)', full)
+            shade.setdefault(mname, []).append(np.full(len(sel), round(int(sm.group(1)) * 2.55) if sm else 255, np.uint8))
+            shaded = shaded or bool(sm)
         for g in groups.values():
             for k in g:
                 g[k] = np.concatenate(g[k]).astype(np.float32)
+        if shaded:
+            for mname, g in groups.items():
+                g['col'] = np.concatenate(shade[mname])
         if re.match(r'gauntlet_\d+_rig$', model):   # the grapple gauntlets' hinges and emitter (not a model)
             write_hinge(os.path.join(OUT, model[:-4] + '.hinge'), groups)
             built.add(model)
@@ -816,6 +851,10 @@ def ctlhand_weights(f):
 # (each piece in its joint's frame, mirrored across that frame's x: the headset's left joints are its right's mirrored
 # so), their triangles turned to face out.
 LIVE_BONES = ((1, 2, 3, 4, 7, 8, 9, 11), (12, 13, 14, 17, 18, 19, 22, 23, 24))
+# A piece on a bone of its own: {the joint it is written as: (the joint it is made on, its part, its bone there)}.
+# CLASSIC's cuff's tail (classic_gauntlet.py LIVE_TAIL): on the wrist's joint, part a's ninth bone, which the game
+# sets as the cuff's or draws to nothing (main.cpp drawRoundGauntlet)
+LIVE_OWN = {31: (1, 0, 8)}
 
 
 def write_live_armour(base, groups):
@@ -830,14 +869,14 @@ def write_live_armour(base, groups):
             for name, g in groups.items():
                 joint = np.round(g['uv1'][:, 0]).astype(int)
                 tri = joint.reshape(-1, 3)[:, 0]
-                keep = np.repeat(np.isin(tri, bones), 3)
+                keep = np.repeat(np.isin(tri, bones + tuple(t for t, o in LIVE_OWN.items() if LIVE_BONES[o[1]] is bones)), 3)
                 if not keep.any():
                     continue
                 pos, nrm = g['pos'][keep].astype(np.float64), g['nrm'][keep].astype(np.float64)
                 jk = joint[keep]
                 for j in np.unique(jk):
                     m = jk == j
-                    M = to_bind[side][j]
+                    M = to_bind[side][LIVE_OWN[j][0] if j in LIVE_OWN else j]
                     pos[m] = pos[m] @ M[:3, :3].T + M[:3, 3]
                     n = nrm[m] @ M[:3, :3].T
                     nrm[m] = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
@@ -849,10 +888,12 @@ def write_live_armour(base, groups):
                     uv0 = g['uv0'][keep]
                 sub[name] = {'pos': pos.astype(np.float32), 'nrm': nrm.astype(np.float32), 'uv0': uv0,
                              'uv1': np.c_[jk.astype(np.float32), np.zeros(len(jk), np.float32)]}
+                if 'col' in g:   # (shaded faces, build_props)
+                    sub[name]['col'] = g['col'][keep][order] if side == 'left' else g['col'][keep]
 
             def weights(pos, uv1, bones=bones):
                 bi = np.zeros((len(pos), 4), np.int64)
-                bi[:, 0] = [bones.index(int(round(j))) for j in uv1[:, 0]]
+                bi[:, 0] = [LIVE_OWN[int(round(j))][2] if int(round(j)) in LIVE_OWN else bones.index(int(round(j))) for j in uv1[:, 0]]
                 w = np.zeros((len(pos), 4))
                 w[:, 0] = 1.0
                 return bi, w
@@ -875,13 +916,25 @@ def write_ctlhand_rig(path):
 # it at rest and the same direction opened all the way; then the plasma emitter's point and forward direction.
 #   finger k  px py pz  rx ry rz  ox oy oz
 #   emit  ex ey ez  dx dy dz
+#   nozzle k  x y z   (CLASSIC: its three ray nozzles' glowing faces, 0 the upper; GAUNTLET FX's rays start there)
+#   jaw k  px py pz  rx ry rz  ox oy oz / jawpt k x y z   (CLASSIC's gripper prongs: as a finger's; their inner faces' points)
+#   cradle  x y z  dx dy dz   (CLASSIC's cradle: a held ball's back as drawn, and the way to its middle)
 def write_hinge(path, groups):
     P = np.concatenate([g['pos'] for g in groups.values()]).astype(np.float64).reshape(-1, 3, 3)
     tag = np.concatenate([g['uv0'][:, 0] for g in groups.values()]).reshape(-1, 3)[:, 0]
-    fingers, emit = {}, None
+    fingers, emit, nozzles, jaws, jawpts, cradle = {}, None, {}, {}, {}, None
     for tri, t in zip(P, tag):
-        if t > 0.9:
+        if t > 0.955:   # (CLASSIC's ray nozzles: 0.96, 0.97, 0.98)
+            nozzles[int(round((t - 0.96) * 100))] = tri[0]
+        elif t > 0.9:
             emit = (tri[0], (tri[1] - tri[0]) / np.linalg.norm(tri[1] - tri[0]))
+        elif 0.86 < t < 0.89:   # (CLASSIC's cradle: 0.875, its held ball's back and its axis)
+            cradle = (tri[0], (tri[1] - tri[0]) / np.linalg.norm(tri[1] - tri[0]))
+        elif t > 0.695:   # (CLASSIC's prongs' inner faces' points: 0.7 + 0.06 prong + 0.005 point + 0.001)
+            k = int((t - 0.7) / 0.06 + 1e-4)
+            jawpts.setdefault(k, {})[int(round((t - 0.7 - 0.06 * k - 0.001) / 0.005))] = tri[0]
+        elif t > 0.5:     # (CLASSIC's prongs' hinges: 0.525, 0.575, 0.625; as a finger's)
+            jaws[int(round((t - 0.525) / 0.05))] = tri
         else:
             fingers[int(round(t * 10 - 0.5))] = tri
     with open(path, 'w', newline='\n') as f:
@@ -893,7 +946,19 @@ def write_hinge(path, groups):
             f.write('finger %d %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n' % ((k,) + tuple(a) + tuple(r) + tuple(o)))
         if emit is not None:
             f.write('emit %.5f %.5f %.5f %.5f %.5f %.5f\n' % (tuple(emit[0]) + tuple(emit[1])))
-    print('  %-18s %d fingers, emitter %s' % (os.path.basename(path), len(fingers), 'yes' if emit is not None else 'no'))
+        for k in sorted(nozzles):
+            f.write('nozzle %d %.5f %.5f %.5f\n' % ((k,) + tuple(nozzles[k])))
+        for k in sorted(jaws):   # (CLASSIC's gripper prongs: the hinge, the way to the tip at rest and swung open)
+            a, b, c = jaws[k]
+            r, o = (b - a) / np.linalg.norm(b - a), (c - a) / np.linalg.norm(c - a)
+            f.write('jaw %d %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n' % ((k,) + tuple(a) + tuple(r) + tuple(o)))
+            for i in sorted(jawpts.get(k, {})):   # (... and its inner face's points, kept off a held ball)
+                f.write('jawpt %d %.5f %.5f %.5f\n' % ((k,) + tuple(jawpts[k][i])))
+        if cradle is not None:   # (CLASSIC's cradle: where a held ball's back is drawn, and the way its middle lies)
+            f.write('cradle %.5f %.5f %.5f %.5f %.5f %.5f\n' % (tuple(cradle[0]) + tuple(cradle[1])))
+    print('  %-18s %d fingers, emitter %s%s%s' % (os.path.basename(path), len(fingers), 'yes' if emit is not None else 'no',
+                                                 ', %d nozzles' % len(nozzles) if nozzles else '',
+                                                 ', %d jaws' % len(jaws) if jaws else ''))
 
 
 # ---------------------------------------------------------------- hair that moves, hair under headgear
@@ -943,6 +1008,8 @@ def write_v3(base, groups, weights, note):
                                ('bi', 'u1', 4), ('bw', 'u1', 4)])
         v['p'], v['n'], v['u0'], v['u1'] = g['pos'], g['nrm'], g['uv0'], g['uv1']
         v['c'] = 255
+        if 'col' in g:
+            v['c'][:, :3] = g['col'][:, None]
         bi, w = weights(g['pos'].astype(np.float64), g['uv1'])
         w8 = np.clip(np.round(w * 255), 0, 255)
         w8[:, 0] += 255 - w8.sum(1)
@@ -1220,6 +1287,7 @@ def main():
     fix_flush(court, 'court')
     env, lm_e = load_npz(os.path.join(SRC, 'environment.npz'))
     seat_light_line(env)
+    drop_ceiling_wires(env)
     fix_flush(env, 'stadium')
     # the thin lights that only light the bake (palette drawn=False): the game draws a soft line in their place
     # (make_arena.py soft_line: a tube a pixel or two wide dances as the head moves; the owner, 2026-12-05)

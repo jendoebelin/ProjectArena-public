@@ -159,6 +159,21 @@ public:
     void confirmMatch(int winner, const uint8_t score[4]);   // a tank player who is not the host: what it saw
     void requestMyStats();            // our own career: the answer is statsFor(kMyStats) (slot 0)
     void deleteMyStats();             // erase our statistics on the server
+    // MOVE MY STATS (0.3.32): requestMoveCode asks the server for a code standing for our key (moveCodeText, good till
+    // moveCodeUntil); sendMoveCode sends one typed in from another install: moveResult 0 = its key is in moveKey.
+    // moveState: 0 nothing asked, 1 asking for a code, 2 sending one, 3 a code here, 4 refused, 5 no answer (an older
+    // server), 6 the answer to a sent code (moveResult: 0 the key, 1 no such code, 2 too many tries)
+    void requestMoveCode();
+    void sendMoveCode(const char* code);
+    int moveState() const;
+    void moveReset() { moveState_ = 0; moveResult_ = -1; moveCode_[0] = 0; }
+    const char* moveCodeText() const { return moveCode_; }
+    double moveCodeUntil() const { return moveUntil_; }
+    double moveNow() const { return now_; }
+    int moveResult() const { return moveResult_; }
+    void moveSetResult(int r) { moveResult_ = r; }
+    void shotMoveCode(const char* c, int secs) { std::memcpy(moveCode_, c, 6); moveCode_[6] = 0; moveUntil_ = now_ + secs + 0.5; moveState_ = 3; }   // (pictures)   // (the game's own: 7 our own code, 8 applied)
+    const uint8_t* moveKey() const { return moveKey_; }
     static constexpr uint32_t kMyStats = 0xFFFFFFFFu;
     void requestStats(uint32_t hostVip);
     // TRAINING's leaderboards (0.3.12, the relay's TRAIN / BOARDREQ / BOARD): a passed lesson's result goes out once
@@ -193,6 +208,11 @@ public:
         uint8_t nation4[kMaxPlayers] = {}, rgb4[kMaxPlayers][3] = {}, team4[kMaxPlayers] = {}, health4[kMaxPlayers] = {};
         uint8_t out4[kMaxPlayers] = {};
         int16_t points4[kMaxPlayers] = {};
+        // THE RULES (0.3.32, for the Discord channel of live arenas): two players: the room too (0 SQUARE, 1 DIAMOND),
+        // and for both the rounds to win (ROUNDS), the match's or a round's time (s; 0 none) and THE EFFORT CARD's
+        // level (Tunables::EFFORT_* + 1; 0 not said)
+        uint8_t roundsToWin = 0, effort = 0;
+        uint16_t timeSecs = 0;
     };
     void setLive(const LiveInfo& li) { live_ = li; liveSet_ = true; }
     // the fans of our room's match (host / client), or of the match at hostIp (spectator); null: none lately
@@ -394,6 +414,10 @@ private:
     uint32_t peerIp_ = 0;                 // client: the host; host: unused
     char latest_[16] = {};
     uint8_t statsKey_[16] = {};
+    char moveCode_[7] = {};               // MOVE MY STATS
+    uint8_t moveKey_[16] = {};
+    int moveState_ = 0, moveResult_ = -1;
+    double moveAsked_ = 0, moveUntil_ = 0;
     bool keySent_ = false;
     double lastTank_ = 0;
     uint32_t statsHost_ = 0;

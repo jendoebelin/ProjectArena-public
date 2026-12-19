@@ -38,7 +38,11 @@ WorkingDirectory=/opt/projectarena
 # until 2026-11-20, and the relay then took connections from any web page)
 EnvironmentFile=-/opt/projectarena/crowd.env
 # --push: The Crowd's notifications (the devices that turned them on, and the server's VAPID key beside them, .vapid)
-ExecStart=/usr/bin/python3 -I /opt/projectarena/projectarena_relay.py --port $PORT --reports /opt/projectarena/bug_reports --bans /opt/projectarena/bans.txt --stats /opt/projectarena/player_stats.db --crowd 127.0.0.1:47781 --crowd-origin=\${CROWD_ORIGIN} --push /opt/projectarena/crowd_push.db
+# --match-alerts: the Discord #live-arenas channel's webhook (a secret, mode 600: tools/deploy_relay.py live-arenas
+# writes it; no file, no posts) and match_alerts_state.json beside it (the messages' ids)
+# --server-alerts (2026-12-16): the owner's private #server-alerts webhook for the usage watch (tools/deploy_relay.py
+# server-alerts writes it; no file: the usage is only logged); usage.json beside player_stats.db is the record
+ExecStart=/usr/bin/python3 -I /opt/projectarena/projectarena_relay.py --port $PORT --reports /opt/projectarena/bug_reports --bans /opt/projectarena/bans.txt --stats /opt/projectarena/player_stats.db --crowd 127.0.0.1:47781 --crowd-origin=\${CROWD_ORIGIN} --push /opt/projectarena/crowd_push.db --match-alerts /opt/projectarena/match_alerts.cfg --server-alerts /opt/projectarena/server_alerts.cfg
 Restart=always
 RestartSec=3
 NoNewPrivileges=true

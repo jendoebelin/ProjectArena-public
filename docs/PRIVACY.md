@@ -195,14 +195,19 @@ RETURNS); those no longer count toward your throw accuracy.
 - **MENU → MY STATS → DELETE MY STATS** erases them from the server at any time. Uninstalling the game (or deleting
   its folder on PC) makes a new player key, so a reinstalled game starts new statistics; ask
   vrsportsfan@gmail.com to remove old ones.
+- **MENU → MY STATS → MOVE MY STATS** (from version 0.3.32) gives another headset or a reinstalled game your
+  statistics: GET A CODE asks the server for a six-letter code, which you type into the other game within 10
+  minutes. While the code lasts the server holds it and your player key in memory only (never written anywhere), so
+  it can hand the key to the game that types the code; the code works once. That game keeps its own old key aside on
+  the headset. Nothing new is collected.
 - Statistics are kept until you delete them, or for 24 months after you were last seen.
 
 ## TRAINING leaderboards (from version 0.3.12)
 
 When you pass a TRAINING lesson, your game sends your best time and best accuracy for that lesson to the official
 server (and sends your bests again when it connects, so results from offline play arrive later). The server keeps,
-for each lesson you passed: your best time, your best accuracy (how many of how many), the player name you used, and
-when it was last improved.
+for each lesson you passed: your best time, your best accuracy (how many of how many), the player name you use now
+(from version 0.3.32 it follows your renames), and when it was last improved.
 - They are kept under the same scrambled form of your player key as your statistics; no IP address, real name or
   account.
 - They are **public in the game**: the leaderboards show the top ten names and results, and your own place.
@@ -237,6 +242,10 @@ When you host an **online** arena, the official server shows your match on The C
   online arena, or when a match you play in starts: it names the host, or the players and the mode. Fans can't pick a
   player to follow, and nothing about you is kept on the server for it; the notification stays on the fan's device
   like any other until they clear it;
+- the same live information (the host's and the players' names, the room and its rules) is also shown in the
+  #live-arenas channel of the community Discord server, which Discord keeps until it is deleted: ours is one status
+  message the server edits in place (it always shows only who is playing now), and a short alert when someone starts
+  hosting, which the server deletes as soon as that arena closes;
 - the fans' cheers, waved flags and how many fans watch come back to the arena (flags, the lights at the ends, the
   screen over the court). They are counts only: nobody in the arena sees who the fans are.
 

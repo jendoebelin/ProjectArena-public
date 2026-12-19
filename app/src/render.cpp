@@ -27,6 +27,9 @@ uniform int uBend;          // THE REACH: bending at the waist: bone 0 is uPelvi
 uniform mat4 uPelvis;
 uniform int uTwist;         // FOREARM TWIST (PR #25): the forearm's skin turned back toward the elbow (avatar.h Rig::twist)
 uniform vec4 uTw[16];       // (0..7 the forearms; 8..15 the upper arms, 0.3.27's UPPER ARM TWIST: back toward the shoulder)
+uniform vec4 uArmCut;       // YOUR FOREARMS IN YOUR CUFFS (DrawParams::armCut): where the arm ends (n.xyz, d); xyz 0: none
+uniform vec4 uArmEnd;       // (its end's middle on that plane, and how far back from it the arm narrows to it)
+uniform vec4 uArmFit[6];    // CLASSIC's CUFF (DrawParams::armFit): each forearm kept inside its cuff; [0].w, [3].w 0: none
 uniform int uSwish;         // TENNIS SKIRT / KILT (PR #25): swung about the hips, kept out of the body (avatar.h Swish)
 uniform vec4 uSw;           // the swing: x, z (m, the garment's frame), twist (rad), lift (m)
 uniform vec4 uSwC;          // the hips' centre x, z, the most a vertex moves (m)
@@ -65,7 +68,8 @@ out vec3 vW;
 out vec2 vUV;
 out vec4 vCol;
 #ifndef PA_LEAN   // (THE LEAN SHADER: Renderer::init's second program, for the arena; what only the avatars use left out)
-out vec3 vTint;          // SKIN AND EYES: the colour's own variation (charTint), worked out per vertex, not per pixel
+out vec3 vTint;
+out highp vec4 vBind;    // CODE RAIN: the point in the part's own (bind) space, and its weight on bone 0 (the hips, the legs)          // SKIN AND EYES: the colour's own variation (charTint), worked out per vertex, not per pixel
 #endif
 // SKIN AND EYES (0.3.28): which part this is (avatar.h CH_SKIN, CH_HAIR; Material::eye). highp: ints are highp in a
 // vertex shader and these are in the fragment shader too, or the two stages won't link
@@ -193,6 +197,7 @@ void main() {
         else lidClose(p.xyz, nrm);
     }
     float pin = 0.0;
+    float armShade = 1.0;   // (YOUR FOREARMS IN YOUR CUFFS: its end darkened, as a sleeve's inside)
     if (uSwish == 1 && aUV1.x > 0.0) {   // (the skirt: its weight and the room it keeps from the body in aUV1)
         float w = aUV1.x, a = uSw.z * w, c = cos(a), s = sin(a);
         vec2 d = aPos.xz - uSwC.xy;
@@ -249,6 +254,8 @@ void main() {
         p.xyz += bm;
     }
     if (uShape == 1) p.xyz += textureLod(uShapeTex, (aPos - uShapeMin) * uShapeInv, 0.0).xyz;   // (after the print's place)
+    vBind = vec4(p.xyz, 0.0);   // (CODE RAIN: only what hangs from the hips dissolves; an arm hanging down never)
+    if (uSkinned == 1) for (int i = 0; i < 4; ++i) if (int(aBone[i]) == 0) vBind.w += aWeight[i];
     if (uSkinned == 1) {   // linear blend skinning over the avatar's 9 bones (avatar.h BONE_*)
         // (each influence moves the vertex and its normal in turn, and the weighted results are added, the same sum as
         // the four bone matrices blended: those four held at once, with the twist's turn multiplied into each,
@@ -284,6 +291,40 @@ void main() {
         if (uTuck == 1) { sp = sp * (1.0 - pin) + p * pin; sn3 = sn3 * (1.0 - pin) + nrm * pin; }   // (hair rigs: bone 0 is the head)
         p = sp;
         nrm = sn3;
+        if (uArmCut.xyz != vec3(0.0)) {   // (the arm's end: drawn in to its line over its last uArmEnd.w, rounded and
+            vec3 an = uArmCut.xyz;           // darkening, to a point on the plane; past the plane, to that point)
+            float e = dot(p.xyz, an) - uArmCut.w;
+            float s = clamp(1.0 + e / uArmEnd.w, 0.0, 1.0);
+            if (s > 0.0) {
+                vec3 rel = p.xyz - uArmEnd.xyz;
+                vec3 rad = rel - an * dot(rel, an);
+                p.xyz = uArmEnd.xyz + an * min(e, 0.0) + rad * sqrt(max(1.0 - s * s, 0.0));
+                nrm = normalize(mix(nrm, an, s));
+                armShade = 1.0 - 0.9 * s;
+            }
+        }
+        for (int k = 0; k < 2; ++k) {   // (CLASSIC's CUFF: the forearm's last few centimetres drawn in under the cuff,
+            vec4 F0 = uArmFit[3 * k], F1 = uArmFit[3 * k + 1], F2 = uArmFit[3 * k + 2];   // so none of it comes
+            if (F0.w <= 0.0) continue;                                                       // through, whatever its build)
+            float w = 0.0;   // (only the forearm's own skin: a hand held against the body squeezes no body)
+            for (int i = 0; i < 4; ++i) if (int(aBone[i]) == int(F2.x)) w += aWeight[i];
+            vec3 rel = p.xyz - F0.xyz;
+            float t = dot(rel, F1.xyz);   // (from the forearm's end toward the elbow)
+            if (w <= 0.0 || t < F2.y - 0.025 || t > F1.w) continue;
+            vec3 rad = rel - F1.xyz * t;
+            float r = length(rad);
+            // (the cuff inside: its band's front F0.w to its back F2.z, the cone narrowing into the hand ahead of the
+            // band, opening again past the band toward the elbow, none at F1.w)
+            float lim = mix(F0.w, F2.z, clamp((t - F2.y) / (0.019 - F2.y), 0.0, 1.0));
+            if (t < F2.y) lim *= mix(1.0, 0.45, clamp((F2.y - t) / 0.025, 0.0, 1.0));
+            float open = F1.w - 0.018;
+            if (t > open) lim += (t - open) * 1.2;
+            const float kk = 0.003;
+            if (r > lim - kk && r > 1e-5) {
+                float rn = lim - kk + kk * (1.0 - exp(-(r - lim + kk) / kk));
+                p.xyz = F0.xyz + F1.xyz * t + rad * (mix(r, rn, clamp(w, 0.0, 1.0)) / r);
+            }
+        }
         if (uTwist == 1) {
             for (int i = 0; i < 4; ++i) {
                 if (twG[i] != 0.0) {
@@ -317,7 +358,7 @@ void main() {
     } else vUV = (uUV == 1 ? aUV1 : aUV0) * uUVRect.xy + uUVRect.zw;
     vCol = aCol;
 #ifndef PA_LEAN
-    vCol.r *= lidShade;   // (BLINKING: lidClose)
+    vCol.r *= lidShade * armShade;   // (BLINKING: lidClose; YOUR FOREARMS IN YOUR CUFFS: its end)
 #endif
 }
 )";
@@ -327,7 +368,19 @@ void main() {
 //  COURTMASK  court walls: the "brawlCourt_00_lightmap" texture is a channel-packed mask
 //             (G = baked ambient light, R/B = per-team glow regions), see the developers' research notes
 //  ADDITIVE / TRANSLUCENT / UNLIT for VFX, glass and HUD
+// CODE RAIN (code_rain.h): the cubes' hash (kRainVS)
+#define PA_CODE_GLSL R"(
+highp float codeHash(highp vec2 p) {   // (a cell's own number 0..1: floats only, highp, the same on every GPU we draw on)
+    highp vec2 q = fract(floor(p) * vec2(0.1031, 0.1137) + vec2(0.371, 0.713));
+    q += dot(q, q.yx + 19.19);
+    return fract((q.x + 0.5) * q.y * 3.1);
+}
+)"
+
 static const char* kFS = R"(#version 300 es
+#ifdef PA_DISSOLVE
+#extension GL_OES_sample_variables : enable
+#endif
 precision mediump float;
 in vec3 vN;
 in vec3 vW;
@@ -416,6 +469,47 @@ uniform sampler2D uDecalTex;
 in vec3 vDec0;
 in vec3 vDec1;
 in vec2 vDecN;
+in highp vec4 vBind;
+uniform highp vec4 uRain;   // CODE RAIN (DrawParams::rain): the part's end (bind-space height), -, the time, the strength
+uniform vec4 uRainC;        // (the avatar's glow, its seed)
+)" PA_CODE_GLSL R"(
+// CODE RAIN, micro-pixel dust (the owner, 2026-12-15, her picture: "Micro-Pixel / Voxel Dust Disintegration"): where
+// a leg ends it breaks into tiny glowing pixels, 5 mm on every part (a 3D grid), in the avatar's glow: on the leg, a ragged bright strip
+// of them along the end (its top edge wandering 0.6 to 2 cm up, slowly) and loose specks a few centimetres above it,
+// fewer the higher; under the end (the legs' glowing fade) only specks, thinning out downward, nothing between them.
+// No text, no trails. Nothing discarded (a headset's programs never discard: the Adreno's early depth test)
+#endif
+#ifndef PA_LEAN
+// CODE RAIN's dissolve (the owner, 2026-12-15: "build the dissolve with fewer particles"; her research on how the
+// original fades its avatars): the last kDisBand of a leg see-through in a moving noise, by coverage: each pixel keeps
+// as many of its MSAA samples as the noise leaves it (alpha to coverage, Renderer::draw: on for these draws only), so
+// the leg thins out in steps, smoky, instead of a cut; a faint glow at the edge. Our own noise, on the avatar's own
+// body (bind space, so it moves with it), drifting down
+const highp float kDisBand = 0.10;   // (m above where the leg ends: the original's 10 cm band)
+float disNoise1(highp vec3 p) {     // (value noise, smooth, 0..1; codeHash floors: whole-number corners)
+    highp vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = codeHash(vec2(i.x + i.z * 113.0, i.y)), b = codeHash(vec2(i.x + 1.0 + i.z * 113.0, i.y));
+    float c = codeHash(vec2(i.x + i.z * 113.0, i.y + 1.0)), d = codeHash(vec2(i.x + 1.0 + i.z * 113.0, i.y + 1.0));
+    float e = codeHash(vec2(i.x + (i.z + 1.0) * 113.0, i.y)), g = codeHash(vec2(i.x + 1.0 + (i.z + 1.0) * 113.0, i.y));
+    float h = codeHash(vec2(i.x + (i.z + 1.0) * 113.0, i.y + 1.0)), k = codeHash(vec2(i.x + 1.0 + (i.z + 1.0) * 113.0, i.y + 1.0));
+    return mix(mix(mix(a, b, f.x), mix(c, d, f.x), f.y), mix(mix(e, g, f.x), mix(h, k, f.x), f.y), f.z);
+}
+// how much of this point is left (1 whole, 0 gone), and the edge's glow (0..1). As the owner's research found the
+// original does it: heights on the body (b, bind space), the noise laid out in the world (w) so it flows through the legs
+// as they move, about 10 cm across and drifting down 15 cm/s, moving the line up to about 3 cm; up-facing parts kept
+// about 3 cm lower; the line a little lower away from the middle (0.05 of the way out); the glow faint (a tenth, cubed)
+vec2 dissolveAt(highp vec3 b, highp vec3 w, float upFacing, highp float time) {
+    highp float above = b.y - float(uRain.x);
+    if (above > kDisBand + 0.04) return vec2(1.0, 0.0);
+    highp vec3 q = vec3(w.x, w.y + time * 0.15, w.z) / 0.10;
+    float n = 0.65 * disNoise1(q) + 0.35 * disNoise1(q * 2.3 + 7.1);
+    float m = (float(above) + 0.05 * abs(float(b.x))) / kDisBand + 1.0 * (n - 0.5) + 0.3 * max(upFacing, 0.0);
+    float cov = clamp((m - 0.3) / 0.7, 0.0, 1.0);
+    return vec2(cov, pow(1.0 - cov, 3.0) * step(0.001, cov));
+}
+float gCover = 1.0;   // (the dissolve's coverage for this pixel: oColor.a at the end)
 #endif
 in float vSoftK;   // (SOFT LINES: their light, cut where they are drawn wider than they are)
 out vec4 oColor;
@@ -655,6 +749,9 @@ void shade() {
 #endif
         vec4 tx = uHasDiffuse == 1 ? texture(uDiffuse, vUV + uUVOff) : vec4(1.0);
         float k = 1.0;
+#ifndef PA_LEAN
+        if (uRain.w > 0.0 && vBind.w > 0.5 && vBind.y < uRain.x + 0.003) k = 1.0 - uRain.w;   // (CODE RAIN: the dissolve instead)
+#endif
         if (uErode > 0.0) {
             float lum = max(tx.r, max(tx.g, tx.b));
             k = clamp((lum - uErode) / max(1e-3, 1.0 - uErode), 0.0, 1.0) / max(lum, 1e-3);
@@ -749,6 +846,11 @@ void shade() {
         // The suits keep their rim as it was
         float rimOcc = uSkin == 1 ? smoothstep(0.55, 0.9, vCol.r) * vCol.g : 1.0;
         c += uRim.rgb * (uRim.a * pow(max(1.0 - nv, 0.0), 2.5) * max(1.0 - 0.75 * matte, 0.0) * rimOcc);
+        if (uRain.w > 0.0 && vBind.w > 0.5) {   // (CODE RAIN: the leg's end dissolving)
+            vec2 dg = dissolveAt(vBind.xyz, vW, n.y, float(uRain.z));
+            gCover = mix(1.0, dg.x, uRain.w);
+            c += uRainC.rgb * (0.1 * dg.y * uRain.w);
+        }
 #endif
         oColor = vec4(c, base.a);
     }
@@ -759,6 +861,11 @@ void shade() {
 // text and screens (unlit) stay as they are
 uniform float uGrade;
 uniform vec2 uGradeK;   // (exposure, saturation)
+)"   // (and on: C2026, as above)
+R"(// PASSTHROUGH: PORTAL (DrawParams::portal; w 0: off) and the things that stay solid (uSolidA 1, Renderer::setKeeper)
+uniform vec4 uPortal;
+uniform vec4 uPortalWin;   // (its window: DrawParams::portalWin; w 0 none)
+uniform float uSolidA;
 // FLOOR REFLECTIONS (0.3.27, the owner: the court under the floor "breaks my immersion"): the mirrored court fades
 // the deeper it is under the floor (a glossy floor shows what stands on it, not the roof) and looking down (a floor
 // reflects most at a grazing look); x the depth scale (m), y what is left looking straight down; x 0: as it was
@@ -799,6 +906,35 @@ void main() {
         float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
         oColor.rgb = max(vec3(y) + (c - vec3(y)) * uGradeK.y, vec3(0.0));
     }
+    if (uSolidA > 0.5)   // (a glow covers the room as bright as it is; anything else wholly)
+        oColor.a = uShader == 2 ? clamp(2.0 * max(oColor.r, max(oColor.g, oColor.b)), 0.0, 1.0) : 1.0;
+    if (uPortal.w > 0.0) {
+        highp float d = dot(vW.xz, uPortal.xy);
+        float kp = clamp((uPortal.z - d) / uPortal.w + 0.5, 0.0, 1.0);
+        float k = kp;
+        if (uPortalWin.w > 0.5) {   // the window: where the eye's line to this point crosses the portal's plane
+            highp float de = dot(uEye.xz, uPortal.xy);
+            float kw = 1.0;
+            if (de > uPortal.z && d < de - 0.01) {
+                highp vec3 hit = mix(uEye, vW, (de - uPortal.z) / (de - d));
+                highp float lat = dot(hit.xz, vec2(-uPortal.y, uPortal.x));
+                if (uPortalWin.x > 0.0) kw *= clamp((uPortalWin.x - abs(lat)) / uPortalWin.z + 0.5, 0.0, 1.0);
+                if (uPortalWin.y > 0.0) kw *= clamp((uPortalWin.y - hit.y) / uPortalWin.z + 0.5, 0.0, 1.0);
+            }
+            k = uPortalWin.w > 1.5 ? 1.0 - kp + kp * kw : kp * kw;
+        }
+        oColor *= k;
+    }
+#ifndef PA_LEAN
+    // (CODE RAIN's dissolve: how many of the pixel's samples it keeps, the first 0 to 4 of them, so a pixel is a quarter,
+    // half or three quarters see-through, smooth; the owner's headset video, 2026-12-15: alpha to coverage's own pattern
+    // of dots showed at the leg's end. Without sample masks (a GPU without the extension): alpha to coverage as before)
+#if defined(GL_OES_sample_variables) && defined(PA_DISSOLVE)   // (only the DISSOLVE programs: Renderer::initDissolve)
+    gl_SampleMask[0] = gCover < 1.0 ? (1 << int(gCover * float(gl_NumSamples) + 0.5)) - 1 : -1;   // (every pixel writes it: else undefined; the samples there are, 4X, 2X or none)
+#else
+    if (gCover < 1.0) oColor.a = (uSolidA > 0.5 ? oColor.a : 1.0) * gCover;
+#endif
+#endif
     if (gNothing) oColor = vec4(0.0);
 }
 )";
@@ -1452,6 +1588,63 @@ static void rimShares(uint8_t* verts, uint32_t nv, size_t vsz, const uint8_t* id
     }
 }
 
+// CODE RAIN: a skinned part's end as rings (Model::rainRing): the surface's points (not its glow) within 1.5 cm of its
+// lowest; two rings, one each side, where nothing of it crosses the middle (two legs), else one (a skirt's, a cloak's
+// hem); each ring's sectors where the points are (a cloak open in front, pteruges with gaps between them)
+static void rainShape(const uint8_t* verts, uint32_t nv, size_t vsz, const uint8_t* idx, uint32_t ni, Model& m) {
+    float end = 1e9f;
+    for (size_t i = 0; i < m.sections.size(); ++i)
+        if (m.mats[m.sections[i].material].shader != SH_ADDITIVE) end = std::min(end, m.secMin[i].y);
+    if (end > 1e8f) return;
+    std::vector<uint8_t> near(nv, 0);
+    for (const Section& sec : m.sections) {
+        if (m.mats[sec.material].shader == SH_ADDITIVE) continue;
+        for (uint32_t k = sec.first; k < sec.first + sec.count && k < ni; ++k) {
+            uint32_t vi; std::memcpy(&vi, idx + size_t(k) * 4, 4);
+            if (vi >= nv || near[vi]) continue;
+            float pos[3]; std::memcpy(pos, verts + size_t(vi) * vsz, 12);
+            if (pos[1] < end + 0.015f) near[vi] = 1;
+        }
+    }
+    bool middle = false;
+    float lo[2][2] = {{1e9f, 1e9f}, {1e9f, 1e9f}}, hi[2][2] = {{-1e9f, -1e9f}, {-1e9f, -1e9f}};
+    for (uint32_t i = 0; i < nv; ++i) {
+        if (!near[i]) continue;
+        float pos[3]; std::memcpy(pos, verts + size_t(i) * vsz, 12);
+        middle |= std::fabs(pos[0]) < 0.012f;
+    }
+    const int n = middle ? 1 : 2;
+    for (uint32_t i = 0; i < nv; ++i) {
+        if (!near[i]) continue;
+        float pos[3]; std::memcpy(pos, verts + size_t(i) * vsz, 12);
+        const int g = n == 1 ? 0 : pos[0] > 0.f ? 1 : 0;
+        lo[g][0] = std::min(lo[g][0], pos[0]); hi[g][0] = std::max(hi[g][0], pos[0]);
+        lo[g][1] = std::min(lo[g][1], pos[2]); hi[g][1] = std::max(hi[g][1], pos[2]);
+    }
+    int k = 0;
+    for (int g = 0; g < n; ++g) {
+        if (lo[g][0] > hi[g][0]) continue;
+        RainShape& r = m.rainRing[k];
+        r.cx = 0.5f * (lo[g][0] + hi[g][0]); r.cz = 0.5f * (lo[g][1] + hi[g][1]);
+        r.rx = std::max(0.015f, 0.5f * (hi[g][0] - lo[g][0])); r.rz = std::max(0.015f, 0.5f * (hi[g][1] - lo[g][1]));
+        r.y = end;
+        r.mask = 0;
+        for (uint32_t i = 0; i < nv; ++i) {
+            if (!near[i]) continue;
+            float pos[3]; std::memcpy(pos, verts + size_t(i) * vsz, 12);
+            if (n == 2 && (pos[0] > 0.f ? 1 : 0) != g) continue;
+            const float a = std::atan2((pos[2] - r.cz) / r.rz, (pos[0] - r.cx) / r.rx) + 3.14159265f;
+            r.mask |= 1u << (std::min(15, std::max(0, (int)(a * 16.f / 6.2831853f))));
+        }
+        ++k;
+    }
+    for (int i = 0; i < k; ++i) {   // (a ring's points a sector or two apart: the sectors between them covered too)
+        const uint32_t v = m.rainRing[i].mask;
+        m.rainRing[i].mask = (v | ((v << 1) | (v >> 15)) | ((v >> 1) | (v << 15))) & 0xFFFFu;
+    }
+    m.rainRings = k;
+}
+
 bool Renderer::loadModel(const char* name, Model& m) {
     std::vector<uint8_t> d;
     std::string path = std::string(name) + ".mdl";
@@ -1509,6 +1702,7 @@ bool Renderer::loadModel(const char* name, Model& m) {
             hi = {std::max(hi.x, pos[0]), std::max(hi.y, pos[1]), std::max(hi.z, pos[2])};
         }
     }
+    if (m.skinned) rainShape(verts, nv, vsz, idx, ni, m);   // (CODE RAIN: where its surface ends)
     rimShares(d.data() + 24, nv, vsz, idx, ni, m, std::strncmp(name, "av_bhead_", 9) == 0);   // (THE RIM LIGHT ON A FACE)
     glGenVertexArrays(1, &m.vao);
     glBindVertexArray(m.vao);
@@ -1687,7 +1881,7 @@ void Renderer::initLean() {
     static const int kKind[kLeanVars] = {SH_LIT, SH_COURTMASK, SH_ADDITIVE, SH_UNLIT, SH_LIGHTMAP, SH_ARENA_REFLECTION, SH_LIT};
     static const char* const kNames[kLeanU] = {"uMVP", "uModel", "uShader", "uTint", "uEmissive", "uUV", "uUVRect",
         "uHasDiffuse", "uHasMask", "uVColFade", "uVColTint", "uUVOff", "uErode", "uSoftLine", "uEyeM", "uRefl", "uEye",
-        "uSoftMin", "uLightDir", "uTeam0", "uTeam1", "uGrade", "uGradeK", "uCutN", "uCut", "uCutY", "uRoof", "uFloorBake"};
+        "uSoftMin", "uLightDir", "uTeam0", "uTeam1", "uGrade", "uGradeK", "uCutN", "uCut", "uCutY", "uRoof", "uFloorBake", "uPortal", "uSolidA", "uPortalWin"};
     const std::string vsSrc = leanSource(kVS, -1);
     const GLuint vs = compile(GL_VERTEX_SHADER, vsSrc.c_str());
     for (int i = 0; i <= kLeanVars + 2; ++i) {   // (then 383's one program; the lightmap's worked out, GPU PROFILE; then
@@ -1739,7 +1933,7 @@ void Renderer::leanSync(LeanVar& lv, const Mat4& mvp, const Mat4& model) {
         {LU_UV, uUV_, 1, true}, {LU_UVRECT, g_uUVRect, 4, false}, {LU_HASDIFFUSE, uHasDiffuse_, 1, true},
         {LU_HASMASK, uHasMask_, 1, true}, {LU_VCOLFADE, uVColFade_, 1, true}, {LU_VCOLTINT, uVColTint_, 1, true},
         {LU_UVOFF, uUVOff_, 2, false}, {LU_ERODE, uErode_, 1, false}, {LU_SOFTLINE, uSoftLine_, 1, true},
-        {LU_EYEM, uEyeM_, 3, false}, {LU_REFL, uRefl_, 2, false}};
+        {LU_EYEM, uEyeM_, 3, false}, {LU_REFL, uRefl_, 2, false}, {LU_PORTAL, uPortal_, 4, false}, {LU_SOLIDA, uSolidA_, 1, false}, {LU_PORTALWIN, uPortalWin_, 4, false}};
     for (const M& m : mirror) {
         const GLint l = lv.loc[m.k];
         if (l < 0 || m.main < 0) continue;
@@ -1835,16 +2029,53 @@ bool Renderer::initAvLight() {
     return true;
 }
 
-// the main program draws go through: 0 the standard one, 1 AVATAR LIGHT's. Its uniforms' places into the members, its
+bool Renderer::initDissolve(int av) {
+    disTried_[av] = true;
+    const std::string defs = std::string("#define PA_DISSOLVE 1\n") + (av ? "#define PA_AVLIGHT 1\n" : "") + kHeadsetDefs;
+    const std::string vs = withDefs(kVS, defs), fs = withDefs(kFS, defs);
+    GLuint p = glCreateProgram();
+    const GLuint v = compile(GL_VERTEX_SHADER, vs.c_str()), f = compile(GL_FRAGMENT_SHADER, fs.c_str());
+    if (v) glAttachShader(p, v);
+    if (f) glAttachShader(p, f);
+    glLinkProgram(p);
+    if (v) glDeleteShader(v);
+    if (f) glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    const int was = mainCur_;
+    if (!ok || !v || !f) {
+        char buf[2048] = "";
+        glGetProgramInfoLog(p, sizeof buf, nullptr, buf);
+        LOGE("code rain: dissolve program %d failed (the plain one draws on): %s", av, buf);
+        glDeleteProgram(p);
+        mainCur_ = -1; useMain(was);
+        return false;
+    }
+    const int idx = 2 + av;
+    for (int i = 0; i < mainN_; ++i) mainLoc_[idx][i] = glGetUniformLocation(p, mainName_[i]);
+    for (UVal& u : ucacheAll_[idx]) u = UVal();
+    disProg_[av] = p;
+    disGen_[av] = globalsGen_ - 1;
+    useMain(idx);
+    mainDefaults(p);
+    glUniform1f(glGetUniformLocation(p, "uArenaMaxLod"), arenaMaxLod_);
+    useMain(was);
+    LOGI("code rain: dissolve program %d ready", av);
+    return true;
+}
+
+// the main program draws go through: 0 the standard one, 1 AVATAR LIGHT's, 2 and 3 their DISSOLVE (CODE RAIN) copies. Its uniforms' places into the members, its
 // last values for su*(), and beginEye's and setCut's values if they have changed since it was last bound
 void Renderer::useMain(int which) {
-    if (which == mainCur_ || (which == 1 && !avProg_)) return;
-    glUseProgram(which ? avProg_ : prog_);
+    const GLuint progs[4] = {prog_, avProg_, disProg_[0], disProg_[1]};
+    if (which == mainCur_ || !progs[which]) return;
+    glUseProgram(progs[which]);
     for (int i = 0; i < mainN_; ++i) *mainPtr_[i] = mainLoc_[which][i];
     ucache_ = ucacheAll_[which];
     mainCur_ = which;
-    if (which == 1 && avGen_ != globalsGen_) {
-        avGen_ = globalsGen_;
+    unsigned* gen = which == 1 ? &avGen_ : which >= 2 ? &disGen_[which - 2] : nullptr;
+    if (gen && *gen != globalsGen_) {
+        *gen = globalsGen_;
         glUniform3f(uEye_, eye_.x, eye_.y, eye_.z);
         glUniform1f(uSoftMin_, softMin_);
         const Vec3 l = normalize(Vec3{0.3f, -1.0f, 0.2f});
@@ -1875,6 +2106,9 @@ bool Renderer::init() {
     ucache_ = ucacheAll_[0];
     mainN_ = mainCur_ = 0;
     avProg_ = 0;   // (AVATAR LIGHT: a new context's, made again when first asked for; the last one's name is stale)
+    disProg_[0] = disProg_[1] = 0;   // (CODE RAIN's DISSOLVE: likewise)
+    for (bool& b : armFitLive_) b = false;   // (new programs: their uniforms start at zero)
+    disTried_[0] = disTried_[1] = false;
     avTried_ = false;
     GLint ok = 0;
     glGetProgramiv(prog_, GL_LINK_STATUS, &ok);
@@ -1917,10 +2151,15 @@ bool Renderer::init() {
     mainLoc(uEyeM_, "uEyeM");
     mainLoc(uSoftMin_, "uSoftMin");
     mainLoc(uRefl_, "uRefl");
+    mainLoc(uPortal_, "uPortal");
+    mainLoc(uSolidA_, "uSolidA");
+    mainLoc(uPortalWin_, "uPortalWin");
     mainLoc(uShape_, "uShape");
     mainLoc(uShapeMin_, "uShapeMin");
     mainLoc(uShapeInv_, "uShapeInv");
     mainLoc(uRim_, "uRim");
+    mainLoc(uRain_, "uRain");
+    mainLoc(uRainC_, "uRainC");
     mainLoc(uPattern_, "uPattern");
     mainLoc(uPatCol_, "uPatCol");
     mainLoc(uPatGlow_, "uPatGlow");
@@ -1934,6 +2173,9 @@ bool Renderer::init() {
     mainLoc(uPelvis_, "uPelvis");
     mainLoc(uTwist_, "uTwist");
     mainLoc(uTw_, "uTw");
+    mainLoc(uArmCut_, "uArmCut");
+    mainLoc(uArmEnd_, "uArmEnd");
+    mainLoc(uArmFit_, "uArmFit");
     mainLoc(uChestMotion_, "uChestMotion");
     mainLoc(uBeardMotion_, "uBeardMotion");
     mainLoc(uSwish_, "uSwish");
@@ -2164,6 +2406,7 @@ static Vec3 intoModel(const Mat4& model, const Vec3& w) {
 }
 
 void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int pass) {
+    if (gated()) return;   // (PEEK: KEEP BALL's two steps)
     if (!m.valid()) return;
     // AVATAR LIGHT: a player's draw (the team's rim light) through its program; the standard one bound again after
     const bool av = (avLight_ || avWarming_) && dp.rim[3] > 0.f && (avProg_ || (!avTried_ && initAvLight()));
@@ -2171,6 +2414,10 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         useMain(1);
         if (!avWarming_) ++avDrawn;
     }
+    // CODE RAIN: a skinned draw with it on through a DISSOLVE program (the only ones with sample masks)
+    const int ai = av ? 1 : 0;
+    const bool dis = m.skinned && dp.bones && dp.rain && (disProg_[ai] || (!disTried_[ai] && initDissolve(ai)));
+    if (dis) useMain(2 + ai);
     Mat4 mvp = viewProj_ * model;
     glUniformMatrix4fv(uMVP_, 1, GL_FALSE, mvp.m);
     glUniformMatrix4fv(uModel_, 1, GL_FALSE, model.m);
@@ -2184,6 +2431,17 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     su3f(uBeardMotion_, skin ? dp.beardMotion.x : 0.f, skin ? dp.beardMotion.y : 0.f, skin ? dp.beardMotion.z : 0.f);
     su1i(uTwist_, skin && dp.twist ? 1 : 0);
     if (skin && dp.twist) glUniform4fv(uTw_, 16, dp.twist);   // (the forearms', then the upper arms')
+    static const float kNoCut[4] = {0, 0, 0, 0};
+    su4fv(uArmCut_, skin && dp.armCut ? dp.armCut : kNoCut);
+    if (skin && dp.armCut) su4fv(uArmEnd_, dp.armCut + 4);
+    static const float kNoFit[24] = {};
+    // (CLASSIC's CUFF: 24 floats, sent only for a draw that has one, and zeros once after it; the 0.3.32 review: every
+    // draw sent them twice. Kept per main program, whichever is bound)
+    if (uArmFit_ >= 0 && mainCur_ >= 0) {
+        bool& live = armFitLive_[mainCur_];
+        if (skin && dp.armFit) { glUniform4fv(uArmFit_, 6, dp.armFit); live = true; }
+        else if (live) { glUniform4fv(uArmFit_, 6, kNoFit); live = false; }
+    }
     const bool swish = skin && dp.swish && dp.swishShape && dp.swishShape->tex;
     su1i(uSwish_, swish ? 1 : 0);
     if (swish) {
@@ -2221,11 +2479,16 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         const bool floorBaked = dp.floorBake == 1 && sh == SH_LIGHTMAP;
         const bool blended = additive || sh == SH_TRANSLUCENT || dp.alphaMul < 0.999f || floorBaked;
         if ((pass == 1) != blended) continue;
-        if (additive) { glEnable(GL_BLEND); blendAdditive(); glDepthMask(GL_FALSE); }
-        else if (floorBaked) { glDisable(GL_BLEND); glDepthMask(GL_FALSE); }
+        const bool solid = keeper_ && solidKeepers_;   // (PASSTHROUGH: the ball, the players, the strike zones)
+        if (additive) {
+            glEnable(GL_BLEND);
+            if (solid) glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE); else blendAdditive();
+            glDepthMask(GL_FALSE);
+        } else if (floorBaked) { glDisable(GL_BLEND); glDepthMask(GL_FALSE); }
         else if (blended) { glEnable(GL_BLEND); blendAlpha(); glDepthMask(GL_FALSE); }
         else { glDisable(GL_BLEND); glDepthMask(GL_TRUE); }
-        if (!cubeFloor && ((mt.flags & MAT_TWOSIDED) || blended)) glDisable(GL_CULL_FACE); else glEnable(GL_CULL_FACE);
+        const bool bothSides = (mt.flags & MAT_TWOSIDED) || blended || (skin && dp.skinBothSides && matChannel(mt.flags) == 4);
+        if (!cubeFloor && bothSides) glDisable(GL_CULL_FACE); else glEnable(GL_CULL_FACE);
         float tint[4] = {mt.tint[0] * dp.tintMul[0], mt.tint[1] * dp.tintMul[1], mt.tint[2] * dp.tintMul[2], mt.tint[3] * dp.tintMul[3] * dp.alphaMul};
         if (sh == SH_TRANSLUCENT && dp.glassMul != 1.f) tint[3] = std::min(1.f, tint[3] * dp.glassMul);
         if (dp.floorBake == 2 && blended && !additive) {   // (THE FLOOR IN ONE PASS, baking: alpha carries the gloss, the
@@ -2319,6 +2582,9 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
             eyeMSet = true;
         }
         su1i(uShape_, dp.shapeTex ? 1 : 0);
+        const bool rainOn = skin && dp.rain && (sh == SH_LIT || sh == SH_ADDITIVE);   // (CODE RAIN)
+        su4fv(uRain_, rainOn ? dp.rain : kNoCut);
+        if (rainOn) su4fv(uRainC_, dp.rain + 4);
         if (dp.shapeTex) {
             su3fv(uShapeMin_, dp.shapeMin);
             su3fv(uShapeInv_, dp.shapeInv);
@@ -2326,6 +2592,12 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         }
         const float* rf = dp.reflFade[0] > 0.f ? dp.reflFade : reflFadeAll;
         su2f(uRefl_, rf[0], rf[1]);
+        static const float kNoPortal[4] = {0, 0, 0, 0};
+        su4fv(uPortal_, dp.portal ? dp.portal : kNoPortal);
+        su4fv(uPortalWin_, dp.portal && dp.portalWin ? dp.portalWin : kNoPortal);
+        // (a see-through one: drawn as it is, then once more into the coverage alone, below)
+        // (PORTAL's stadium too: some of its solid panels carry a texture's alpha, which let the room through them)
+        su1f(uSolidA_, (solid && (additive || !blended)) || (dp.portal && !blended) ? 1.f : 0.f);
         su4fv(uTint_, tint);
         su4fv(uEmissive_, em);
         su1i(uUV_, cubeFloor ? -1 : int(mt.uv));
@@ -2334,7 +2606,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mt.diffuse ? mt.diffuse : 0);
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, mt.mask ? mt.mask : 0);
         // THE LEAN SHADER: nothing of the avatars' in this section
-        const bool lean = leanOn_ && !skin && !swish && !decals && !dp.tuck && !dp.shapeTex && !chr && !pat && !design
+        const bool lean = leanOn_ && !solid && !skin && !swish && !decals && !dp.tuck && !dp.shapeTex && !chr && !pat && !design
                           && !eyeball && !lidded && dp.rim[3] <= 0.f;
         if (lean) {
             const bool floorBake = dp.floorBake != 0 && sh == SH_LIGHTMAP;   // (THE FLOOR IN ONE PASS: its own program)
@@ -2345,9 +2617,19 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
             leanSync(lv, mvp, model);
             if (floorBake) glUniform1f(lv.loc[LU_FLOORBAKE], float(dp.floorBake));
         }
+        const bool dissolve = rainOn && sh == SH_LIT && !blended;   // (CODE RAIN: the leg's end by coverage)
+        if (dissolve) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         glDrawElements(GL_TRIANGLES, s.count, itype, (void*)(uintptr_t)(s.first * isz));
+        if (dissolve) glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         trisDrawn += s.count / 3;
         if (lean) { glUseProgram(prog_); leanDrawn += s.count / 3; }
+        if (solid && blended && !additive && !floorBaked && !avWarming_) {   // (glass that stays solid: its coverage made whole)
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+            su1f(uSolidA_, 1.f);
+            glDrawElements(GL_TRIANGLES, s.count, itype, (void*)(uintptr_t)(s.first * isz));
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            su1f(uSolidA_, 0.f);
+        }
     }
     glBindVertexArray(0);
     glFrontFace(GL_CCW);
@@ -2356,6 +2638,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     su1i(uSkinned_, 0);
     su1i(uBend_, 0);
     su1i(uTwist_, 0);
+    su4f(uArmCut_, 0, 0, 0, 0);
     su1i(uSwish_, 0);
     su2f(uChestMotion_, 0.f, 0.f);
     su3f(uBeardMotion_, 0.f, 0.f, 0.f);
@@ -2370,10 +2653,14 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     su1f(uErode_, 0);
     su1i(uSoftLine_, 0);
     su2f(uRefl_, 0, 0);
+    su4f(uPortal_, 0, 0, 0, 0);
+    su4f(uPortalWin_, 0, 0, 0, 0);
+    su1f(uSolidA_, 0);
     su1i(uShape_, 0);
     su1i(uPattern_, 0);
     su4f(uRim_, 0, 0, 0, 0);
-    if (av) useMain(0);
+    su4f(uRain_, 0, 0, 0, 0);
+    if (av || dis) useMain(0);
     if (avWarmLeft_ > 0 && !av && avProg_ && dp.rim[3] > 0.f) {   // AVATAR LIGHT warmed (prepareAvatarLight)
         --avWarmLeft_;
         GLboolean cm[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
@@ -2467,6 +2754,7 @@ GLuint Renderer::softTexture(int kind) {
 }
 
 void Renderer::drawSpriteFlat(const Vec3& c, float size, const float rgba[4], const Vec3& n, int tex) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
     if (!g_softTex[0]) { g_softTex[0] = makeSoftTexture(0); g_softTex[1] = makeSoftTexture(1); }
     Quat q = fromTo({0, 0, 1}, normalize(n));
     std::memcpy(quad.mats[0].tint, rgba, 16);
@@ -2479,6 +2767,7 @@ void Renderer::drawSpriteFlat(const Vec3& c, float size, const float rgba[4], co
 }
 
 void Renderer::drawShadowFlat(const Vec3& c, float size, float alpha, const Vec3& n) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
     if (!g_softTex[0]) { g_softTex[0] = makeSoftTexture(0); g_softTex[1] = makeSoftTexture(1); }
     Quat q = fromTo({0, 0, 1}, normalize(n));
     const float rgba[4] = {0, 0, 0, alpha};   // (black through the blended pass: the soft blob's alpha darkens)
@@ -2495,6 +2784,7 @@ void Renderer::drawShadowFlat(const Vec3& c, float size, float alpha, const Vec3
 
 void Renderer::drawGlowRow(int slot, const Pose& pose, bool flipX, int n, float size, float spacing, const float* w,
                            const float rgba[4]) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
     if (slot < 0 || slot >= 4 || n < 1 || n > 16 || size <= 0.f) return;
     GlowRow& r = glowRows_[slot];
     const float len = size + spacing * (n - 1);
@@ -2550,6 +2840,7 @@ void Renderer::drawGlowRow(int slot, const Pose& pose, bool flipX, int n, float 
 }
 
 void Renderer::drawSprite(const Vec3& c, float size, const float rgba[4], const Vec3& viewer, int tex, float roll) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
     Vec3 n = viewer - c;
     if (length2(n) < 1e-6f) n = {0, 0, 1};
     if (!g_softTex[0]) { g_softTex[0] = makeSoftTexture(0); g_softTex[1] = makeSoftTexture(1); }
@@ -2564,12 +2855,26 @@ void Renderer::drawSprite(const Vec3& c, float size, const float rgba[4], const 
 }
 
 void Renderer::drawPanel(const Mat4& model, const float rgba[4]) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
     setColor(quad, rgba, false);
     quad.mats[0].flags = MAT_TWOSIDED;
     DrawParams dp;
     dp.forceShader = SH_UNLIT;
     dp.alphaMul = 0.998f;   // below the 0.999 threshold: routes through the blended pass
     draw(quad, model, dp, 1);
+}
+
+void Renderer::drawBackdrop(const float portal[4], const float rgb[3], const float* win) {
+    const float rgba[4] = {rgb[0], rgb[1], rgb[2], 1.f};
+    setColor(box, rgba, false);
+    const uint32_t flags = box.mats[0].flags;
+    box.mats[0].flags = MAT_TWOSIDED;   // (seen from inside)
+    DrawParams dp;
+    dp.forceShader = SH_UNLIT;
+    dp.portal = portal;
+    dp.portalWin = win;
+    draw(box, Mat4::fromPose({Quat{}, {0, 0, 0}}, {300.f, 300.f, 300.f}), dp, 0);
+    box.mats[0].flags = flags;
 }
 
 void Renderer::drawDisc(const Mat4& model, const float rgba[4]) {
@@ -2591,6 +2896,7 @@ void Renderer::drawPanelSolid(const Mat4& model, const float rgb[3]) {
 }
 
 void Renderer::drawText(const std::string& s, const Pose& pose, float height, const float rgba[4]) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
     // The string centred on `pose` (it faces pose +Z), each glyph a quad cw x height of the font atlas (59 cells, 6 px
     // wide). A line's glyphs go in one draw (2026-11-21: they were a draw each, about 300 for the main menu alone, and
     // the start screen was over its frame budget; the same quads, the same pixels). Spaces are left out (empty cells).
@@ -2812,6 +3118,7 @@ void Renderer::uiEnd() {
 }
 
 void Renderer::drawRibbon(const Vec3* pts, int n, float width, const float rgba[4], bool taper) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
     if (n < 2) return;
     if (!ribbonVao_) {
         glGenVertexArrays(1, &ribbonVao_);
@@ -2874,6 +3181,88 @@ void Renderer::drawRibbon(const Vec3* pts, int n, float width, const float rgba[
     glBindVertexArray(ribbonVao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, n * 2);
     glBindVertexArray(0);
+    su1i(uVColFade_, 0);
+    glDepthMask(GL_TRUE);
+}
+
+void Renderer::drawRibbons(const Ribbon* rs, int count) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
+    constexpr int kCap = 2048;
+    if (!ribbonsVao_) {
+        glGenVertexArrays(1, &ribbonsVao_);
+        glGenBuffers(1, &ribbonsVbo_);
+        glBindVertexArray(ribbonsVao_);
+        glBindBuffer(GL_ARRAY_BUFFER, ribbonsVbo_);
+        glBufferData(GL_ARRAY_BUFFER, kCap * 44, nullptr, GL_DYNAMIC_DRAW);
+        const GLsizei st = 44;
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, (void*)0);
+        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, st, (void*)12);
+        glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, (void*)24);
+        glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, st, (void*)32);
+        glEnableVertexAttribArray(4); glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, (void*)40);
+        glBindVertexArray(0);
+    }
+    struct V { float p[3], nrm[3], uv0[2], uv1[2]; uint8_t c[4]; };
+    static V buf[kCap];
+    int m = 0;
+    float S = 1.f;   // (colours over 1, a bright glow's: all of them carried over S, the tint S)
+    for (int r = 0; r < count; ++r)
+        for (int c = 0; c < 3; ++c) S = std::max(S, rs[r].rgba[c]);
+    auto b8 = [S](float x) { return uint8_t(std::lround(std::min(1.f, std::max(0.f, x / S)) * 255.f)); };
+    for (int r = 0; r < count; ++r) {
+        const Vec3* pts = rs[r].pts;
+        const int n = std::min(rs[r].n, 256);
+        if (n < 2 || m + n * 2 + 2 > kCap) continue;
+        const bool taper = rs[r].taper;
+        const float width = rs[r].width;
+        const uint8_t cr = b8(rs[r].rgba[0]), cg = b8(rs[r].rgba[1]), cb = b8(rs[r].rgba[2]);
+        if (m > 0) buf[m] = buf[m - 1], ++m;   // (the join: the last vertex again, then this ribbon's first, twice)
+        const int first = m;
+        for (int i = 0; i < n; ++i) {   // (as drawRibbon, but no loops: the stream's ribbons never close)
+            Vec3 d = (i + 1 < n) ? pts[i + 1] - pts[i] : pts[i] - pts[i - 1];
+            Vec3 side = normalize(cross(d, eye_ - pts[i]));
+            float t = float(i) / float(n - 1);
+            float w = taper ? width * (0.15f + 0.85f * t) : width;
+            uint8_t a = taper ? uint8_t(255 * t * t) : 255;
+            for (int k = 0; k < 2; ++k) {
+                V& v = buf[m++];
+                Vec3 q = pts[i] + side * (k ? w : -w);
+                v.p[0] = q.x; v.p[1] = q.y; v.p[2] = q.z;
+                v.nrm[0] = 0; v.nrm[1] = 1; v.nrm[2] = 0;
+                v.uv0[0] = float(k); v.uv0[1] = t; v.uv1[0] = v.uv1[1] = 0;
+                v.c[0] = cr; v.c[1] = cg; v.c[2] = cb; v.c[3] = a;
+            }
+        }
+        if (first > 0) {   // (the join's second half: this ribbon's first vertex once more, in front of it)
+            for (int i = m; i > first; --i) buf[i] = buf[i - 1];
+            ++m;
+        }
+    }
+    if (m < 4) return;
+    glBindBuffer(GL_ARRAY_BUFFER, ribbonsVbo_);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, m * sizeof(V), buf);
+    Mat4 id = Mat4::identity();
+    glUniformMatrix4fv(uMVP_, 1, GL_FALSE, viewProj_.m);
+    glUniformMatrix4fv(uModel_, 1, GL_FALSE, id.m);
+    su1i(uShader_, SH_UNLIT);
+    const float tint[4] = {S, S, S, 1};
+    su4fv(uTint_, tint);
+    float zero[4] = {0, 0, 0, 0};
+    su4fv(uEmissive_, zero);
+    su1i(uUV_, 0);
+    su4f(g_uUVRect, 1, 1, 0, 0);
+    su1i(uHasDiffuse_, 0);
+    su1i(uHasMask_, 0);
+    glEnable(GL_BLEND);
+    blendAdditive();
+    glDisable(GL_CULL_FACE);
+    glDepthMask(GL_FALSE);
+    su1i(uVColFade_, 1);
+    su1i(uVColTint_, 1);   // (each ribbon's colour, in its vertices)
+    glBindVertexArray(ribbonsVao_);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, m);
+    glBindVertexArray(0);
+    su1i(uVColTint_, 0);
     su1i(uVColFade_, 0);
     glDepthMask(GL_TRUE);
 }
@@ -3018,6 +3407,7 @@ void main() {
 
 void Renderer::drawDepthBacking(const Mat4* quads, int n, GLuint depthTex, int layer, const Mat4& depthView, const Mat4& depthProj,
                                 float nearZ, float farZ, const float rgba[4]) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
     if (!depthTex || n <= 0) return;
     if (!depthProg_) {
         depthProg_ = glCreateProgram();
@@ -3078,6 +3468,7 @@ void Renderer::drawDepthBacking(const Mat4* quads, int n, GLuint depthTex, int l
 }
 
 void Renderer::drawTexturedPanel(const Mat4& model, GLuint tex, const float rgba[4], bool flipV, const float* uv) {
+    if (gated()) return;   // (PEEK: KEEP BALL)
     setColor(quad, rgba, false);
     quad.mats[0].flags = MAT_TWOSIDED;
     quad.mats[0].diffuse = tex;
@@ -3395,4 +3786,152 @@ void Renderer::darken(GLuint col, GLuint depth, int w, int h, GLuint dst, float 
     glUseProgram(prog_);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
+}
+
+// CODE RAIN (code_rain.h): the owner, 2026-12-15 ("rebuild it as real particles"): where an avatar's legs end, small
+// glowing cubes come off them: each leg (or a skirt's hem) its own ring (Model::rainRing: its cut's outline, measured when
+// the part is loaded), kRainPer cubes round it, each born on the surface just above the end (only where the outline has
+// surface: between pteruges none), drifting out and falling, turning, shrinking and fading, then born again somewhere
+// else on the ring. Real geometry (36 vertices a cube, made from their number: no buffers), depth tested, added light, no
+// depth written, no discard; the leg's own soft fade under them as ever
+static const int kRainPer = 45;   // (the owner, 2026-12-15: fewer, with the dissolve)
+static const char* kRainVS = R"(#version 300 es
+uniform highp mat4 uVP;
+uniform highp vec3 uEye;
+uniform highp vec3 uC[4];     // each ring's top middle
+uniform highp vec3 uAx[4];    // ... its horizontal axes (unit)
+uniform highp vec3 uAz[4];
+uniform highp vec4 uRing[4];  // ... its radii, -, the sectors (16) its outline covers
+uniform highp vec4 uP;        // the cubes a ring, -, fall, time
+uniform float uSeed;
+flat out vec3 vLight;         // (the glow's share this face sends to the eye)
+)" PA_CODE_GLSL R"(
+const int kCube[36] = int[36](0,1,3, 0,3,2,  4,6,7, 4,7,5,  0,4,5, 0,5,1,  2,3,7, 2,7,6,  0,2,6, 0,6,4,  1,5,7, 1,7,3);
+vec3 rot(vec3 v, vec3 ax, float an) {   // (v turned an about the unit axis ax)
+    float c = cos(an), s = sin(an);
+    return v * c + cross(ax, v) * s + ax * dot(ax, v) * (1.0 - c);
+}
+void main() {
+    int per = int(uP.x);
+    int id = gl_VertexID / 36, vi = gl_VertexID - id * 36;
+    int i = id / per, j = id - i * per;
+    float sd = uSeed + float(i) * 37.0;
+    // (codeHash floors what it is given: each number from whole steps apart)
+    float fj = float(j);
+    float h1 = codeHash(vec2(fj, sd)), h2 = codeHash(vec2(fj + 1000.0, sd)),
+          h3 = codeHash(vec2(fj + 2000.0, sd)), h4 = codeHash(vec2(fj + 3000.0, sd));
+    highp float time = uP.w;
+    float life = 1.5 + 1.3 * h2;
+    highp float cyc = time / life + h3;
+    float u = fract(cyc);                       // (its age, 0 born to 1 gone)
+    float gen = floor(cyc);                     // (each life its own place round the ring)
+    float g1 = codeHash(vec2(fj + 4000.0 + gen * 131.0, sd)), g2 = codeHash(vec2(fj + 5000.0 + gen * 131.0, sd));
+    highp float ang = g1 * 6.2831853;
+    int sector = int(floor(ang * 16.0 / 6.2831853)) & 15;
+    vec4 R = uRing[i];
+    if (((int(R.w) >> sector) & 1) == 0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vLight = vec3(0.0); return; }
+    vec2 e = vec2(-cos(ang), -sin(ang));        // (the ring's own angle: atan(z, x) + pi)
+    vec3 out1 = normalize(uAx[i] * e.x * R.y + uAz[i] * e.y * R.x);   // (out of the ellipse there, roughly)
+    vec3 tang = cross(vec3(0.0, 1.0, 0.0), out1);
+    // born on the leg's surface (the ring sits just inside it), up to 3.5 cm above where it ends, most near the end
+    highp vec3 p0 = uC[i] + (uAx[i] * e.x * R.x + uAz[i] * e.y * R.y) * 1.09 + vec3(0.0, 0.008 + 0.045 * g2 * g2, 0.0);   // (in the dissolve)
+    float fall = uP.z * (0.55 + 0.45 * h4);
+    highp vec3 c = p0 + out1 * (0.035 * u + 0.015 * h1 * u) + tang * (0.012 * (h4 - 0.5) * u)
+                   - vec3(0.0, fall * (0.15 * u + 0.85 * u * u), 0.0);
+    // three sizes (about 1 cm, the owner's "larger chunks"), shrinking as it goes
+    float size = (h1 < 0.5 ? 0.0075 : h1 < 0.85 ? 0.0105 : 0.014) * (1.0 - 0.55 * u);
+    vec3 ax = normalize(vec3(h2 - 0.5, h3 - 0.5, h4 - 0.5) + vec3(0.0, 0.0, 1e-3));
+    float an = h1 * 6.28 + u * (2.0 + 4.0 * h3);
+    int k = kCube[vi];
+    vec3 corner = vec3(float(k & 1), float((k >> 1) & 1), float((k >> 2) & 1)) - 0.5;
+    int f = vi / 6;
+    vec3 n = vec3(0.0);
+    n[f >> 1] = (f & 1) == 0 ? -1.0 : 1.0;
+    highp vec3 w = c + rot(corner, ax, an) * size;
+    vec3 nw = rot(n, ax, an);
+    vec3 toEye = normalize(uEye - c);
+    float face = 0.45 + 0.55 * max(dot(nw, toEye), 0.0);   // (its faces lit unevenly: a cube, not a square)
+    float bright = smoothstep(0.0, 0.06, u) * pow(1.0 - u, 1.3) * (0.65 + 0.35 * h4)
+                   * (0.8 + 0.2 * sin(time * (3.0 + 4.0 * h2) + h3 * 6.28));
+    vLight = vec3(face * bright);
+    gl_Position = uVP * vec4(w, 1.0);
+}
+)";
+static const char* kRainFS = R"(#version 300 es
+precision mediump float;
+uniform vec4 uCol;         // the glow, the strength
+uniform float uSolid;      // (PASSTHROUGH: the players kept solid: the glow covers the room as bright as it is)
+flat in vec3 vLight;
+out vec4 oColor;
+void main() {
+    vec3 c = uCol.rgb * vLight * (1.3 * uCol.a);   // (fainter, beside the dissolve)
+    oColor = vec4(c, uSolid > 0.5 ? clamp(2.0 * max(c.r, max(c.g, c.b)), 0.0, 1.0) : 0.0);
+}
+)";
+
+void Renderer::drawCodeRain(int n, const RainRing* rings, float fall, const float rgb[3], float strength, float t, float seed) {
+    n = std::min(n, 4);
+    if (gated() || strength <= 0.f || n <= 0 || fall <= 0.f) return;
+    if (!rainProg_ && !rainTried_) {
+        rainTried_ = true;
+        GLuint vs = compile(GL_VERTEX_SHADER, kRainVS), f = compile(GL_FRAGMENT_SHADER, kRainFS);
+        GLuint p = glCreateProgram();
+        glAttachShader(p, vs);
+        glAttachShader(p, f);
+        glLinkProgram(p);
+        if (vs) glDeleteShader(vs);   // (the program keeps them; the review's leak, 0.3.32)
+        if (f) glDeleteShader(f);
+        GLint ok = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char buf[2048];
+            glGetProgramInfoLog(p, sizeof buf, nullptr, buf);
+            LOGE("code rain: program link failed: %s", buf);
+            glDeleteProgram(p);
+            return;
+        }
+        rainProg_ = p;
+        rVP_ = glGetUniformLocation(p, "uVP"); rEye_ = glGetUniformLocation(p, "uEye"); rC_ = glGetUniformLocation(p, "uC");
+        rAx_ = glGetUniformLocation(p, "uAx"); rAz_ = glGetUniformLocation(p, "uAz"); rP_ = glGetUniformLocation(p, "uP");
+        rCol_ = glGetUniformLocation(p, "uCol"); rSolid_ = glGetUniformLocation(p, "uSolid");
+        rSeed_ = glGetUniformLocation(p, "uSeed"); rRing_ = glGetUniformLocation(p, "uRing");
+        glGenVertexArrays(1, &rainVao_);   // (no attributes: the vertices are made from their number)
+        LOGI("code rain: ready");
+    }
+    if (!rainProg_) return;
+    float c[12], x[12], z[12], r[16];
+    int k = 0;
+    for (int i = 0; i < n; ++i) {
+        const RainRing& g = rings[i];
+        if (g.rx <= 0.f || g.rz <= 0.f || !g.mask) continue;
+        c[k * 3] = g.top.x; c[k * 3 + 1] = g.top.y; c[k * 3 + 2] = g.top.z;
+        x[k * 3] = g.ax.x; x[k * 3 + 1] = g.ax.y; x[k * 3 + 2] = g.ax.z;
+        z[k * 3] = g.az.x; z[k * 3 + 1] = g.az.y; z[k * 3 + 2] = g.az.z;
+        r[k * 4] = g.rx; r[k * 4 + 1] = g.rz; r[k * 4 + 2] = 0.f; r[k * 4 + 3] = float(g.mask & 0xFFFFu);
+        ++k;
+    }
+    if (!k) return;
+    const bool solid = keeper_ && solidKeepers_;
+    glUseProgram(rainProg_);
+    glUniformMatrix4fv(rVP_, 1, GL_FALSE, viewProj_.m);
+    glUniform3f(rEye_, eye_.x, eye_.y, eye_.z);
+    glUniform3fv(rC_, k, c);
+    glUniform3fv(rAx_, k, x);
+    glUniform3fv(rAz_, k, z);
+    glUniform4fv(rRing_, k, r);
+    glUniform4f(rP_, float(kRainPer), 0.f, fall, t);
+    glUniform4f(rCol_, rgb[0], rgb[1], rgb[2], strength);
+    glUniform1f(rSolid_, solid ? 1.f : 0.f);
+    glUniform1f(rSeed_, seed);
+    glEnable(GL_BLEND);
+    if (solid) glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE); else blendAdditive();
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glBindVertexArray(rainVao_);
+    glEnable(GL_DEPTH_TEST);
+    glDrawArrays(GL_TRIANGLES, 0, 36 * kRainPer * k);
+    glBindVertexArray(0);
+    glDepthMask(GL_TRUE);
+    glUseProgram(prog_);
+    if (mainCur_ != 0) useMain(0);
 }

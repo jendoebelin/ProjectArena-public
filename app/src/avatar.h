@@ -78,9 +78,12 @@ inline int rawNationOf(const AvatarDesc& d) { return ((d.body >> 3) & 31) | ((d.
 inline int nationOf(const AvatarDesc& d) { const int n = rawNationOf(d); return n < kSideBase ? n : 0; }   // (a country)
 inline int sideColorOf(const AvatarDesc& d) { const int n = rawNationOf(d); return n >= kSideBase ? n - kSideBase + 1 : 0; }
 inline int gauntletOf(const AvatarDesc& d) { return d.gauntlet & 31; }
-// GAUNTLET: 0-2 the plate gauntlets (STRIKER, TITAN, PHANTOM), 3 the CONTROLLER (the lancer in a glove), 4-6 the
-// grapple gauntlets (GRAPPLER, ARC CLAW, REGALIA: plate gauntlets whose fingers open on the trigger)
-constexpr int kGauntletStyles = 7;
+// GAUNTLET: 0-2 the plate gauntlets (STRIKER, TITAN, PHANTOM), 3 the CONTROLLER (the lancer in a glove), 4-7 the
+// grapple gauntlets (GRAPPLER, ARC CLAW, REGALIA, CLASSIC: plate gauntlets whose fingers open on the trigger)
+constexpr int kGauntletStyles = 8;
+// the gauntlets a player can pick: CLASSIC (7) taken out (the owner, 2026-12-18: "I do not like our classic gauntlet"); its
+// code and models kept, but a 7 (a saved look, another game's) is STRIKER here, as in 0.3.31. 8 puts it back
+constexpr int kGauntletChoices = 7;
 inline bool plateGauntlet(int k) { return k != 3 && k >= 0 && k < kGauntletStyles; }
 inline bool grappleGauntlet(int k) { return k >= 4 && k < kGauntletStyles; }
 // THE CONTROLLER IN YOUR HAND: where the forearm ends in that glove, in hand h's own grip frame (main sets it once the
@@ -234,6 +237,12 @@ struct Rig {
     Mat4 skin[BONE_COUNT];         // bind -> world for the skinned parts
     float reachGap[2] = {0, 0};    // THE REACH: how far each forearm ends short of its gauntlet (m; the arm never stretches)
     Vec3 wrist[2];                 // THE WRIST BENDS: where each forearm is meant to end, in its gauntlet (fore.b, short by reachGap)
+    // THE WRIST JOINT: the point each forearm and its cuff turn about (wrist, unless the joint took over: RigTuning
+    // wristPivot), the forearm's line from it toward the elbow as a straight wrist holds it and the elbow's way from it
+    // as drawn (world, unit), how far the joint took over (0 .. 1), and the wrist's bend as drawn (degrees, between them)
+    Vec3 pivot[2], foreLine[2], foreTo[2];
+    float pivotWeight[2] = {0, 0};
+    float wristBend[2] = {0, 0};
     // THE REACH: the torso leans at the waist: below it the hips stay upright (pelvis: bone 0 there, bind -> world; the
     // shader blends it into skin[BONE_TORSO] over the waist, render.cpp); bent: it differs from the torso
     Mat4 pelvis;
@@ -318,6 +327,10 @@ struct RigState {
     // flipping to the other side (kept by solveRig itself: the drawn rig is the one that knows it)
     mutable float upperRoll[2] = {0, 0};
     mutable bool upperKnown[2] = {false, false};
+    // THE WRIST JOINT: how far each arm's joint has taken over (eased by stepRig's clock, RigTuning pivotRate: never a
+    // jump of the forearm's end), as of the last clock tick (Base) and this one (Now)
+    mutable float pivotBase[2] = {0, 0}, pivotNow[2] = {0, 0};
+    mutable double pivotBaseAt[2] = {-1.0, -1.0}, pivotNowAt[2] = {-1.0, -1.0};
     // AT REST (0.3.30): each hand as last seen tracked (its grip in the head's place and heading then), and when (the
     // caller's clock): a hand that has just lost tracking is held there a moment, then eased down to its side
     HandInput seen[2];
@@ -328,6 +341,17 @@ struct RigState {
     Vec3 foreDir[2] = {{0, 0, 1}, {0, 0, 1}};
     Vec3 foreEnd[2];
     bool foreKnown[2] = {false, false};
+    // THE WRIST JOINT: the cuff turns about foreEnd (Rig::pivot) carrying foreLine onto foreTurnTo (the elbow's way from
+    // the joint), both grip frame, no further than kWristMostDeg until the joint takes over (pivotWeight: then all the way)
+    Vec3 foreLine[2] = {{0, 0, 1}, {0, 0, 1}}, foreTurnTo[2] = {{0, 0, 1}, {0, 0, 1}};
+    float pivotWeight[2] = {0, 0};
+    // THE WRIST MEETS THE ARM (astrobleem's issue #36): each hand's drawn shift onto its forearm's end (grip frame, the
+    // left's own), its weight (eased off while that hand holds the ball), when last eased (st.time), and the elbow
+    Vec3 handShift[2];
+    float shiftSlack[2] = {0, 0};     // (the gap left showing, m)
+    float freeWeight[2] = {0, 0};     // (1: the hand is free of the ball)
+    double shiftAt = -1.0;
+    Vec3 foreElbow[2];
 };
 
 // Skeleton and arm-attachment values the rig uses, adjustable live in developer mode (MENU > SETTINGS > TUNING; the
@@ -363,6 +387,17 @@ struct RigTuning {
     bool insideOut = true;                      // INSIDE OUT: the arms' bones turned so they can't flip (avatar.cpp)
     bool foreStraight = false;                  // ... the forearm's front from a straightened wrist (tried: its twist flipped more)
     bool upperTwist = true;                     // UPPER ARM TWIST: the upper arm's roll spread along it from the shoulder
+    // THE WRIST JOINT (the owner's MOTION LOG, 2026-12-15, forearms crossed at the chest: "big gaps in the wrists"): a
+    // plate gauntlet's forearm turns about the wrist's joint (the cuff's, kCuffPivot as cuffPose places it), not about
+    // its own end deep in the cuff, once the straight wrist's elbow leaves the wrist bent more than pivotFrom degrees,
+    // fully from pivotAt (below pivotFrom every arm is drawn as before), an arm reaching out excepted (its elbow straight
+    // and its reach kept, as FULL REACH draws them: pivotReach). Off: the forearm's end fixed in the gauntlet
+    bool wristPivot = true;
+    float pivotFrom = 55.f, pivotAt = 85.f;
+    float pivotReach[2] = {0.85f, 0.93f};       // ... none for a hand this far out (from - to, the arm's length's share)
+    float pivotFront[2] = {0.02f, 0.12f};       // ... only for a hand in front of its shoulder (m, from - to; behind it
+                                                // the arm's own rules hold: THE ARMS HANG, ELBOWS OUT BEHIND, NO WINGS)
+    float pivotRate = 5.f;                      // ... taken over or given back no faster than this (a share a second)
     float reach = 0.09f;                       // the shoulder follows a hand out of reach by up to this (m; 7 cm
                                                 // until the cuff moved under the fist, 2026-11-16, its wrist 4.5 cm lower)
     float reachStart = 1.0f;                    // ... once the hand is beyond this share of the arm's length (0.97 until
@@ -446,12 +481,34 @@ PlayerInput restingHands(const PlayerInput& in, const RigState* st = nullptr, do
 // cuff looks there as it always has
 constexpr Vec3 kStraightWrist{0.f, -0.047f, 1.f};
 constexpr float kWristMostDeg = 90.f;
-Quat cuffTurn(const Vec3& straight, const Vec3& fore);
+Quat cuffTurn(const Vec3& straight, const Vec3& fore, float mostDeg = kWristMostDeg);   // (mostDeg: THE WRIST JOINT's 180)
 // each arm as its body is drawn (r: solveRig's for `in`), noted in st for that hand's cuff (main.cpp drawAvatarBody)
 void noteArms(RigState& st, const Rig& r, const PlayerInput& in);
 // hand h's cuff turned with its forearm, about where the forearm is meant to end, as st last noted them: in the frame
 // the gauntlet is drawn in (the hand's grip frame, the left's mirrored across its x); none when that arm wasn't noted
 Pose cuffBend(const RigState& st, int h);
+// THE WRIST MEETS THE ARM (astrobleem's issue #36, drawing only): the arm never stretches, so a hand that outruns the
+// body (a throw's release and full extension: the torso and shoulders are rate-limited, stepRig) left its forearm ending
+// short of the gauntlet (Rig::reachGap, up to 13 cm at the bot's release), and the plate cuff turned its own line about
+// 30 degrees off the forearm (THE WRIST BENDS turned kStraightWrist onto the forearm, but the cuff's mesh runs along
+// its two rims' centres, cuffPose's 29 degree pitch away from that).
+// Drawing only, for every avatar drawn with its body (tracked players, bare hands and bots), never your own hands (they
+// stay where your hands are): the grip, the ball and the hit boxes are untouched.
+// handShift: how far hand h's gauntlet is drawn moved onto its forearm's end (the gauntlet's frame, as cuffBend's): the
+// whole gap, at most kHandShiftMost, except while that hand holds the ball (the ball stays in the fist); the gap left
+// showing closes or opens no faster than kHandShiftSpeed, so the gauntlet never jumps.
+// handPose: that shift, and the hand turned about the forearm's end toward the forearm when it bends further than
+// kWristBendMost from it (a throw's follow-through left the hand cocked 65-85 degrees off the forearm), eased in over
+// kHandFreeEase once the ball has left that hand: the gauntlet's pose in its drawn frame (gm * handPose).
+// cuffBendFor: the cuff, in handPose's frame (moved: handPose applied), turned with the forearm as THE WRIST BENDS turns
+// it (kStraightWrist, the line every cuff was built and fitted along, onto the forearm, about its end), for every
+// gauntlet; style: handPose's. At most kWristMostDeg. (Turning a plate cuff's rim-to-rim line onto the elbow instead,
+// 3c78773, tilted it ~20 degrees off its fit: ARM GAP, the owner, 2026-12-14 night.)
+constexpr float kHandShiftMost = 0.20f, kHandShiftSpeed = 2.0f, kHandFreeEase = 0.08f, kWristBendMost = 45.f;
+Vec3 handShift(const RigState& st, int h);
+Pose handPose(const RigState& st, int h, int style);
+Vec3 cuffRingAxis(int style);   // a plate cuff's line, wrist rim to elbow rim (grip space, before cuffPose)
+Pose cuffBendFor(const RigState& st, int h, int style, bool moved);
 // Cosmetic pose on a freshly solved bot rig only. sideMetres is the sideways step from its court mark,
 // positive to the bot's right. No clock: repeated draws of a pose (eyes, passes, replays) agree.
 void poseBotHips(Rig& r, const PlayerInput& in, int slot, float sideMetres);

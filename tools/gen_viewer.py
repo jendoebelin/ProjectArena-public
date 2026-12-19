@@ -59,7 +59,8 @@ ARENA = [
      'no rings on the back walls or in the floor; the only rings are the strike zones).',
      'make_arena.py: halo_line / hex_card / neon'),
     ('A05', 'floor_reflect', 'Floor reflection', 'The court mirrored below the floor; seen through the glossy floor it '
-     'makes the reflections.', 'tools/build_open_assets.py: mirrored()'),
+     'makes the reflections. From 0.3.29 the classic arena with its own end colours is reflected from a baked cube '
+     '(arena_reflection.cube) instead, and these mirrors stay for the other courts and colours.', 'tools/build_open_assets.py: mirrored()'),
     ('A06', 'environment', 'Stadium', 'Dais rim, the slat light galleries, tiered stands with the crowd, the halo ring of '
      'soft light over the court, the screen pod and the sky dome.', 'make_arena.py: build_environment'),
     ('A07', 'env_fx', 'Crowd lights', 'Twinkling phone and light-stick glows in the crowd (texture T07, scrolled by the '
@@ -247,10 +248,12 @@ DESC = {
                    'Long circuit shorts with glowing lines down the legs and on the waistband.',
                    'Bike shorts with side panels in the trim colour.',
                    'Opaque long shorts that cover the thighs.',
-                   'A tennis skirt over undershorts; it swings as you move (the viewer shows it at rest).',
+                   'A tennis skirt over undershorts; it swings as you move (the viewer shows it at rest). Rebuilt far lighter in '
+                   '0.3.29 (a community contribution), the same look.',
                    'A kilt over undershorts; it swings as you move (the viewer shows it at rest).',
-                   'Leather strips over undershorts that sway as you move, worn with any suit (0.3.28; a community '
-                   'contribution). With a COUNTRY, in the flag\'s main colour.'],
+                   'The HOPLITE PTERUGES: leather strips over undershorts that sway as you move, worn with any suit (0.3.28; '
+                   'a community contribution; called the HOPLITE SKIRT until 0.3.31). With a COUNTRY, in the flag\'s main '
+                   'colour.'],
     'GAUNTLET': ['Gothic plate: pointed finger scales, knuckle gadlings, a fluted back plate, a pointed bell cuff.',
                  'Heavy plate: thick scales, a spiked knuckle ridge, a riveted back plate, a wide bell cuff.',
                  'Light plate over a dark glove with glowing inlays and a slim cuff.',
@@ -259,7 +262,10 @@ DESC = {
                  'and a plasma tether runs to the ball.',
                  'Slim plate with glowing joint nodes and lines; in the game its fingers open on the trigger.',
                  'Gold plates with black filigree and a faceted jewel in the glow colour; in the game its fingers open on '
-                 'the trigger.'],
+                 'the trigger.',
+                 'Smooth shells over every finger, a raised knuckle ridge with a glow stripe, three overlapping lames '
+                 'with glow bands over the back of the hand, a close cuff with a glowing collar and three ray nozzles '
+                 'sunk in the front of the fist; in the game its fingers open on the trigger (0.3.32).'],
     'BUILD': ['Slimmer shoulders and arms.', 'The base proportions.', 'Broader shoulders and chest, thicker arms.',
               'Slightly broader, stronger arms.',
               'STRONG (0.3.27): a body of its own, every outfit shaped to it by a grid of movements baked from the '
@@ -448,7 +454,7 @@ WAVES = [
     # (FACE 5 and 6, FACIAL HAIR, the QIPAO and the POODLE SKIRT, BUILD 4 and 5, four hairstyles)
     ({'BODY TYPE': 2, 'FACE': 6, 'SUIT': 21, 'LOWER BODY': 7, 'GAUNTLET': 7, 'BUILD': 6, 'PATTERN': 8, 'HAIR': 15,
       'HEADGEAR': 11, 'FACE SHIELD': 8, 'MASK': 7, 'FACIAL HAIR': 5}, '0.3.27'),
-    (None, '0.3.28'),   # (the rest: SCARAB, SENTINEL, the HOPLITE CUIRASS, CLOAK, HELM and SKIRT)
+    (None, '0.3.28'),   # (the rest: SCARAB, SENTINEL, the HOPLITE CUIRASS, CLOAK, HELM and PTERUGES; 0.3.29-0.3.31 added no parts)
 ]
 
 

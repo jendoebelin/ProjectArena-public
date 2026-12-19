@@ -37,6 +37,28 @@ Run it on a server without copying anything, at the lowest priority:
 
     ssh USER@SERVER "nice -n 19 python3 -I - --relay /path/to/projectarena_relay.py --udp" < tools/relay_load_test.py
 
+## Usage watch (2026-12-16)
+
+The relay keeps its own daily figures, so a rush of players is seen before the table above runs out. Per UTC day:
+the peak players online, in rooms (hosting or playing) and in the lobby (spectating every arena: the costly place),
+how many different players joined, and the bytes it sent. They are kept in `usage.json` beside `--stats` (60 days;
+counts only: today's names as salted hashes, dropped at midnight), and each day ends with a journal line:
+
+    usage 2026-12-16: peak 7 online (5 in rooms, 2 in the lobby), 19 players, 1.2 GB out; month so far 14 GB, pace 410.0 GB of 10 TB
+
+The pace is the month's bytes so far / the days elapsed * the month's days, against Oracle's free 10 TB. The levels
+(constants `USAGE_WATCH` and `USAGE_ACT` at the top of the usage watch in the relay, easy to change):
+- **WATCH**: 3 days in a row with 50+ online, or 25+ in the lobby, or a pace of 6+ TB.
+- **ACT**: 2 days in a row with 100+ online, or 40+ in the lobby, or a pace of 8.5+ TB; or 180+ online on any day (at
+  once, the same evening: near `--max-clients` 200).
+
+With `--server-alerts FILE` (a file holding a Discord webhook's address, as `--match-alerts`; on the official server
+the owner's private #server-alerts, written by `python -I tools/deploy_relay.py server-alerts`) the relay posts one
+message when the level changes (WATCH, ACT, down again, back to normal), never daily: the level, the measure, the
+last days' figures and the first steps from docs/CONTINGENCY.md, "A rush of players". Counts only: never a player's
+name or an address. Without the file the figures are only logged. To read them: `journalctl -u projectarena-relay |
+grep "usage "`.
+
 ## Quick start
 
     python3 server/projectarena_relay.py --port 47780 --stats player_stats.db

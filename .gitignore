@@ -31,6 +31,9 @@ tools/UassetDump/obj/
 # player statistics tables and their salts (server/projectarena_relay.py --stats): private, never in git
 *.db
 *.db.salt
+# the usage watch's record beside them (2026-12-16; the relay's self-tests make one in server/)
+usage.json
+usage.json.new
 /discord.local.cfg
 /sounds.local.cfg
 /meta.local.cfg

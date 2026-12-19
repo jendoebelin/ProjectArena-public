@@ -482,6 +482,8 @@ void Game::spawnBall(int p) {
 }
 
 float Game::strikeScale(int n) const {
+    // (BALL GROWTH: CLASSIC, 0.3.32: the reference's, its volume a quarter more a strike; within the cap all the same)
+    if (tun.ballGrowthNow() == 4) return std::min(tun.maxBallScaleNow(), std::cbrt(1.f + tun.scaleIncreasePerStrike * (float)std::max(0, n)));
     int early = std::min(n, tun.fullScaleSteps), late = std::max(0, n - tun.fullScaleSteps);
     const float full = std::min(tun.maxBallScaleNow(), 1.f + tun.scaleIncreasePerStrike * early + tun.lateScaleIncreasePerStrike * late);
     return 1.f + (full - 1.f) * tun.growthShare();   // (BALL GROWTH: that share of the regulation growth)
@@ -1107,6 +1109,19 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
     const float h = dt / sub;
     for (int i = 0; i < sub; ++i) {
         advanceFlight(b, tun, h);   // (BANK ASSIST's turn, then the Magnus curve from spin)
+        // (the seeking kept for later, off in every match: homingSeeks. A return turns toward its owner's head,
+        // homingTurnRate degrees a second at most, its speed kept, all the while it is returning; not a fouled or short
+        // ball's way home. HOMING itself, from 2026-12-19: aimed at the head as it starts, then straight: returnAim)
+        if (b.state == BallState::Returning && !b.homing && !b.fouled && tun.returnsSeekNow() && b.instigator == p) {
+            const Vec3 to = homingTarget(p) - b.pos;   // (the owner's head; predictBall's copy: where the reader's head will be)
+            const float sp = length(b.vel), d = length(to);
+            if (sp > 1e-4f && d > 1e-3f) {
+                const Vec3 v = b.vel / sp, w = to / d;
+                const float ang = std::acos(clampf(dot(v, w), -1.f, 1.f)), turn = std::min(ang, deg2rad(tun.homingTurnRate) * h);
+                const Vec3 axis = cross(v, w);
+                if (turn > 1e-6f && length2(axis) > 1e-12f) b.vel = normalize(Quat::axisAngle(normalize(axis), turn).rotate(v)) * sp;
+            }
+        }
         Vec3 from = b.pos, to = b.pos + b.vel * h;
         // recharge once the owner's throw crosses the owner's foul line
         if (b.rechargePending && b.instigator == p && dot(to, facing(p)) > -foulLine()) {
@@ -1244,9 +1259,9 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
                         b.scored = false;
                         b.fouled = b.homing = false;
                         b.pos = hp + hn * 0.01f;
-                        b.vel = normalize(chestPoint(p) - b.pos) * tun.returnSpeed;
-                        b.speedLimit = tun.returnSpeed;
-                        b.spin *= 0.3f;
+                        b.vel = normalize(returnAim(p) - b.pos) * returnSpeedOf(p);   // (STRIKES: RETURNS ONLY, 0.3.32; HOMING: at the head)
+                        b.speedLimit = returnSpeedOf(p);
+                        b.spin = tun.returnsHomingNow() ? Vec3{} : b.spin * 0.3f;   // (HOMING: no spin, straight at the head as aimed; the owner 2026-12-19: "the ball doesn't seem to be aiming for me at all". An older game's: its curve, as it plays)
                         b.bounces = 0;
                         b.timer = 0;
                         return;
@@ -1298,14 +1313,15 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
                     if (!returning) {
                         // opponent's back wall: start the slow return toward the owner's end (not homing on the owner)
                         emit(EventType::Returned, p, -1, hp, 0.f);
-                        // initial trajectory toward where the owner is now; it does not keep seeking afterwards
-                        Vec3 aim = chestPoint(p);
+                        // initial trajectory toward where the owner is now; it does not keep seeking afterwards (RETURNS: HOMING,
+                        // 0.3.32: toward their head, the owner 2026-12-19: then straight as ever)
+                        Vec3 aim = returnAim(p);   // (HOMING: the head, then straight; STRAIGHT: the chest)
                         b.state = BallState::Returning;
                         b.instigator = p;
                         b.rechargePending = false;
-                        b.vel = normalize(aim - hp) * tun.returnSpeed;
-                        b.speedLimit = tun.returnSpeed;
-                        b.spin *= 0.3f;
+                        b.vel = normalize(aim - hp) * returnSpeedOf(p);   // (STRIKES: RETURNS ONLY, 0.3.32)
+                        b.speedLimit = returnSpeedOf(p);
+                        b.spin = tun.returnsHomingNow() ? Vec3{} : b.spin * 0.3f;   // (HOMING: no spin, straight at the head as aimed; the owner 2026-12-19: "the ball doesn't seem to be aiming for me at all". An older game's: its curve, as it plays)
                         b.bounces = 0;
                         b.timer = 0;
                         b.pos = hp + hn * 0.01f;
@@ -1721,6 +1737,7 @@ void Game::stepPlayer(int p, float dt) {
 // ---- the practice bot (owner, 2026-10-26): a person's body and limits, its skill set by its level. Throws
 // raised 2026-10-27 from the owner's recorded matches (their median throw 14.5 m/s, at the game's top speed): ROOKIE
 // about 9 m/s, PRO 12, UNBEATABLE 14 (the most a throw gives)
+static const float OWN_READ_K = 0.5f;
 static const BotSkill kBotSkills[kBotLevels] = {
     //  name         react  defend reads  misread hand body  accel throw  aim    hold         catch plan   strikes slap  hunts  shaped
     {"ROOKIE",      0.45f, 0.30f, false, 0.30f, 2.5f, 1.0f, 4.f,  4.2f, 0.60f, 2.0f, 4.0f, 0.2f, false, false, 0.00f, false, 0.70f},
@@ -1796,6 +1813,35 @@ Quat Game::botFacingAt(int p, float turn) const {
     const float a = p < 2 && !octagon() ? deg2rad(p == 0 ? -90.f : 90.f) : std::atan2(-facing(p).x, -facing(p).z);
     return Quat::axisAngle(kUp, a + turn);
 }
+// A catching hand's turn (the owner, 2026-12-19: catching its own return at its head, its arm "a chicken wing thing"):
+// the rig draws the elbow where the back of the hand points. Low, the hand as at rest (as every catch was); from the
+// chest up, the forearm raised, the palm toward the ball coming, the back of the hand toward the body, so the elbow
+// hangs down behind the hand, as a person catches a ball at their face. Between, blended. Its catch zone (catcherOffset)
+// goes with it: botBlockGrip and botHomingCatch place the hand from this turn
+Quat Game::botCatchQ(int p, int h, const Vec3& at, const Vec3& ballVel) const {
+    const Quat face = botFacing(p);
+    const Quat rest = face * Quat::axisAngle({1, 0, 0}, deg2rad(-20));
+    const float sd = h == 1 ? 1.f : -1.f;
+    const float y0 = botShoulder(p, h).y;
+    const float e = clampf((at.y - (y0 - 0.25f)) / 0.25f, 0.f, 1.f);   // (0 a chest's height and below, 1 at the shoulder)
+    if (e <= 0.f) return rest;
+    const Vec3 fwd = face.rotate({0, 0, -1}), up{0, 1, 0};
+    const Vec3 line = normalize(up * 0.85f + fwd * 0.35f + face.rotate({sd * 0.15f, 0, 0}));   // (the forearm: up, a little out)
+    Vec3 palm = length2(ballVel) > 1e-6f ? normalize(ballVel) * -1.f : fwd;   // (toward the ball)
+    palm = palm - line * dot(palm, line);
+    if (length2(palm) < 0.01f) palm = fwd - line * dot(fwd, line);   // (a ball down the forearm's line: the palm forward)
+    palm = normalize(palm);
+    const Vec3 lineL = normalize(Vec3{0, 0.047f, -1.f}), palmL{-sd, 0, 0};   // (the hand's own: as the bots' wrists have it)
+    Quat t = fromTo(lineL, line);
+    Vec3 have = t.rotate(palmL);
+    have = have - line * dot(have, line);
+    if (length2(have) > 1e-8f) {
+        have = normalize(have);
+        t = Quat::axisAngle(line, std::atan2(dot(cross(have, palm), line), dot(have, palm))) * t;
+    }
+    return nlerp(rest, t, e);
+}
+
 Vec3 Game::botShoulder(int p, int h) const {
     const Pose& hd = pl[p].in.head;   // (the bot's head stays level, facing the court)
     const Vec3 o = tun.botShoulder;
@@ -2081,16 +2127,17 @@ bool Game::tryBlock(Ball& b, int ball, int q, int hh, int pass, const Vec3& from
     Vec3 n;
     if (pass == 0 && hitsShield(q, hh, from, to, r, n)) {
         Vec3 vs = recentHandVel(q, hh, shieldLocal(hh).p, now);
+        const float into = std::fabs(dot(b.vel - vs, n));   // (the ball's speed into the shield: the event's value, BUZZ: CLASSIC's)
         deflectMoving(b, n, vs, q, tun.advanced ? tun.shieldAimAssistAdvancedDeg : tun.shieldAimAssistBasicDeg, from);
         if (tun.maidenNow()) {   // SHIELDS: ALWAYS ON (MAIDEN): a block, and the shield stays
-            emit(EventType::ShieldBlock, q, hh, from, 0, ball);
+            emit(EventType::ShieldBlock, q, hh, from, into, ball);
             return true;
         }
         if (!(np == 4 && tun.teamMode == TEAMS_3V1 && q == tun.theOne)) {   // (THE ONE's shield never breaks)
             pl[q].ball.charged = false;        // "Shield breaks on hit": the held ball loses its charge
             pl[q].hands[hh].shieldUp = false;
         }
-        emit(EventType::ShieldBlock, q, hh, from, 0, ball);
+        emit(EventType::ShieldBlock, q, hh, from, into, ball);
         emit(EventType::ShieldBreak, q, hh, from);
         return true;
     }
@@ -2151,10 +2198,13 @@ void Game::recordHand(int p, int h) {
     hs.histN = std::min(64, hs.histN + 1);
 }
 
-void Game::predictBall(int owner, int reader, float horizon, float dt, std::vector<BallPathPt>& out) const {
+void Game::predictBall(int owner, int reader, float horizon, float dt, std::vector<BallPathPt>& out, const Vec3* chest) const {
     out.clear();
     Game g = *this;
     PlayerState& r = g.pl[reader];
+    // (RETURNS: HOMING, 0.3.32: its return homes on the reader's chest where it will be, not where the copy moves them)
+    g.homeFor = reader;
+    g.homeChest = chest ? *chest : homingPoint(reader);
     // the reader out of the way: no hit, no block (BANK ASSIST, BOUNCES: a ball that may still be turned toward them at
     // a bounce is read with the reader where they are, so the turn is in the read, and passes through them; PR #26)
     const bool keepReader = g.pl[owner].ball.bankAimPending && tun.bankAssistNow() > 0;
@@ -2206,7 +2256,7 @@ Pose Game::botBlockGrip(int p, int h, int plan, const BallPathPt& x) const {
         if (h == 0) ko.x = -ko.x;
         return {gq, x.pos - gq.rotate(ko)};
     }
-    const Quat gq = botFacing(p) * Quat::axisAngle({1, 0, 0}, deg2rad(-20));   // a catch: the hand as at rest
+    const Quat gq = botCatchQ(p, h, x.pos, x.ball.vel);   // a catch: as at rest low; raised, palm to the ball, up high
     return {gq, x.pos - gq.rotate(tun.catcherOffset)};
 }
 
@@ -2282,6 +2332,20 @@ bool Game::botReachable(int p, int h, const Pose& grip, float by) const {
 }
 
 void Game::botWatch(int p, int k, const BotSkill& sk) {
+    // (its own return, every level: it watches it all the way home, as anyone watches their own ball come back, the
+    // owner 2026-12-19 ("I would like rookie and amateur to have lower numbers"): its real flight read (off the floor
+    // too, since WALL GRIP), and half its misread. Hands, reach and reaction stay its level's)
+    if (k == 1 && pl[p].ball.state == BallState::Returning && pl[p].ball.instigator == p && !pl[p].ball.homing &&
+        (!sk.readsFlight || sk.readError > 0.f)) {
+        BotSkill own = sk;
+        own.readsFlight = true;
+        own.readError *= OWN_READ_K;
+        if (own.readError != sk.readError || own.readsFlight != sk.readsFlight) { botWatchAs(p, k, own); return; }
+    }
+    botWatchAs(p, k, sk);
+}
+
+void Game::botWatchAs(int p, int k, const BotSkill& sk) {
     PlayerState& s = pl[p];
     PlayerState::BotRead& r = s.botRead[k];
     const int owner = k == 0 ? botThreat(p) : p;
@@ -2300,7 +2364,11 @@ void Game::botWatch(int p, int k, const BotSkill& sk) {
         for (int h = 0; h < 2; ++h) { r.rel[h] = s.botHand[h] - s.in.head.p; r.relQ[h] = s.botPhysQ[h]; }
         r.act = rnd() < sk.defend;
         // (its own ball coming back, or sent back at it: its own to catch, whoever touched it last, 0.3.19's rule)
-        r.catchIt = (mode == 2 || (k == 1 && twoPlayerRoom())) && rnd() < sk.catchChance;   // (four players: as they were)
+        // (its own ball, every level, every time: it goes for the catch, the owner 2026-12-19: "everyone catches their own
+        // ball if they can, it should be natural not random". Whether it makes it is its reach, hand speed, reaction and
+        // read; no roll of its level's catchChance any more. Four players: as they were, their own ball only)
+        r.catchIt = mode == 2 || (k == 1 && twoPlayerRoom());
+        if (mode == 2 || (k == 1 && twoPlayerRoom())) (void)rnd();   // (the old roll's draw kept: every later choice of the bot's as it was)
         const Vec3 e{rnd() - 0.5f, rnd() - 0.5f, rnd() - 0.5f};
         r.err = normalize(e) * (sk.readError * rnd());
     }
@@ -2367,7 +2435,9 @@ void Game::botWatch(int p, int k, const BotSkill& sk) {
         return;
     }
     if (sk.readsFlight) {
-        predictBall(owner, p, 2.5f, lastDt, r.path);
+        // (RETURNS: HOMING: its own return homes on its chest as it will stand, where it settles to watch)
+        const Vec3 chest = homingPoint(p) + (r.body - s.botBody);   // (its head: the homing point, 2026-12-17)
+        predictBall(owner, p, 2.5f, lastDt, r.path, &chest);
         r.full = r.path.back().t >= now + 2.5f - 2.f * lastDt;
     } else {
         r.path.clear();
@@ -2376,7 +2446,90 @@ void Game::botWatch(int p, int k, const BotSkill& sk) {
     for (BallPathPt& x : r.path) x.pos += r.err;
     r.tried.clear();
     r.readT = now;
+    // (RETURNS: HOMING, 0.3.32: its own return homes on its chest as it is, a breath or a lean off the read, so the
+    // read is taken again as it comes in; its hand is already there, so a catch planned stays planned if the new read
+    // finds no catch in time, as a person's hand already up for a ball stays up. It meets the ball within its catch's
+    // reach all the same)
+    const bool keepCatch = k == 1 && owner == p && tun.returnsSeekNow() && B.state == BallState::Returning &&   // (aimed: a fresh read may dodge)
+                           r.plan == BOT_CATCH && r.hand >= 0;
+    const int wasHand = r.hand, wasTuck = r.tuck;
+    const Vec3 wasGrip = r.grip, wasBody = r.body;
+    const Quat wasGripQ = r.gripQ;
+    const float wasTurn = r.turn;
     botPlan(p, k, sk);
+    if (keepCatch && r.plan != BOT_CATCH) {
+        r.plan = BOT_CATCH; r.hand = wasHand; r.grip = wasGrip; r.gripQ = wasGripQ;
+        r.body = wasBody; r.tuck = wasTuck; r.turn = wasTurn;
+    }
+}
+
+// RETURNS: HOMING (0.3.32): its own return homes on its chest as it is, so in its last moments it comes wherever the
+// bot's body has gone (stepped out of an attack's way, leaning into a block): a bot that means to catch it keeps its
+// hand on the ball's way in, as a person's hand follows a ball coming at their chest, at its level's hand speed. Where
+// the ball will come within half a metre of its chest, played out as the game turns it (homingTurnRate, its speed
+// kept); the catching hand the one it planned, or the other if an attack's block has that one. A homing return always
+// meets it square in front of its chest, an attack's way in: its hand waits where it would be (at rest, or in its guard)
+// until it is time to go (held out there the whole way it knocked attacks into its own floor, and out of its guard it let
+// them through: 3 times the strikes on CHAMPION). A dodge can't clear a ball that follows it, so this is its answer.
+// Also in its tryouts' copies, so a plan for an attack is tried with its catch as it will be. STRAIGHT, as ever
+void Game::botHomingCatch(int p, const BotSkill& sk) {
+    PlayerState& s = pl[p];
+    PlayerState::BotRead& r = s.botRead[1];
+    const Ball& B = s.ball;
+    r.homingWait = false;
+    if (!tun.returnsHomingNow() || r.mode != 2 || r.owner != p || !r.catchIt || now - r.noticeT < sk.reaction) return;
+    if (B.state != BallState::Returning || B.instigator != p || B.homing || B.fouled || B.scored) return;
+    const Vec3 chest = homingTarget(p);   // (where stepBall homes it: the head since 2026-12-17; the 0.3.32 review)
+    const float meet = 0.5f;   // (beyond its body's reach: the torso and the ball, with a little to spare)
+    Vec3 x = B.pos, v = B.vel;
+    const float sp = length(v);
+    if (sp < 1e-3f || length(x - chest) <= meet) return;
+    // (played out, 1/240 s at a time, as stepBall turns it; a second at most)
+    const float h = 1.f / 240.f;
+    float tm = -1.f;
+    for (int i = 0; i < 240; ++i) {
+        const Vec3 to = chest - x;
+        const float d = length(to);
+        if (d <= meet) { tm = i * h; break; }
+        if (tun.returnsSeekNow()) {   // (the seeking, kept off: it turns; aimed (2026-12-19): straight on, as it flies)
+            const Vec3 u = v / sp, w = to / d;
+            const float ang = std::acos(clampf(dot(u, w), -1.f, 1.f)), turn = std::min(ang, deg2rad(tun.homingTurnRate) * h);
+            const Vec3 axis = cross(u, w);
+            if (turn > 1e-6f && length2(axis) > 1e-12f) v = normalize(Quat::axisAngle(normalize(axis), turn).rotate(u)) * sp;
+        }
+        x += v * h;
+    }
+    // (aimed, it flies straight: a line that never comes within reach is botPlan's to answer, a dodge or a block; only a
+    // seeking ball, which follows it, is always caught here. The 0.3.32 review, 2026-12-19: it stood still, hand down)
+    if (tm < 0 && !tun.returnsSeekNow()) return;
+    // the hand: the one planned; else (an attack's block took it, or no catch was found in time) a free one
+    const PlayerState::BotRead& o = s.botRead[0];
+    auto blocking = [&](int hh) { return (o.plan == BOT_SHIELD || o.plan == BOT_KNUCKLE) && o.hand == hh; };
+    auto gripAt = [&](int hh) {
+        const Quat gq = botCatchQ(p, hh, x, v);   // (a catch: as at rest low; raised, palm to the ball, at its head)
+        Pose g{gq, x - gq.rotate(tun.catcherOffset)};
+        const Vec3 d = botWrist(hh, g) - botShoulder(p, hh);
+        const float l = length(d), over = l - (tun.botArm - 0.03f);
+        if (over > 0.f) g.p -= d * (over / l);   // (as near as its arm reaches)
+        return g;
+    };
+    int hand = r.plan == BOT_CATCH && r.hand >= 0 && !blocking(r.hand) ? r.hand : -1;
+    if (hand < 0) {
+        float best = 1e9f;
+        for (int hh = 0; hh < 2; ++hh) {
+            if (blocking(hh)) continue;
+            const float d = tm >= 0 ? length(gripAt(hh).p - s.botHand[hh]) : (float)hh;
+            if (d < best) { best = d; hand = hh; }
+        }
+    }
+    if (hand < 0) return;
+    const Pose g = gripAt(hand);
+    if (r.plan != BOT_CATCH) { r.body = s.botBody; r.turn = 0; r.tuck = -1; }
+    r.plan = BOT_CATCH; r.hand = hand; r.grip = g.p; r.gripQ = g.q;
+    // (time to go: its hand there a moment early, to settle, as botReachable has it; until then where it would be, in
+    // its guard if an attack comes)
+    const float go = moveTime(length(g.p - s.botHand[hand]), sk.handSpeed, tun.botHandAccel) + 0.12f;
+    r.homingWait = tm < 0 || tm > go;
 }
 
 int Game::botThreat(int p) const {
@@ -2559,6 +2712,19 @@ void Game::botPlan(int p, int k, const BotSkill& sk) {
     const int busy = other.plan == BOT_SHIELD || other.plan == BOT_KNUCKLE ||
                      (other.plan == BOT_CATCH && (k != 0 || !twoPlayerRoom())) ? other.hand : -1;   // (four players: as they were)
     bool fixedStill[2] = {false, false};   // (each hand's pick: its tryout worked only as it stands)
+    // (RETURNS: HOMING, 0.3.32: its own return homes on its chest, so it comes in square at the body, and the last of
+    // its way before it touches is just beyond the arm's reach: a catch there takes the ball off the hand's side, the
+    // catcher as near the ball's way as the arm reaches, within half its catch's reach of it, as a person's hand meets
+    // a ball coming at their chest. STRAIGHT, and every other plan: on the ball's way, as ever)
+    const bool homes = tun.returnsHomingNow() && k == 1 && owner == p;
+    auto gripFor = [&](int h, int plan, const BallPathPt& x) {
+        Pose g = botBlockGrip(p, h, plan, x);
+        if (plan != BOT_CATCH || !homes || x.ball.state != BallState::Returning) return g;
+        const Vec3 d = botWrist(h, g) - botShoulder(p, h);
+        const float l = length(d), over = l - (tun.botArm - 0.03f);
+        if (over > 0.f && over < 0.5f * catchReach(p)) g.p -= d * (over / l);
+        return g;
+    };
     // the point of the path where hand h meets the ball best (in reach, in time, before `until`): nearest its shoulder
     // (tried out: it must take the ball and not send it back into it, nor into its own foul zone unless `need` allows)
     auto pick = [&](int h, int plan, float until, float& dist, int need) {
@@ -2568,7 +2734,7 @@ void Game::botPlan(int p, int k, const BotSkill& sk) {
         for (size_t i = 0; i < r.path.size(); ++i) {
             const BallPathPt& x = r.path[i];
             if (x.t <= now || x.t > until) continue;
-            const Pose g = botBlockGrip(p, h, plan, x);
+            const Pose g = gripFor(h, plan, x);
             if (botReachable(p, h, g, x.t)) ok.push_back({length(botWrist(h, g) - botShoulder(p, h)), (int)i});
         }
         std::sort(ok.begin(), ok.end());
@@ -2591,7 +2757,7 @@ void Game::botPlan(int p, int k, const BotSkill& sk) {
         return -1;
     };
     auto take = [&](int h, int plan, int i) {
-        const Pose g = botBlockGrip(p, h, plan, r.path[i]);
+        const Pose g = gripFor(h, plan, r.path[i]);
         r.plan = plan; r.hand = h; r.grip = g.p; r.gripQ = g.q;
         // (PIVOT AND REACH: turned and leaning into it, as its tryout had it; a block that only works as it stands held
         // still for it, still turned; a catch as it was)
@@ -3127,10 +3293,11 @@ void Game::stepBot(int p, float dt) {
         botWatch(p, 0, sk);
         botWatch(p, 1, sk);
     }
+    if (!(s.coach.on && !s.coach.watch)) botHomingCatch(p, sk);   // (RETURNS: HOMING; in a tryout too)
     const PlayerState::BotRead* reads[2] = {&s.botRead[0], &s.botRead[1]};
     auto handBusy = [&](int h) {
         for (const PlayerState::BotRead* r : reads)
-            if (r->hand == h && (r->plan == BOT_SHIELD || r->plan == BOT_KNUCKLE || r->plan == BOT_CATCH)) return true;
+            if (r->hand == h && (r->plan == BOT_SHIELD || r->plan == BOT_KNUCKLE || (r->plan == BOT_CATCH && !r->homingWait))) return true;
         return false;
     };
     // where everything goes: the hands at rest (the ball held ready), the body swaying a little where it stands
@@ -3450,7 +3617,8 @@ void Game::stepBot(int p, float dt) {
         // (no throw while a ball comes at it: a wind-up could swing its shield into it. Four players: only an attack that
         // reaches it within a second, or there would always be one on its way and the bot would hardly ever throw)
         threatened |= r->mode != 0 && (np == 2 || (r->mode == 1 && r->hitT >= 0 && r->hitT - now < 1.0f));
-        if (r->plan == BOT_SHIELD || r->plan == BOT_KNUCKLE || r->plan == BOT_CATCH) want[r->hand] = {r->gripQ, r->grip};
+        if ((r->plan == BOT_SHIELD || r->plan == BOT_KNUCKLE || r->plan == BOT_CATCH) && !(r->plan == BOT_CATCH && r->homingWait))
+            want[r->hand] = {r->gripQ, r->grip};
         // BOT STYLES, BASIC's brawler (the better levels): a knuckle block punched through, the fist cocked 15 cm back
         // and driven through the ball's way over its last tenth of a second (the punch sends it back faster)
         if (r->plan == BOT_KNUCKLE && brawler() && sk.planShots && r->hitT >= 0) {

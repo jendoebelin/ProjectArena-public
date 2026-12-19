@@ -126,7 +126,8 @@ struct Tunables {
                           strikeZoneNow() == 1 && ballGrowthNow() == 3 && (!advanced || roundsToWinNow() == 2) &&
                           shieldSizeNow() == 0 && bouncesStandard() &&   // (BOUNCES, 0.3.22)
                           feelStandard() &&                              // (THROW POWER, KNUCKLE RETURNS, 0.3.25)
-                          gutterNow() == gutterStd();                    // (THE GUTTER, 0.3.27: 12 CM the standard)
+                          gutterNow() == gutterStd() &&                  // (THE GUTTER, 0.3.27: 12 CM the standard)
+                          returnsHomingNow() == (matchVersion >= kVerClassicBall);   // (RETURNS: HOMING, every 0.3.32 match's)
         return std_ ? 0 : 2;
     }
     // THE EFFORT CARD (0.3.30; the owner, 2026-12-12): three effort levels, each a set of the feel options (the walls,
@@ -149,6 +150,7 @@ struct Tunables {
         throwPower = hard ? 3 : std_ ? 1 : 0; knuckleReturns = hard ? 3 : std_ ? 1 : 0;
         strikeSpeed = hard ? 1 : 0; ballGrowth = hard || std_ ? 1 : 3; aimAssist = hard || std_ ? 1 : -1;
         strikeZone = 1; gutter = 1;
+        returnsHoming = true;   // (RETURNS: HOMING at every level, in every 0.3.32 match: the owner, 2026-12-17)
     }
     // ... 0.3.30's STANDARD, as chosen (settings.cfg 13 moves rules left at it to this STANDARD, once): LIVELY WALLS
     // alone. Aim assist by what it gives; knuckle returns only with the guards on
@@ -178,7 +180,8 @@ struct Tunables {
             if (wallsLively == r.wallsLively && wallGrip == r.wallGrip && bankAssist == r.bankAssist && aimOffWalls == r.aimOffWalls &&
                 wallsClassic == r.wallsClassic && curveAssist == r.curveAssist && throwPower == r.throwPower &&
                 (!knuckleGuards() || knuckleReturns == r.knuckleReturns) && strikeSpeed == r.strikeSpeed &&
-                ballGrowth == r.ballGrowth && aim(*this) == aim(r) && strikeZone == r.strikeZone && gutter == r.gutter)
+                ballGrowth == r.ballGrowth && aim(*this) == aim(r) && strikeZone == r.strikeZone && gutter == r.gutter &&
+                returnsHoming == r.returnsHoming)
                 return lv;
         }
         return EFFORT_CUSTOM;
@@ -204,7 +207,7 @@ struct Tunables {
                 (!knuckleGuards() || (punchReturnsNow() == r.punchReturnsNow() && fullPunchNow() == r.fullPunchNow() &&
                                       maxPunchNow() == r.maxPunchNow())) &&
                 perStrike() == r.perStrike() && aimAssistNow() == r.aimAssistNow() && strikeZoneNow() == r.strikeZoneNow() &&
-                ballGrowthNow() == r.ballGrowthNow() && gutterNow() == r.gutterNow())
+                ballGrowthNow() == r.ballGrowthNow() && gutterNow() == r.gutterNow() && returnsHomingNow() == r.returnsHomingNow())
                 return lv;
         }
         return EFFORT_CUSTOM;
@@ -289,7 +292,12 @@ struct Tunables {
     static constexpr int kVerHands = 3029;
     bool handsRulesNow() const { return matchVersion >= kVerHands; }
     int matchVersion = kVerAll;   // (offline, and every guest: all; guests get the host's rules as they play)
-    int strikeSpeedNow() const { return matchVersion >= kVerStrikeSpeed ? std::max(0, std::min(2, strikeSpeed)) : 0; }
+    // (3 RETURNS ONLY, 0.3.32: with an older game in the match, REGULATION)
+    int strikeSpeedNow() const {
+        if (matchVersion < kVerStrikeSpeed) return 0;
+        if (strikeSpeed >= 3) return matchVersion >= kVerClassicBall ? 3 : 0;
+        return std::max(0, strikeSpeed);
+    }
     int foulShiftNow() const { return matchVersion >= kVerFoulLine ? std::max(-2, std::min(2, foulShift)) : 0; }
     bool fistReachNow() const { return matchVersion >= kVerReach; }   // (THE REACH ROUND THE FIST, below)
     // FOUL LINE (0.3.20, a host's MATCH OPTION; owner 2026-11-15): the line moved in steps of 0.5 m, +1 / +2 LONGER (toward
@@ -297,9 +305,15 @@ struct Tunables {
     // (Basic, Advanced): not the four-player rooms, nor DIAMOND (its foul zone is the platform)
     int foulShift = 0;
     float foulMove() const { return experimental ? 0.f : 0.5f * foulShiftNow(); }
-    float perStrike() const {
+    float perStrike() const {   // (a throw's, and a deflection's cap)
         const bool twoPlayer = !experimental || expRoom == ROOM_DIAMOND;
+        if (twoPlayer && strikeSpeedNow() == 3) return 0.f;   // (RETURNS ONLY: nothing on a throw)
         return speedIncreasePerStrike * (1 + (twoPlayer ? strikeSpeedNow() : 0));
+    }
+    // ... and a return's to its owner, for each of the owner's strikes (RETURNS ONLY's alone; otherwise none, as ever)
+    float returnPerStrike() const {
+        const bool twoPlayer = !experimental || expRoom == ROOM_DIAMOND;
+        return twoPlayer && strikeSpeedNow() == 3 ? speedIncreasePerStrike : 0.f;
     }
     // ROOMS AND THEIR OPTIONS (0.3.21; the owner's design, 2026-11-17, and players' reports that day: the ball grows
     // too big too fast, maybe more aim assist): more of the host's options for a room, in the two-player rooms (the
@@ -320,13 +334,43 @@ struct Tunables {
     bool maidenNow() const { return shields && maiden && roomOptionsNow(); }
     int aimAssistNow() const { return roomOptionsNow() && aimAssist >= 0 ? std::min(3, aimAssist) : (advanced ? 1 : 2); }
     int strikeZoneNow() const { return roomOptionsNow() ? std::max(0, std::min(2, strikeZone)) : 1; }
-    int ballGrowthNow() const { return roomOptionsNow() ? std::max(0, std::min(3, ballGrowth)) : 3; }
+    int ballGrowthNow() const {   // (4 CLASSIC, 0.3.32: with an older game in the match, REGULATION, as theirs reads it)
+        if (!roomOptionsNow()) return 3;
+        if (ballGrowth >= 4) return matchVersion >= kVerClassicBall ? 4 : 3;
+        return std::max(0, ballGrowth);
+    }
+    // THE CLASSIC BALL (0.3.32; the owner, 2026-12-15, from her research on the reference game: three ways its ball
+    // differs from ours, each a host's option so a room can play as the reference does; the defaults and the standard
+    // unchanged, the "classic" choices for a preset later). Each through FAIR MATCHES: with an older game in the match,
+    // the choice plays as REGULATION (BALL GROWTH, STRIKES) or STRAIGHT (RETURNS).
+    // BALL GROWTH: CLASSIC (ballGrowth 4): the reference's size, cbrt(1 + 0.25 x strikes) (its volume grows by a
+    //   quarter a strike: 1.26x at 4, 2.26x at 42), within maxBallScaleNow() all the same.
+    // STRIKES: RETURNS ONLY (strikeSpeed 3): a throw gets nothing for strikes; a return to its owner (off the
+    //   opponent's back wall, or blocked into the blocker's own zone) flies at returnSpeed + 0.5 m/s for each of the
+    //   owner's strikes (returnPerStrike).
+    // RETURNS: HOMING (returnsHoming): a return turns toward the owner's chest at up to homingTurnRate degrees a second
+    //   all the way, its speed kept. Not a fouled or short ball's way home (homing, the magnetic pull to the spawner):
+    //   those as ever. From 2026-12-17 the rule in every 0.3.32 match (the owner: "i think it needs to be always on"),
+    //   every level, every room, practice and the lessons too: the bots read it (predictBall homes on where their chest
+    //   will be). With an older game in the match, STRAIGHT (aimed at the owner once, no seeking), as theirs plays it.
+    //   returnsHoming false (STRAIGHT) only where it is still chosen, or a guest of an older host
+    static constexpr int kVerClassicBall = 3032;
+    //   AIMED, NOT SEEKING (the owner, 2026-12-19: "it homes in on your head for the direction and then just goes
+    //   straight in that direction"): HOMING takes its aim at the owner's head as the return starts, then flies straight;
+    //   STRAIGHT aims at the chest. The seeking all the way (homingSeeks, homingTurnRate) is kept, off, for a training
+    //   room or another use later (her words: "a bonus training room or something else down the road"); never on in a
+    //   match, nor sent: every 0.3.32 game plays the aim alone
+    bool returnsHoming = true;
+    bool homingSeeks = false;
+    float homingTurnRate = 90.f;
+    bool returnsHomingNow() const { return returnsHoming && matchVersion >= kVerClassicBall; }
+    bool returnsSeekNow() const { return homingSeeks && returnsHomingNow(); }   // (the ball turning toward the head all the way)
     float aimAssistDeg() const {   // how far a throw may be turned toward its target
         const int s = aimAssistNow();
         return s == 0 ? 0.f : s == 1 ? aimCorrectAdvancedDeg : s == 2 ? aimCorrectBasicDeg : 1.5f * aimCorrectBasicDeg;
     }
     float strikeRadius() const { return strikeZoneRadius + 0.2f * (float)(strikeZoneNow() - 1); }
-    float growthShare() const { static const float k[4] = {0.f, 0.25f, 0.5f, 1.f}; return k[ballGrowthNow()]; }
+    float growthShare() const { static const float k[5] = {0.f, 0.25f, 0.5f, 1.f, 1.f}; return k[ballGrowthNow()]; }   // (CLASSIC: its own, Game::strikeScale)
     // ROUNDS (the owner, 2026-11-17: how many rounds; timed rounds too, advancedRoundTime): a match of rounds is BEST
     // OF 1, 3, 5, 7 or 9 (advancedRoundsToWin 1 to 5 rounds won; regulation BEST OF 3; the owner: a most we allow)
     int roundsToWinNow() const { return roomOptionsNow() ? std::max(1, std::min(5, advancedRoundsToWin)) : 2; }
@@ -641,7 +685,7 @@ struct Tunables {
     // 1 DUELLIST. In the two-player rooms (the SQUARE, DIAMOND); the four-player rooms' bots play as they did
     int botPlay = 0;
     float botMatch = 2.f, botMatchStep = 0.15f;
-    bool botMeet = false;   // practice: meet the bot in the centre for a fist bump first (owner, 2026-10-27)
+    bool botMeet = false;   // practice: meet the bot in the centre for a fist bump first (owner, 2026-10-27; the game turns it on by default, settings.cfg cfgver 10, and DEFAULTS puts it back on: main.cpp)
     // BOT IDLE MOTION (0.3.26): its breathing, drift, glances, taunts and victory poses (off: as before 0.3.26; the
     // tests' measurement of each level with and without it)
     bool botIdle = true;
@@ -700,6 +744,9 @@ struct HandInput {
     // AT REST (0.3.30): drawing only, never sent or recorded: an untracked hand posed hanging at its side
     // (avatar::restingHands), its arm drawn down and its glove on
     bool resting = false;
+    // THE WRIST MEETS THE ARM (issue #36): drawing only, never sent or recorded: this hand holds its player's ball (main.cpp
+    // atRest), so its gauntlet stays on the ball (avatar::handShift)
+    bool holding = false;
 };
 
 // Avatar look indices into the option tables in avatar.cpp. Travels with every input so the
@@ -900,6 +947,7 @@ struct PlayerState {
         Vec3 grip, body;             // the grip (block, catch) it moves to; its body offset (where it stands, or its dodge)
         Quat gripQ;
         float turn = 0;              // a block's turn of its shoulders (PIVOT AND REACH; rad, + to its left)
+        bool homingWait = false;     // (RETURNS: HOMING) its catch's hand stays where it is until it's time to go
     } botRead[2];
     int botThrow = 0;                      // 0 holding, 1 winding up, 2 swinging
     bool botSlap = false;                  // the swing is a slap shot (it goes on whatever comes at it)
@@ -1011,6 +1059,8 @@ public:
     // each end's foul line, from the centre (the arena's, moved by the FOUL LINE option in the classic room)
     float foulLine() const { return tun.foulLineX - (arenaKind <= ARENA_CLASSIC && np == 2 ? tun.foulMove() : 0.f); }
     int strikesHeld(int p) const { return np == 2 ? pl[1 - p].strikesAgainst : pl[p].strikesFor; }
+    // a return's speed to its owner p: returnSpeed, and with STRIKES: RETURNS ONLY (0.3.32) 0.5 m/s more for each of p's strikes
+    float returnSpeedOf(int p) const { return tun.returnSpeed + tun.returnPerStrike() * (float)strikesHeld(p); }
     // the rival a ball leaving `from` along `dir` is aimed at most nearly (two players: the other one)
     int aimTarget(int p, const Vec3& from, const Vec3& dir) const;
     // TRAINING: aim assist for p's throws toward the nearest of these points (the targets) instead of a rival
@@ -1177,11 +1227,24 @@ public:
     // real flight step for step) as the game would play it if nothing of player `reader` touched it (its body and hands
     // out of the way); stops when the ball stops flying or someone else deflects it. A copy of the game runs it: a few
     // times a throw, not every frame.
-    void predictBall(int owner, int reader, float horizon, float dt, std::vector<BallPathPt>& out) const;
+    // (RETURNS: HOMING, 0.3.32: a return homes on its owner's chest, and the copy has the reader out of the way; so a
+    // return to the reader homes on `chest`, where the reader's chest will be, as it settles where it watches: the
+    // bot's r.body. Without it, where the reader's chest is now)
+    void predictBall(int owner, int reader, float horizon, float dt, std::vector<BallPathPt>& out, const Vec3* chest = nullptr) const;
+    // (predictBall's copy: the player whose returns home on homeChest, not on their chest as the copy has it; -1 none)
+    int homeFor = -1;
+    Vec3 homeChest{};
+    // (the owner, 2026-12-17: "the homing should be towards the head not the chest")
+    Vec3 homingPoint(int p) const { return pl[p].in.head.p; }
+    Vec3 homingTarget(int p) const { return p == homeFor ? homeChest : homingPoint(p); }
+    // (a return's aim as it starts: everyone's, the bots' too; they go for the catch of their own ball every time,
+    // botWatch, so how often it gets them is their reach, hands and read, as a person's)
+    Vec3 returnAim(int p) const { return tun.returnsHomingNow() ? homingTarget(p) : chestPoint(p); }
     // the bot's body: where its shoulder is and where a grip puts its wrist (within tun.botArm of the shoulder), and
     // whether a ball of radius r at pos would touch a body whose head is at `head` (as hitsBody)
     Vec3 botShoulder(int p, int h) const;
     Quat botFacing(int p) const;   // the way a bot faces, as its rules have it (its head's turn, but for its glances)
+    Quat botCatchQ(int p, int h, const Vec3& at, const Vec3& ballVel) const;   // a catching hand's turn, its arm natural
     Quat botFacingAt(int p, float turn) const;   // its rules' facing turned by `turn` about up (PIVOT AND REACH), no bow
     // AIR GUITAR's guitar (0.3.26; the owner, 2026-11-24: "manifest an actual guitar"): while bot p plays its win, where
     // its hologram guitar is for the head and hands drawn (`in`): the guitar's own frame (the middle of its body at the
@@ -1224,7 +1287,9 @@ private:
     void knockOut(int q, int by, const Vec3& at);
     Vec3 botFireAim(int p, int h, const BotSkill& sk, Vec3& spin);
     bool botFireDodge(int p, const BotSkill& sk, const Vec3& right, Vec3& bodyWant);
-    void botWatch(int p, int k, const BotSkill& sk);           // keeps botRead[k] up to date and plans the answer
+    void botWatch(int p, int k, const BotSkill& sk);     // keeps botRead[k] up to date and plans the answer
+    void botWatchAs(int p, int k, const BotSkill& sk);   // (botWatch with the skill it reads this ball with)
+    void botHomingCatch(int p, const BotSkill& sk);             // (RETURNS: HOMING: its hand meets its own return)
     void botPlan(int p, int k, const BotSkill& sk);
     bool botReachable(int p, int h, const Pose& grip, float by) const;   // in reach, and the hand gets there by game time `by`
     // a plan for read k (BOT_*: hand h at `grip`, its body at `body`, hand `tuck` pulled in) tried on a copy of the game

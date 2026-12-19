@@ -22,6 +22,16 @@ each is credited here, and as the author of a credit commit, so GitHub lists the
   points and three fifths of the triangles, the same from outside), and the LOD tool's guard that keeps a mapped
   model's far meshes whole; built by tools/build_tennis_skirt.py as plain cloth, as the game's other clothes are. And
   the finding that the end zones' hex lines need their texture coordinates at full precision.
+- **The HOPLITE plate front** (0.3.32, sent through the studio's shared folder): a steel bell with lames, leather
+  shoulder straps and gilt clasps over the HOPLITE suits, their steel, leather and gilt colours, the upper arm's skin
+  kept under the sleeve, and the PTERUGES lit across each strip and kept in step far away; built into
+  tools/import_hoplite.py and tools/hoplite_plates.cpp.
+- **Three outfits redone** (0.3.32, sent through the studio's shared folder): the STREET JACKET (a clean collar and a
+  zip to the top), the ARENA JERSEY (a clean hem) and the TRAINING TEE (its shoulder panels redrawn as clean yokes),
+  both cuts of each, with their far models and designs.
+- **The shape of CLASSIC's gripper prongs** (0.3.32, from his Aster cradle, sent through the studio's shared folder):
+  the hinged prongs that spread round the knuckle guard and close on the held ball, drawn after his cradle's wings in
+  tools/blender/classic_gauntlet.py.
 
 ## grantponting
 

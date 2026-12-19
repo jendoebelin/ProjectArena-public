@@ -52,6 +52,7 @@
     X(glGetUniformiv, PFNGLGETUNIFORMIVPROC) \
     X(glGetUniformfv, PFNGLGETUNIFORMFVPROC) \
     X(glDeleteProgram, PFNGLDELETEPROGRAMPROC) \
+    X(glDeleteShader, PFNGLDELETESHADERPROC) \
     X(glLinkProgram, PFNGLLINKPROGRAMPROC) \
     X(glMapBufferRange, PFNGLMAPBUFFERRANGEPROC) \
     X(glUnmapBuffer, PFNGLUNMAPBUFFERPROC) \

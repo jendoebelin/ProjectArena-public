@@ -18,10 +18,10 @@ namespace sendset {
 //   from (u32)  the session it is from, as the room's host vouches (a guest sends 0: the host fills it in)
 //   room (u8)   0 SQUARE, 1 DIAMOND, 2 FOUR CORNERS, 3 FIREBALL BLITZ
 //   n (u8)      how many numbers, then n of them (i16 each) in MY SAVES' order (main.cpp saveOfRules)
-// 11 + 2n bytes: 65 for this game's 27. A later game may put more after them; a body over kMaxBody is not read.
+// 11 + 2n bytes: 77 for this game's 33 (0.3.32: 27 rules, the bot's three as none, THE CLASSIC BALL's three). A later game may put more after them; a body over kMaxBody is not read.
 constexpr uint8_t kOffer = 1;
 constexpr int kMinFields = 23;        // MY SAVES' oldest slots (0.3.26: main.cpp kSaveFields)
-constexpr int kMaxFields = 48;        // the most read (settings.cfg keeps 23 + 8 of a slot; this game uses 27)
+constexpr int kMaxFields = 48;        // the most read (settings.cfg keeps 23 + 16 of a slot; this game uses 33)
 constexpr size_t kMaxBody = 128;
 // JOIN's byte after the version (0.3.30: older hosts stop reading at the version): 1, this game takes them
 constexpr uint8_t kJoinTakes = 1;

@@ -20,12 +20,21 @@ of the suit. The tail on the helmet clips into the body and the items on the Moh
                     to TASSEL_KEEP of its length and hanging (it follows the head's turn but not its tilt, so it no
                     longer swings into the back when you look up), two segments
 
-    python -I tools/import_hoplite.py        (then tools/make_lods.bat)
+  the plate front (astrobleem's "Hoplite-Quest-031", 2026-12-14; 0.3.32): on both suits a steel bell over the chest
+                    and stomach with two lames, leather shoulder straps with gilt disc clasps and keepers
+                    (tools/hoplite_plates.cpp), the muscled front it covers left out; the shell antique steel, the
+                    leather saddle brown, the gilt a little warmer; the upper arm's skin pulled back where it ends under
+                    the sleeve. The strips: lit across their width, their leather and studs his colours, clear of the
+                    lining at full swing, and far away both rings in step (plate_front, strips_finish, strips_far). Their
+                    .lod files are made here, the plates' far rows with them (make_lods.bat keeps them)
+
+    python -I tools/import_hoplite.py        (tools/make_lods.bat once before: it builds the two tools used here)
 """
 import math
 import os
 import shutil
 import struct
+import subprocess
 import sys
 
 import numpy as np
@@ -1276,7 +1285,659 @@ def main():
         P = m['V'][:, :12].copy().view('<f4').reshape(-1, 3)
         write_tuck(os.path.join(ASSETS, 'av_gear_%d_%s.tuck' % (GEAR_HELM, sex)),
                    {'all': {'pos': P[m['I']].astype(np.float32)}}, {'C': C})
+        # the far lists as make_lods.bat makes them, then the plates and the strips' finish over them
+        tops = ['av_top_%d_%s' % (k, sex) for k in (SUIT_CUIRASS, SUIT_CLOAK)]
+        lower = 'av_bottom_%d_%s' % (LOWER_SKIRT, sex)
+        make_lods(tops + [lower])
+        for k in (SUIT_CUIRASS, SUIT_CLOAK):
+            plate_front(sex, k)
+        strips_finish(sex)
+        strips_far(sex)
         country_versions(sex)
+
+
+# ---------------------------------------------------------------- the plate front (astrobleem, 0.3.32)
+# His "Hoplite-Quest-031" (D:\Chad_Work\share, 2026-12-14: forge.py and plate.cpp, run over 0.3.31's models), merged by
+# hand: the plates, the colours, the arm's skin and the strips' finish as he made them. Left out: his lighter lists for
+# the near models (the gilt ribs on the back and the sleeves' hems drawn from the far rows, the tunic thinned: up close
+# the ribs broke into dashes and the crimson tunic showed through the steel at the shoulder blades) and the same
+# thinning of the far rows (the tunic showed through there too, at 4 m). The review: D:\ProjectArena\scratch\hoplite_chad_review.
+TOOLS = os.path.join(ROOT, 'build', 'tools')
+STEEL = ((0.051, 0.096, 0.151), 0.49)          # the shell (two-sided bronze before): antique steel
+STRAP = ((0.21, 0.112, 0.062), 0.065)          # the sleeves' dark hems and the straps (MAIN COLOR): saddle leather
+GILT = ((0.8, 0.68, 0.6), 0.31)                # TRIM COLOR's gilt, warmer and more polished
+STRIP_DARK = ((0.025, 0.018, 0.015), 0.042)    # the strips' inner ring
+STRIP_LEATHER = ((0.157, 0.075, 0.039), 0.035) # their outer ring (matte: 0.125 read as a plastic skirt, 2026-12-14)
+STUD = ((0.86, 0.82, 0.72), 0.35)              # their gilt studs
+# the plates' finishes (hoplite_plates.cpp's Finish) -> the suit's part (as forge.py numbers them: 1 the shell, 5 the
+# straps, 6 the gilt) and its shade (the vertex colour's first byte)
+FINISH_PART = np.array([-1, 1, 6, 1, 5, 6, 1, 1, 6])
+# the triangles the plates add paid for. Far: his folds (forge.py's reduce_faces: so many triangles by part), but not
+# the tunic's (under the shell, thinned, it came through). Near: not his (the far rows drawn up close); instead the
+# bracers and guards, the gilt, the skin and the sleeves as make_lods.exe folds them at a 1 mm limit (NEAR_FINE: --ratio, --error):
+# the same shapes up close, each part at least a fifth lighter
+REDUCE_FAR = {1: 206, 6: 48, 8: 108, 2: 28}
+NEAR_FINE = ((0, 6, 7, 8), '0.5', '0.001')
+
+
+def reduce_faces(V, p, limit):
+    """astrobleem's: the shortest inner edges (under 4.7 cm) folded onto an end, shortest first, until limit triangles
+    are gone; open edges (a part's rim) never move, and no fold may turn a neighbouring triangle more than about 37
+    degrees"""
+    from collections import Counter
+    p = p.copy()
+    pos = V.view('<f4')[:, 0:3].astype(np.float64)
+    edges = Counter(tuple(sorted((int(a), int(b)))) for face in p for a, b in zip(face, np.roll(face, 1)))
+    boundary = set(x for ab, n in edges.items() if n != 2 for x in ab)
+    def normals(ix):
+        a, b, c = pos[ix].transpose(1, 0, 2)
+        return np.cross(b - a, c - a)
+    start = len(p)
+    for u, v in sorted(edges, key=lambda e: np.linalg.norm(pos[e[0]] - pos[e[1]])):
+        if start - len(p) >= limit:
+            break
+        if u in boundary and v in boundary:
+            continue
+        if u in boundary:
+            u, v = v, u
+        if np.linalg.norm(pos[u] - pos[v]) > .047:
+            continue
+        a, b = (p == u).any(1), (p == v).any(1)
+        if (a & b).sum() != 2 or len(set(p[a].ravel()) & set(p[b].ravel())) != 4:
+            continue
+        ring = p[a & ~b]
+        new = np.where(ring == u, v, ring)
+        x, y = normals(ring), normals(new)
+        if ((x * y).sum(1) <= .8 * np.linalg.norm(x, axis=1) * np.linalg.norm(y, axis=1)).any():
+            continue
+        p[a & ~b] = new
+        p = p[~(a & b)]
+    return p
+
+
+def make_lods(names, folder=ASSETS, opts=()):
+    exe = os.path.join(TOOLS, 'make_lods.exe')
+    if not os.path.exists(exe):
+        sys.exit('%s: run tools\\make_lods.bat once (it builds it)' % exe)
+    subprocess.run([exe] + list(opts) + [os.path.join(folder, n + '.mdl') for n in names], check=True,
+                   stdout=subprocess.DEVNULL)
+
+
+def read_lod(path):
+    b = open(path, 'rb').read()
+    magic, ver, ns = struct.unpack_from('<4sII', b)
+    assert magic == b'SLOD' and ver in (1, 2)
+    runs = [struct.unpack_from('<II', b, 12 + 8 * s) for s in range(ns)]
+    n = struct.unpack_from('<I', b, 12 + 8 * ns)[0]
+    I = np.frombuffer(b, '<u2' if ver == 2 else '<u4', n, 16 + 8 * ns).astype(np.int64)
+    return [I[a:a + c] for a, c in runs]
+
+
+def write_lod(path, parts, nv):
+    small = nv <= 65535
+    first, runs = 0, b''
+    for p in parts:
+        runs += struct.pack('<II', first, p.size)
+        first += p.size
+    I = np.concatenate([p.ravel() for p in parts])
+    with open(path, 'wb') as f:
+        f.write(b'SLOD' + struct.pack('<II', 2 if small else 1, len(parts)) + runs + struct.pack('<I', I.size))
+        f.write(I.astype('<u2' if small else '<u4').tobytes())
+
+
+def write_model(path, m):
+    I = m['I'].astype('<u4')
+    with open(path, 'wb') as f:
+        f.write(b'SMDL' + struct.pack('<5I', m['ver'], len(m['V']), I.size, len(m['secs']), len(m['mats'])))
+        f.write(m['V'].tobytes())
+        f.write(I.tobytes())
+        for sec in m['secs']:
+            f.write(struct.pack('<3I', *sec))
+        for mat in m['mats']:
+            f.write(mat)
+
+
+def finish(mat, look):
+    b = bytearray(mat)
+    struct.pack_into('<3f', b, 4, *look[0])
+    struct.pack_into('<f', b, 32, look[1])
+    return bytes(b)
+
+
+def plate_front(sex, suit):
+    cloak = suit == SUIT_CLOAK
+    def slot(j):   # (forge.py's part j: the cuirass has no cloak, part 2)
+        return j - int(not cloak and j > 2)
+    name = 'av_top_%d_%s' % (suit, sex)
+    m = read_mdl(os.path.join(ASSETS, name + '.mdl'))
+    far = read_lod(os.path.join(ASSETS, name + '.lod'))
+    assert len(m['secs']) == len(m['mats']) == 8 + cloak and all(k == mi for k, (_, _, mi) in enumerate(m['secs']))
+    for j, look in ((1, STEEL), (5, STRAP), (6, GILT)):
+        m['mats'][slot(j)] = finish(m['mats'][slot(j)], look)
+    V = m['V'].copy()
+    near = [m['I'][a:a + c] for a, c, _ in m['secs']]
+    shutil.copyfile(os.path.join(ASSETS, name + '.mdl'), os.path.join(TMP, name + '.mdl'))
+    make_lods([name], TMP, ('--ratio', NEAR_FINE[1], '--error', NEAR_FINE[2]))
+    fine = read_lod(os.path.join(TMP, name + '.lod'))
+    for j in NEAR_FINE[0]:
+        near[slot(j)] = fine[slot(j)]
+    # the upper arm's skin pulled back (9 mm at most) where it ends under the sleeve, so it can't show through
+    skin = np.unique(near[slot(7)])
+    pos = V.view('<f4')[:, 0:3]   # (views: the changes land in V)
+    nrm = V.view('<f4')[:, 3:6]
+    x, y = pos[skin, 0], pos[skin, 1]
+    reach = 0.6 * np.abs(x) - 0.8 * y
+    end, soft = (0.337, 0.027) if sex == 'm' else (0.274, 0.015)
+    inset = np.clip((end - reach) / soft, 0, 1) * (np.abs(x) > 0.162) * (y < -0.107)
+    pos[skin] -= nrm[skin] * (inset * 0.009)[:, None]
+    # the tunic where it came through the shell down the flanks (a crimson line at the side seam, 2026-12-14): drawn in
+    # under it, 3 mm
+    tunic = np.unique(near[slot(4)])
+    shell = near[slot(1)].reshape(-1, 3)
+    q = pos[tunic].astype(np.float64)
+    flank = (np.abs(q[:, 0]) > 0.10) & (q[:, 1] < -0.15)
+    at, d = nearest_on(q[flank], pos.astype(np.float64), shell)
+    sd = signed_depth(q[flank], pos.astype(np.float64), shell)
+    out = (sd > -0.003) & (d < 0.012)
+    idx = tunic[flank][out]
+    toward = at[out] - q[flank][out]
+    toward /= np.maximum(np.linalg.norm(toward, axis=1, keepdims=True), 1e-9)
+    toward *= np.sign(sd[out])[:, None]   # (from outside the shell: in through it; from just under it: further in)
+    pos[idx] = (q[flank][out] + toward * (np.abs(sd[out]) + 0.003)[:, None]).astype(np.float32)
+    # ... and in the shell's open side seam it still showed between the front and back halves: shaded dark there (the
+    # vertex colour's first byte), a shadow in the seam, not crimson
+    from scipy.spatial import cKDTree
+    from collections import Counter
+    sp = pos.astype(np.float64)
+    weld = {}
+    wid = np.array([weld.setdefault(tuple(np.round(sp[v], 5)), v) for v in shell.ravel()]).reshape(-1, 3)
+    edges = Counter(tuple(sorted(e)) for t in wid for e in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])))
+    rim = np.array(sorted({v for e, c in edges.items() if c == 1 for v in e}))
+    rp = sp[rim]
+    seam = rp[(np.abs(rp[:, 0]) > 0.11) & (rp[:, 1] < -0.13) & (np.abs(rp[:, 2]) < 0.07)]
+    if len(seam):
+        q = pos[tunic].astype(np.float64)
+        d, _ = cKDTree(seam).query(q)
+        dark = (np.abs(q[:, 0]) > 0.10) & (q[:, 1] < -0.12) & (d < 0.02)
+        V[tunic[dark], 40] = np.rint(V[tunic[dark], 40] * (0.18 + 0.82 * np.clip(d[dark] / 0.02, 0, 1) ** 2))
+        # (still crimson through the gap: the tunic's triangles in it drawn in the shell's steel, near and far)
+        inseam = np.zeros(len(V), bool)
+        q = pos[tunic].astype(np.float64)
+        _, ds = nearest_on(q, sp, shell)
+        inseam[tunic[(np.abs(q[:, 0]) > 0.11) & (q[:, 1] < -0.10) & (q[:, 1] > -0.42) & (np.abs(q[:, 2]) < 0.08) &
+                     (ds < 0.02)]] = True
+        for lst in (near, far):
+            t3 = lst[slot(4)].reshape(-1, 3)
+            mv = inseam[t3].any(1)
+            lst[slot(1)] = np.concatenate([lst[slot(1)].ravel(), t3[mv].ravel()])
+            lst[slot(4)] = t3[~mv].ravel()
+    out = [[], []]
+    exe = os.path.join(TOOLS, 'hoplite_plates.exe')
+    if not os.path.exists(exe):
+        sys.exit('%s: run tools\\make_lods.bat once (it builds it)' % exe)
+    made = []
+    for level in (0, 1):
+        tmp = os.path.join(TMP, 'plates_%s%d.bin' % (sex, level))
+        subprocess.run([exe, sex, str(level), tmp], check=True)
+        b = open(tmp, 'rb').read()
+        count = struct.unpack_from('<I', b)[0]
+        made.append((np.frombuffer(b, np.uint8, count * 52, 4).reshape(-1, 52).copy(),
+                     np.frombuffer(b, '<u4', offset=4 + 52 * count).reshape(-1, 3).astype(np.int64)))
+    # the fit (the owner, 2026-12-14: "the straps didn't reach over the shoulders and needs to be fit, the plating is too
+    # thick"): the plates drawn in to lie over the suit, then the straps laid over the shoulders and down the back
+    under = np.concatenate([near[slot(j)].reshape(-1, 3) for j in (0, 1, 3, 4, 5, 6, 8)])
+    Pu = V[:, :12].copy().view('<f4').reshape(-1, 3).astype(np.float64)
+    fit_plates(made, Pu, under)
+    cloak_tris = near[slot(2)].reshape(-1, 3) if cloak else None
+    for level in (0, 1):
+        made[level] = shoulder_straps(sex, level, made, Pu, np.vstack([under, near[slot(7)].reshape(-1, 3)]), cloak_tris,
+                                      dense_weights(V))
+    for level in (0, 1):
+        pts, tt = made[level]
+        px, _, _, _, _, _, u, t, tag, _ = pts[:, :40].copy().view('<f4').T
+        tag = -tag.astype(int)
+        pts[:, 32:40] = 0   # (UV 1: no sway)
+        shade = np.select([tag == 3, tag == 8, tag == 4, tag == 1, tag >= 6],
+                          [.20, .38, .72 + .27 * np.sin(u * np.pi), .8 + .2 * np.sin(t * np.pi), .53 + .47 * t], 1.)
+        shade = np.where(tag == 5, .46 + .54 * np.cos(9 * (np.abs(px) + pts[:, :12].copy().view('<f4')[:, 1])) ** 2, shade)
+        pts[:, 40] = np.rint(255 * shade)
+        part = FINISH_PART[tag[tt[:, 0]]]
+        for j in range(9):
+            if j == 2 and not cloak:
+                continue
+            p = (far if level else near)[slot(j)].reshape(-1, 3)
+            if j in (1, 4, 6):   # (the muscled front under the bell: its shell, its tunic and its gilt)
+                q = V[p, :12].copy().view('<f4').reshape(p.shape + (3,))
+                covered = ((np.abs(q[..., 0]) < (0.121 if sex == 'm' else 0.105)) & (q[..., 1] < -0.095) &
+                           (q[..., 1] > -0.354) & (q[..., 2] < -0.058))
+                p = p[~covered.all(axis=1)]
+            if level and j == 8:   # (far away the sleeves' lighter rows came through the shell by the armpit, crimson:
+                # the triangles under it left out)
+                q = V[p, :12].copy().view('<f4').reshape(-1, 3).astype(np.float64)
+                sd = signed_depth(q, Pu, near[slot(1)].reshape(-1, 3)).reshape(-1, 3)
+                p = p[~((sd < 0.0005).all(1) & (np.abs(q.reshape(-1, 3, 3)[..., 0]) < 0.19).all(1))]
+            if level and j in REDUCE_FAR:
+                p = reduce_faces(V, p, REDUCE_FAR[j])
+            out[level].append(np.vstack([p, tt[part == j] + len(V)]))
+        V = np.vstack([V, pts])
+    used, remap = np.unique(np.concatenate([np.concatenate([p.ravel() for p in o]) for o in out]), return_inverse=True)
+    V = V[used]
+    assert np.isfinite(V[:, :40].copy().view('<f4')).all() and len(V) < 65535
+    k = 0
+    for o in out:
+        for i, p in enumerate(o):
+            o[i] = remap[k:k + p.size]
+            k += p.size
+    first, secs = 0, []
+    for j, p in enumerate(out[0]):
+        secs.append((first, p.size, j))
+        first += p.size
+    m.update(V=V, I=np.concatenate(out[0]), secs=secs)
+    write_model(os.path.join(ASSETS, name + '.mdl'), m)
+    write_lod(os.path.join(ASSETS, name + '.lod'), out[1], len(V))
+    print('  %-18s %6d vertices %6d triangles, far %d (the plate front)' % (
+        name, len(V), first // 3, sum(p.size for p in out[1]) // 3))
+
+
+FIT_GAP = 0.006   # the plates' shell over the suit it covers (his stood 1 to 9 cm off it)
+
+
+def nearest_on(Q, P, T, k=16):
+    """each Q's nearest point on the surface T (over P), and its distance"""
+    from scipy.spatial import cKDTree
+    A, B, C = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    _, near = cKDTree((A + B + C) / 3).query(Q, k=min(k, len(T)))
+    best, at = np.full(len(Q), np.inf), np.zeros_like(Q)
+    for j in range(near.shape[1]):
+        t = near[:, j]
+        c = closest_on_tris(Q, A[t], B[t], C[t])
+        d = np.linalg.norm(Q - c, axis=1)
+        b = d < best
+        best[b], at[b] = d[b], c[b]
+    return at, best
+
+
+def surface_weights(Q, P, T, W, k=16):
+    """the weights (W: per point of P, 9 bones) of the surface T (over P) at its nearest point to each Q, blended
+    across that triangle's corners"""
+    from scipy.spatial import cKDTree
+    A, B, C = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    _, near = cKDTree((A + B + C) / 3).query(Q, k=min(k, len(T)))
+    best, tri, at = np.full(len(Q), np.inf), np.zeros(len(Q), np.int64), np.zeros_like(Q)
+    for j in range(near.shape[1]):
+        t = near[:, j]
+        c = closest_on_tris(Q, A[t], B[t], C[t])
+        d = np.linalg.norm(Q - c, axis=1)
+        b = d < best
+        best[b], tri[b], at[b] = d[b], t[b], c[b]
+    a, b, c = A[tri], B[tri], C[tri]
+    v0, v1, v2 = b - a, c - a, at - a
+    d00, d01, d11 = (v0 * v0).sum(1), (v0 * v1).sum(1), (v1 * v1).sum(1)
+    d20, d21 = (v2 * v0).sum(1), (v2 * v1).sum(1)
+    den = np.maximum(d00 * d11 - d01 * d01, 1e-30)
+    bv, bw = (d11 * d20 - d01 * d21) / den, (d00 * d21 - d01 * d20) / den
+    bar = np.clip(np.stack([1 - bv - bw, bv, bw], 1), 0, 1)
+    bar /= np.maximum(bar.sum(1, keepdims=True), 1e-9)
+    return (W[T[tri]] * bar[:, :, None]).sum(1)
+
+
+def plate_normals(P, tt):
+    N = np.zeros_like(P)
+    f = np.cross(P[tt[:, 1]] - P[tt[:, 0]], P[tt[:, 2]] - P[tt[:, 0]])
+    for k in range(3):
+        np.add.at(N, tt[:, k], f)
+    return N
+
+
+def fit_plates(made, Pu, under):
+    """The plates drawn in over the suit (the muscled front, the tunic and the shoulders they cover, Pu/under): each
+    point of the shells (the bell and both lames) moved along the way to its nearest point of the suit until FIT_GAP
+    off it (more where his plate bridged a hollow: a quarter of the rest over 3 cm, so the bell still spans between
+    the breasts instead of dipping in), and every other point (the rims, the folds, the clasps, the keepers) by the
+    same move smoothed (15 mm), so each keeps its place on its plate. The near shells set the move for both levels;
+    the normals turned with the surface."""
+    from scipy.spatial import cKDTree
+    pts0, tt0 = made[0]
+    g0 = pts0[:, :40].copy().view('<f4')
+    tag0 = -g0[:, 8].astype(int)
+    shell = np.isin(tag0, (1, 6, 7))
+    Q = g0[shell, 0:3].astype(np.float64)
+    at, d = nearest_on(Q, Pu, under)
+    away = (Q - at) / np.maximum(d, 1e-9)[:, None]
+    gap = FIT_GAP + 0.25 * np.maximum(0.0, d - 0.03)
+    move = -away * (d - gap)[:, None]
+    tree = cKDTree(Q)
+    sigma = 0.015
+    for pts, tt in made:
+        g = pts[:, :40].copy().view('<f4')
+        P = g[:, 0:3].astype(np.float64)
+        dist, idx = tree.query(P, k=24)
+        w = np.exp(-0.5 * (dist / sigma) ** 2) + 1e-12
+        shift = (w[..., None] * move[idx]).sum(1) / w.sum(1)[:, None]
+        before = plate_normals(P, tt)
+        P2 = P + shift
+        after = plate_normals(P2, tt)
+        n = g[:, 3:6].astype(np.float64)
+        scale = np.linalg.norm(before, axis=1, keepdims=True)
+        turn = after / np.maximum(np.linalg.norm(after, axis=1, keepdims=True), 1e-12) - \
+            before / np.maximum(scale, 1e-12)
+        n = n + np.where(scale > 0, turn, 0)
+        n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+        g[:, 0:3], g[:, 3:6] = P2, n
+        pts[:, :40] = g.view(np.uint8).reshape(len(pts), 40)
+
+
+STRAP_HALF = 0.018      # the strap's half width
+STRAP_LIFT = 0.0045     # over what it lies on (the plate, the shoulder, the back)
+STRAP_BLEND = 0.012     # its weights (those of the surface under it) smoothed over this (m)
+STRAP_OUT = {'m': 0.035, 'f': 0.028}   # how far out it leans by the shoulder's top (m): over the shoulder, not the neck
+STRAP_THICK = 0.003     # the leather's thickness (m): its edges drawn, near only
+STRAP_TAUT = 0.010      # most a taut strap stands off what it spans (m)
+
+
+def plate_point(x, y, z, nx, ny, nz, u, v, tag):
+    p = np.zeros(52, np.uint8)
+    p[:40] = np.array([x, y, z, nx, ny, nz, u, v, -float(tag), 1.0], '<f4').view(np.uint8)
+    p[40:44] = 255
+    p[48] = 255
+    return p
+
+
+def taut(r, th, lo):
+    """the radius (about the strap's centre line) of a string pulled tight over the profile r(th), for th >= lo: the
+    profile's convex hull, read along each ray; never under r"""
+    sel = th >= lo
+    P = np.stack([r[sel] * np.sin(th[sel]), -r[sel] * np.cos(th[sel])], 1)
+    P = np.vstack([P, [[0.0, 0.0]]])
+    from scipy.spatial import ConvexHull
+    h = ConvexHull(P)
+    out = r.copy()
+    A = P[h.simplices[:, 0]]
+    B = P[h.simplices[:, 1]]
+    E = B - A
+    for k in np.nonzero(sel)[0]:
+        d = np.array([np.sin(th[k]), -np.cos(th[k])])
+        den = d[0] * E[:, 1] - d[1] * E[:, 0]
+        ok = np.abs(den) > 1e-12
+        t = np.where(ok, (A[:, 0] * E[:, 1] - A[:, 1] * E[:, 0]) / np.where(ok, den, 1), -1)
+        u = np.where(ok, (A[:, 0] * d[1] - A[:, 1] * d[0]) / np.where(ok, den, 1), -1)
+        t = t[(u >= -1e-9) & (u <= 1 + 1e-9) & (t > 0)]
+        if len(t):
+            out[k] = max(r[k], t.max())
+    return out
+
+
+def shoulder_straps(sex, level, made, Pu, under, cloak_tris, Wu):
+    """astrobleem's leather straps, now from under the front clasps up over the shoulders and down the back to a gilt
+    disc at the shoulder blade, on whatever is outermost there (the fitted bell, the shoulder's skin by the neck, the back),
+    STRAP_LIFT over it, the run smoothed over the steps (a rim, a pauldron's edge) so it never sinks into one. Each edge
+    of the strap and its middle cast on its own: the strap lies across the shoulder's slope too. Under the HOPLITE
+    CLOAK it ends under the cloak, as low as the cloak clears it."""
+    pts, tt = made[level]
+    g0 = made[0][0][:, :40].copy().view('<f4')
+    tag0 = -g0[:, 8].astype(int)
+    P0 = g0[:, 0:3].astype(np.float64)
+    keep = np.isin(tag0[made[0][1][:, 0]], (1, 2, 3, 6, 7))
+    S = np.vstack([Pu, P0])
+    ST = np.vstack([under, made[0][1][keep] + len(Pu)])
+    cols = (-1.0, 0.0, 1.0) if level == 0 else (-1.0, 1.0)
+    rows = 18 if level == 0 else 8
+    new_p, new_t = [], []
+    base = len(pts)
+    for side in (-1.0, 1.0):
+        # the clasp's middle: the top of its last ring (the near clasp's dome, the far's flat top)
+        clasp = np.isin(tag0, (5, 8)) & (np.sign(P0[:, 0]) == side) & (P0[:, 1] > -0.2)
+        centre = P0[clasp].mean(0)
+        x0 = centre[0]
+        th = np.radians(np.arange(-60.0, 300.0, 0.75))
+        # each angle from the front clasp's (a little under its middle: the clasp covers the strap's end)
+        o_mid = np.array([x0, -0.10, 0.012])
+        rel = centre - o_mid
+        t0 = math.atan2(rel[1], -rel[2]) - 0.04
+
+        def cast(x):
+            o = np.array([x, -0.10, 0.012])
+            D = np.stack([np.zeros_like(th), np.sin(th), -np.cos(th)], 1)
+            k, hit = rays_first(o + D * 0.45, -D, S, ST, 0.45)
+            r = np.where(k >= 0, np.linalg.norm(hit - o, axis=1), np.nan)
+            ok = np.isfinite(r)   # (a gap, as between the collar and the skin: bridged)
+            r[~ok] = np.interp(th[~ok], th[ok], r[ok])
+            return r
+        # out over the shoulder (the owner on MOJO, 2026-12-15: "the straps painted to their neck"): straight up from the
+        # clasp the strap climbed the neck's slope; now it leans out as it rises, STRAP_OUT[sex] by the shoulder's top,
+        # over the shoulder's middle, and keeps that line down the back
+        r0 = cast(x0)
+        y0 = -0.10 + r0 * np.sin(th)
+        top0 = th[np.nanargmax(y0)]
+        u = np.clip((th - t0) / max(top0 - t0, 1e-3), 0.0, 1.0)
+        lean = side * STRAP_OUT[sex] * (u * u * (3 - 2 * u))   # (each angle's sideways step)
+        steps = np.linspace(0.0, 1.0, 5)
+        f = np.abs(lean) / STRAP_OUT[sex] * (len(steps) - 1)
+        i0 = np.clip(np.floor(f).astype(int), 0, len(steps) - 2)
+        fr = f - i0
+        ar = np.arange(len(th))
+        prof = []
+        for c in cols:
+            rs = np.array([cast(x0 + side * STRAP_OUT[sex] * s + c * STRAP_HALF) for s in steps])
+            prof.append(rs[i0, ar] * (1 - fr) + rs[i0 + 1, ar] * fr)
+        prof = np.array(prof)
+        # the run's envelope: never under any surface within 3 degrees, then eased
+        if 1:
+            R = np.max(np.stack([np.roll(prof, s, 1) for s in range(-4, 5)]), 0)
+        ker = np.exp(-0.5 * (np.arange(-6, 7) / 2.5) ** 2)
+        ker /= ker.sum()
+        R = np.array([np.convolve(np.pad(r, 6, mode='edge'), ker, 'valid') for r in R])
+        R = np.maximum(R, prof)   # (never under)
+        # taut (the owner on MOJO, 2026-12-15: "the hoplite shoulder straps are still sitting on the skin"): a strap
+        # pulled over the shoulder spans the hollows (above the collarbone, under the shoulder blade) instead of
+        # following the skin into them; each edge's run lifted to its convex hull, at most STRAP_TAUT off the surface
+        R = np.array([np.minimum(taut(r, th, t0 - 0.05), r + STRAP_TAUT) for r in R])
+        R = R + STRAP_LIFT
+        # where it ends: on the back at the shoulder blade (12 cm under the shoulder's top), or under the cloak
+        ymid = -0.10 + R[len(cols) // 2] * np.sin(th)
+        zmid = 0.012 - R[len(cols) // 2] * np.cos(th)
+        top = th[np.nanargmax(ymid)]
+        t1 = th[(th > top) & (ymid < np.nanmax(ymid) - 0.12) & (zmid > 0)][0]
+        if cloak_tris is not None:   # (under the cloak: it stops where the cloak comes within 2 mm of it)
+            o = np.array([x0, -0.10, 0.012])
+            D = np.stack([np.zeros_like(th), np.sin(th), -np.cos(th)], 1)
+            k, hit = rays_first(o + D * 0.45, -D, Pu, cloak_tris, 0.45)
+            rc = np.where(k >= 0, np.linalg.norm(hit - o, axis=1), np.inf)
+            clash = (th > top) & (rc < R.max(0) + 0.002)
+            if clash.any():
+                t1 = min(t1, th[clash][0] - 0.03)
+        ang = np.linspace(t0, t1, 400)
+        Rr = np.array([np.interp(ang, th, r) for r in R])
+        la = np.interp(ang, th, lean)
+        xyz = np.stack([np.stack([x0 + la + c * STRAP_HALF, -0.10 + r * np.sin(ang),
+                                  0.012 - r * np.cos(ang)], 1) for c, r in zip(cols, Rr)])
+        # rows evenly along the middle's length
+        mid = xyz[len(cols) // 2]
+        s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(mid, axis=0), axis=1))])
+        want = np.linspace(0, s[-1], rows + 1)
+        G = np.stack([np.stack([np.interp(want, s, xyz[i][:, a]) for a in range(3)], 1) for i in range(len(cols))])
+        # normals: across x down the run, outward
+        acr = np.gradient(G, axis=0)
+        dn = np.gradient(G, axis=1)
+        n = np.cross(dn, acr)
+        out = G - np.array([x0, -0.10, 0.012])
+        n *= np.sign((n * out).sum(2, keepdims=True))
+        n /= np.linalg.norm(n, axis=2, keepdims=True)
+        first = base + sum(len(a) for a in new_p)
+        for j in range(rows + 1):
+            for i in range(len(cols)):
+                new_p.append(plate_point(*G[i, j], *n[i, j], i / (len(cols) - 1), j / rows, 4)[None])
+        nc = len(cols)
+        tris = []
+        for j in range(rows):
+            for i in range(nc - 1):
+                a = first + j * nc + i
+                b, c, d = a + 1, a + nc, a + nc + 1
+                tris += [(a, c, b), (b, c, d)]
+        tris = np.array(tris)
+        e = G[0, 1] - G[0, 0]
+        f = G[1, 0] - G[0, 0]
+        if np.dot(np.cross(e, f), n[0, 0]) < 0:   # (wound to face out)
+            tris = tris[:, [0, 2, 1]]
+        new_t.append(tris)
+        if level == 0:   # its two edges: STRAP_THICK of leather down from the face, facing out sideways
+            first = base + sum(len(a) for a in new_p)
+            for e, i in enumerate((0, nc - 1)):
+                sd = acr[i] * (1.0 if i else -1.0)
+                sd /= np.linalg.norm(sd, axis=1, keepdims=True)
+                for j in range(rows + 1):
+                    for k, dz in enumerate((0.0, STRAP_THICK)):
+                        new_p.append(plate_point(*(G[i, j] - n[i, j] * dz), *sd[j], float(i > 0), j / rows, 4)[None])
+            wt = []
+            for e in range(2):
+                o0 = first + e * (rows + 1) * 2
+                for j in range(rows):
+                    a = o0 + j * 2
+                    b, c, d = a + 1, a + 2, a + 3
+                    q = [(a, c, b), (b, c, d)]
+                    sd = acr[0 if e == 0 else nc - 1, j] * (1.0 if e else -1.0)
+                    if np.dot(np.cross(G[0, j + 1] - G[0, j], -n[0, j]), sd) < 0:
+                        q = [(x, z, y) for x, y, z in q]
+                    wt += q
+            new_t.append(np.array(wt))
+        if level or cloak_tris is not None:
+            continue
+        # the disc at the back end: a gilt dome, near only (under the cloak: none)
+        endp, endn = G[len(cols) // 2, -1] - (G[len(cols) // 2, -1] - G[len(cols) // 2, -2]) * 0.6, n[len(cols) // 2, -1]
+        seg = 8
+        a1 = np.cross(endn, [1.0, 0, 0])
+        a1 /= np.linalg.norm(a1)
+        a2 = np.cross(endn, a1)
+        first = base + sum(len(a) for a in new_p)
+        ring = []
+        for t, (rad, up) in enumerate(((0.016, -0.0012), (0.0005, 0.0055))):
+            for i in range(seg + 1):
+                q = 2 * math.pi * i / seg
+                dvec = a1 * math.cos(q) + a2 * math.sin(q)
+                p = endp + dvec * rad + endn * up
+                nn = endn * 0.016 + dvec * 0.0067
+                nn /= np.linalg.norm(nn)
+                new_p.append(plate_point(*p, *nn, i / seg, t, 5)[None])
+        tris = []
+        for i in range(seg):
+            a, b = first + i, first + i + 1
+            c, d = a + seg + 1, b + seg + 1
+            tris += [(a, b, c), (c, b, d)]
+        tris = np.array(tris)
+        P3 = np.concatenate(new_p)[:, :12].copy().view('<f4').reshape(-1, 3)
+        t0i = tris[0] - base
+        if np.dot(np.cross(P3[t0i[1]] - P3[t0i[0]], P3[t0i[2]] - P3[t0i[0]]), endn) < 0:
+            tris = tris[:, [0, 2, 1]]
+        new_t.append(tris)
+    # their weights (the owner on MOJO, 2026-12-14: "the shoulder straps are not connected correctly"): wholly on the
+    # torso, as the plates are, while the shoulder they lie over moves with the collarbone and the arm (THE rig's
+    # collarbone glide), a raised arm swallowed the strap's top under the shoulder and an arm across the chest left it
+    # standing off the neck in a diagonal. Now each point takes the weights of what lies under it (the fitted bell
+    # and the plates: the torso; the shoulder: the suit's own blend there, its collarbone's), smoothed along the strap (STRAP_BLEND), so
+    # it runs from the clasp on the torso over the shoulder as the suit beneath it moves, and down the back
+    NP = np.concatenate(new_p)
+    Q = NP[:, :12].copy().view('<f4').reshape(-1, 3).astype(np.float64)
+    WS = np.vstack([Wu, np.eye(9)[np.zeros(len(P0), np.int64)]])
+    W = surface_weights(Q, S, ST, WS)
+    from scipy.spatial import cKDTree
+    d, k = cKDTree(Q).query(Q, min(len(Q), 32))
+    g = np.exp(-0.5 * (d / STRAP_BLEND) ** 2)
+    W = (W[k] * g[..., None]).sum(1) / g.sum(1, keepdims=True)
+    W[:, 0] += W[:, 1] + W[:, 2]   # (the neck's and the head's shares by the collar to the torso: a strap on the shoulder
+    W[:, 1:3] = 0                  # doesn't turn with the head)
+    pack_weights(NP, W)
+    pts = np.vstack([pts, NP])
+    tt = np.vstack([tt] + new_t)
+    return pts, tt
+
+
+# the strips apart (the owner, 2026-12-14: "the pteruges leather strips really look like a plastic skirt not separate
+# strips"): each leather strip a fifth narrower (a dark gap, the inner ring's black strip, between each two), its own
+# length and lean at the hem (mm, outward only: the clearance at full swing kept), and its own tone; its edges darker
+STRIP_NARROW = 0.80
+STRIP_DROP = np.array([0, -6, 4, -3, 7, -2, 5, -7, 2, -4, 6, -1]) * 0.001
+STRIP_LEAN = np.array([2, 5, 1, 4, 6, 0, 3, 5, 1, 6, 2, 4]) * 0.001
+STRIP_TONE = np.array([1., .88, .95, .84, .97, .9, .86, 1., .92, .87, .96, .89])
+
+
+def apart(geom, ids):
+    layer = ids.reshape(12, 6, 3)
+    P = geom[layer][..., 0:3].astype(np.float64)
+    mid = P[:, :, 1:2]
+    P[:, :, (0, 2)] = mid + (P[:, :, (0, 2)] - mid) * STRIP_NARROW
+    P[..., 1] += STRIP_DROP[:, None, None] * np.clip(np.arange(6) / 3.0, 0, 1)[None, :, None]
+    xz = P[..., [0, 2]]
+    out = xz / np.linalg.norm(xz, axis=-1, keepdims=True)
+    lean = STRIP_LEAN[:, None, None] * (np.arange(6) / 5.0)[None, :, None]
+    P[..., 0] += out[..., 0] * lean
+    P[..., 2] += out[..., 1] * lean
+    for k in range(3):
+        geom[layer, k] = P[..., k]
+    geom[layer, 9] += lean
+
+
+def strips_finish(sex):
+    """The strips (sections 3, the dark inner ring, and 4, the leather; 5 their studs): his colours; the leather's
+    middle and the studs out by up to 6 mm with their swing (at full swing a strip's middle fell behind the lining);
+    each strip lit across its width and shaded down its length (the vertex colour's first byte)"""
+    name = 'av_bottom_%d_%s' % (LOWER_SKIRT, sex)
+    m = read_mdl(os.path.join(ASSETS, name + '.mdl'))
+    assert len(m['secs']) == len(m['mats']) == 6
+    V = m['V']
+    geom = V.view('<f4')[:, :10]   # (a view: the changes land in V)
+    for j, look in ((3, STRIP_DARK), (4, STRIP_LEATHER), (5, STUD)):
+        m['mats'][j] = finish(m['mats'][j], look)
+        a, c, k = m['secs'][j]
+        assert k == j
+        ids = np.unique(m['I'][a:a + c])
+        if j == 4:
+            apart(geom, ids)
+        if j in (4, 5):
+            xz = geom[ids][:, [0, 2]]
+            amount = 0.006 * np.clip((geom[ids, 8] - 0.035) / 0.23, 0, 1)
+            if j == 4:
+                amount *= np.where(np.arange(len(ids)) % 3 == 1, 1., .37)
+            xz += xz * (amount / np.linalg.norm(xz, axis=1))[:, None]
+            geom[ids, 0], geom[ids, 2] = xz.T
+            geom[ids, 9] += amount
+        if j == 5:
+            continue
+        assert len(ids) == 216 and np.all(np.diff(ids) == 1)
+        layer = ids.reshape(12, 6, 3)
+        xyz = V.view('<f4')[:, 0:3][layer]
+        normals = V.view('<f4')[:, 3:6]
+        nl = normals[layer]
+        lat = xyz[:, :, 2] - xyz[:, :, 0]
+        lat /= np.maximum(1e-7, np.linalg.norm(lat, axis=2, keepdims=True))
+        nl += lat[:, :, None, :] * np.array([-.18, 0, .18])[None, None, :, None]
+        normals[layer] = nl / np.linalg.norm(nl, axis=3, keepdims=True)
+        V[layer, 40] = np.rint(np.array([.69, .96, 1., 1., .97, .89])[None, :, None] *
+                               np.array([118, 255, 124] if j == 4 else [175, 211, 175])[None, None, :] *
+                               (STRIP_TONE[:, None, None] if j == 4 else 1.))
+    write_model(os.path.join(ASSETS, name + '.mdl'), m)
+
+
+def strips_far(sex):
+    """Far away, both rings of strips in step: each strip (18 points, 6 rows of 3) as the same few triangles, so no
+    diagonal of the back ring spans two folds and shows through the front"""
+    name = 'av_bottom_%d_%s' % (LOWER_SKIRT, sex)
+    m = read_mdl(os.path.join(ASSETS, name + '.mdl'))
+    far = read_lod(os.path.join(ASSETS, name + '.lod'))
+    before = sum(p.size for p in far) // 3
+    for j in (3, 4):
+        a, c, _ = m['secs'][j]
+        base = int(m['I'][a:a + c].min())
+        strip = [(2, 3, 0), (2, 5, 3)] + ([(5, 9, 3), (5, 11, 9), (11, 15, 9), (11, 17, 15), (15, 17, 16)] if j == 3 else
+                                         [(3, 10, 9), (3, 5, 10), (5, 11, 10), (9, 10, 15), (15, 10, 16), (10, 11, 17),
+                                          (10, 17, 16)])
+        far[j] = np.concatenate([base + k * 18 + np.array(strip).ravel() for k in range(12)])
+    # the hips under the strips (crimson, MAIN COLOR) came through them far away (red flecks at 4 m, more so with the
+    # gaps between the strips, 2026-12-14): far away, where the two rings of strips wrap them all round, not drawn
+    y = m['V'][:, :12].copy().view('<f4').reshape(-1, 3)[:, 1]
+    hips = far[0].reshape(-1, 3)
+    far[0] = hips[~(y[hips] > -0.64).all(1)].ravel()
+    write_lod(os.path.join(ASSETS, name + '.lod'), far, len(m['V']))
+    print('  %-18s far %d -> %d triangles (the strips in step)' % (name, before, sum(p.size for p in far) // 3))
 
 
 # ---------------------------------------------------------------- under a country's colours
@@ -1289,14 +1950,16 @@ def main():
 CH_NONE, CH_PRIMARY, CH_SECONDARY = 0, 1, 2
 
 
-def is_bronze(mat):
+def is_bronze(mat):   # (the bronze, or the plated suits' steel shell)
     tint = struct.unpack_from('<4f', mat, 4)
-    return channel(mat) == CH_NONE and abs(tint[0] - 0.045) < 0.004 and abs(tint[2] - 0.052) < 0.004
+    return channel(mat) == CH_NONE and any(abs(tint[0] - r) < 0.004 and abs(tint[2] - b) < 0.004
+                                           for r, b in ((0.045, 0.052), (STEEL[0][0], STEEL[0][2])))
 
 
-def is_leather(mat):
+def is_leather(mat):   # (the strips' leather, as imported or in astrobleem's colour)
     tint = struct.unpack_from('<4f', mat, 4)
-    return channel(mat) == CH_NONE and abs(tint[0] - 0.11) < 0.01 and abs(tint[1] - 0.065) < 0.01
+    return channel(mat) == CH_NONE and any(abs(tint[0] - r) < 0.01 and abs(tint[1] - g) < 0.01
+                                           for r, g in ((0.11, 0.065), (STRIP_LEATHER[0][0], STRIP_LEATHER[0][1])))
 
 
 def recoloured(mat, ch, k):
@@ -1307,11 +1970,10 @@ def recoloured(mat, ch, k):
     return bytes(b)
 
 
-def kit_copy(src, dst, rule, extra=('.swish', '.swing')):
+def kit_copy(src, dst, rule, extra=('.swish', '.swing', '.lod')):
     m = read_mdl(os.path.join(ASSETS, src + '.mdl'))
     m['mats'] = [rule(mat) for mat in m['mats']]
-    V, parts = pick(m, lambda k, mat: True)
-    write(os.path.join(ASSETS, dst + '.mdl'), m['ver'], [(V, parts)])
+    write_model(os.path.join(ASSETS, dst + '.mdl'), m)   # (every vertex kept: a .lod's far rows may use ones the near list doesn't)
     for e in extra:
         if os.path.exists(os.path.join(ASSETS, src + e)):
             shutil.copyfile(os.path.join(ASSETS, src + e), os.path.join(ASSETS, dst + e))

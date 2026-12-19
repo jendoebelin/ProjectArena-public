@@ -58,7 +58,8 @@ enum : uint8_t { R_HELLO = 1, R_WELCOME = 2, R_SEND = 3, R_PING = 4, R_BYE = 5, 
                  R_MYSTATS = 15, R_LIVE = 16, R_CROWD = 17,     // (8-15: player statistics; 16-17: The Crowd)
                  R_TRAIN = 18, R_BOARDREQ = 19, R_BOARD = 20,    // (18-20: TRAINING's leaderboards, 0.3.12)
                  R_SOUNDVOTE = 21,                               // (21: SOUND STUDIO's votes, 0.3.16)
-                 R_MUTECODE = 22 };                              // (22: MUTED PLAYERS' codes, 0.3.23)
+                 R_MUTECODE = 22,                                // (22: MUTED PLAYERS' codes, 0.3.23)
+                 R_MOVECODE = 23, R_MOVEKEY = 24 };              // (23-24: MOVE MY STATS, 0.3.32)
 static const double kRotateDelay = 6.0;          // match summary -> both players out, the queue in
 static const double kMemberTimeout = 4.0;
 
@@ -576,6 +577,17 @@ const Net::Board* Net::board(int lessonId, int kind) const {
 }
 
 void Net::requestMyStats() { relaySend(R_MYSTATS, nullptr, 0); }
+// MOVE MY STATS (0.3.32): a code for our key from the server, or a code from another install sent for its key
+void Net::requestMoveCode() { moveCode_[0] = 0; moveState_ = 1; moveAsked_ = now_; relaySend(R_MOVECODE, nullptr, 0); }
+void Net::sendMoveCode(const char* code) {
+    uint8_t b[6] = {};
+    for (int i = 0; i < 6 && code[i]; ++i) b[i] = (uint8_t)code[i];
+    moveResult_ = -1; moveState_ = 2; moveAsked_ = now_;
+    relaySend(R_MOVEKEY, b, 6);
+}
+int Net::moveState() const {   // (an old server never answers: after 6 s, 5 = the server can't)
+    return (moveState_ == 1 || moveState_ == 2) && now_ - moveAsked_ > 6.0 ? 5 : moveState_;
+}
 void Net::deleteMyStats() { relaySend(R_DELETE, nullptr, 0); LOGI("stats: delete requested"); }
 
 void Net::requestStats(uint32_t hostVip) {
@@ -866,11 +878,12 @@ static void writeState(Writer& w, const Game& g) {
         }
     if (g.np == 2) w.put<float>(g.now);   // (... and the host's game clock: how far to look ahead, steady)
     // (the rules this match plays: an option an older player's game lacks goes out at regulation, FAIR MATCHES)
-    if (g.np == 2) w.put<uint8_t>((uint8_t)g.tun.strikeSpeedNow());   // (0.3.19: STRIKE SPEED)
+    // (0.3.19: STRIKE SPEED; RETURNS ONLY, 0.3.32, goes out as REGULATION here and in THE CLASSIC BALL's byte, below)
+    if (g.np == 2) w.put<uint8_t>((uint8_t)(g.tun.strikeSpeedNow() >= 3 ? 0 : g.tun.strikeSpeedNow()));
     if (g.np == 2) w.put<int8_t>((int8_t)g.tun.foulShiftNow());       // (0.3.20: FOUL LINE)
     if (g.np == 2)   // (0.3.21, ROOMS AND THEIR OPTIONS: MAIDEN, AIM ASSIST's step, STRIKE ZONE, BALL GROWTH, as they play)
         w.put<uint8_t>((uint8_t)((g.tun.maidenNow() ? 1 : 0) | (g.tun.aimAssistNow() << 1) | (g.tun.strikeZoneNow() << 3) |
-                                 (g.tun.ballGrowthNow() << 5)));
+                                 (std::min(3, g.tun.ballGrowthNow()) << 5)));   // (CLASSIC, 0.3.32: REGULATION here, its own below)
     if (g.np == 2) w.put<uint8_t>((uint8_t)g.tun.roundsToWinNow());   // (0.3.21: ROUNDS, rounds to win: BEST OF 1 to 9)
     if (g.np == 2) w.put<uint8_t>((uint8_t)g.tun.shieldSizeNow());    // (0.3.21: SHIELD SIZE, 0 regulation .. 4 double)
     if (g.np == 2) w.put<uint8_t>((uint8_t)(g.tun.ballFeel & BALL_FEEL_ALL));   // (0.3.21: BALL FEEL, BALL_* bits)
@@ -981,6 +994,11 @@ static void writeState(Writer& w, const Game& g) {
     // (0.3.30, APPLY NOW & START NEW MATCH: the host's count of matches ended for new rules. After BARE HANDS' byte:
     // older builds stop before it, and see only the match starting again)
     w.put<uint8_t>(g.rulesRestarts);
+    // (0.3.32, THE CLASSIC BALL as this match plays it: bit 0 BALL GROWTH: CLASSIC, bit 1 STRIKES: RETURNS ONLY, bit 2
+    // RETURNS: HOMING. After the restarts' byte: older builds stop before it, and with an older player in the match
+    // every bit is 0 anyway (FAIR MATCHES))
+    w.put<uint8_t>((uint8_t)((g.tun.ballGrowthNow() == 4 ? 1 : 0) | (g.tun.strikeSpeedNow() == 3 ? 2 : 0) |
+                             (g.tun.returnsHomingNow() ? 4 : 0)));
 }
 
 // Events ride at the front of every STATE packet: the last ~0.3 s of events with consecutive ids, so a lost or
@@ -1211,6 +1229,15 @@ static bool readState(Reader& r, Game& g, int localIndex) {
     // (APPLY NOW & START NEW MATCH, hosts from 0.3.30; an older host: none)
     g.rulesRestarts = 0;
     if (r.ok && r.e - r.p >= 1) g.rulesRestarts = r.get<uint8_t>();
+    // (THE CLASSIC BALL, hosts from 0.3.32; an older host: none, so BALL GROWTH and STRIKES as the bytes above say and
+    // RETURNS: STRAIGHT)
+    g.tun.returnsHoming = false;
+    if (r.ok && r.e - r.p >= 1) {
+        const uint8_t o = r.get<uint8_t>();
+        if (o & 1) g.tun.ballGrowth = 4;
+        if (o & 2) g.tun.strikeSpeed = 3;
+        g.tun.returnsHoming = (o & 4) != 0;
+    }
     return r.ok;
 }
 
@@ -1883,6 +1910,21 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
                 }
                 continue;
             }
+            if (t == R_MOVECODE && rr.e - rr.p >= 8) {   // MOVE MY STATS: our code (zeros: refused), its seconds
+                std::memcpy(moveCode_, rr.p, 6); moveCode_[6] = 0;
+                uint16_t secs;
+                std::memcpy(&secs, rr.p + 6, 2);
+                moveUntil_ = now_ + secs;
+                moveState_ = moveCode_[0] ? 3 : 4;
+                continue;
+            }
+            if (t == R_MOVEKEY && rr.e - rr.p >= 1) {   // ... the other install's key for the code we sent (0), or why not
+                moveResult_ = rr.p[0];
+                if (moveResult_ == 0 && rr.e - rr.p >= 17) std::memcpy(moveKey_, rr.p + 1, 16);
+                else if (moveResult_ == 0) moveResult_ = 1;
+                moveState_ = 6;
+                continue;
+            }
             if (t == R_MUTECODE) {   // MUTED PLAYERS: (virtual address, its code for us) pairs; zeros: none
                 for (const uint8_t* q = rr.p; q + 12 <= rr.e; q += 12) {
                     uint32_t v;
@@ -2301,8 +2343,11 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
             // room, its team mode and THE ONE; for each of the four its colour (3), team, points (i16), health and out;
             // the four countries; players 2 and 3's names (16) and match counts (8 x u16). Players 0 and 1's names and
             // counts are the 82's)
-            uint8_t b[82 + 104] = {};
-            const int n = live_.np == 4 ? 82 + 104 : 82;
+            // (THE RULES, 0.3.32: two players, 6 bytes after the 82: a 2, the room, the rounds to win, THE EFFORT CARD's
+            // level + 1, the match's or round's time (u16 s); four players, one byte after the 186: that level + 1.
+            // Older relays read neither: they look at the 82, and at 186 bytes only after a 4)
+            uint8_t b[82 + 104 + 1] = {};
+            const int n = live_.np == 4 ? 82 + 104 + 1 : 82 + 6;
             b[0] = live_.state;
             std::memcpy(b + 1, live_.score, 4);
             b[5] = live_.nation[0]; b[6] = live_.nation[1];
@@ -2318,7 +2363,7 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
                 std::memcpy(b + 48 + 16 * k, v, 16);
             }
             b[80] = live_.round; b[81] = live_.overtime;
-            if (n > 82) {
+            if (live_.np == 4) {
                 uint8_t* q = b + 82;
                 *q++ = 4; *q++ = live_.room; *q++ = live_.teamMode; *q++ = live_.theOne;
                 for (int p = 0; p < 4; ++p) {
@@ -2336,6 +2381,10 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
                                            (uint16_t)std::min(6000.f, std::max(0.f, s.topSpeed * 100.f))};
                     std::memcpy(q, v, 16); q += 16;
                 }
+                *q++ = live_.effort;
+            } else {
+                b[82] = 2; b[83] = live_.room; b[84] = live_.roundsToWin; b[85] = live_.effort;
+                std::memcpy(b + 86, &live_.timeSecs, 2);
             }
             relaySend(R_LIVE, b, n);
         }
