@@ -29,9 +29,6 @@ each is credited here, and as the author of a credit commit, so GitHub lists the
 - **Three outfits redone** (0.3.32, sent through the studio's shared folder): the STREET JACKET (a clean collar and a
   zip to the top), the ARENA JERSEY (a clean hem) and the TRAINING TEE (its shoulder panels redrawn as clean yokes),
   both cuts of each, with their far models and designs.
-- **The shape of CLASSIC's gripper prongs** (0.3.32, from his Aster cradle, sent through the studio's shared folder):
-  the hinged prongs that spread round the knuckle guard and close on the held ball, drawn after his cradle's wings in
-  tools/blender/classic_gauntlet.py.
 
 ## grantponting
 
