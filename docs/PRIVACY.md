@@ -1,6 +1,6 @@
 # Project Arena privacy policy
 
-_Last updated: 5 December 2026. Contact: vrsportsfan@gmail.com._
+_Last updated: 27 December 2026. Contact: vrsportsfan@gmail.com._
 
 Project Arena is a free, open-source VR game. This policy explains what the game and the community servers do with
 information about you.
@@ -27,7 +27,8 @@ The game keeps these in its own folder on your headset or PC (`%APPDATA%\Project
 - your match recordings, only if you turn them on (below);
 - from version 0.3.28, only if you use them: the match you just played (REPLAYS), the matches you save
   (MY REPLAYS), and with each clip you save, the part of the match it shows (see Replays, clips and score cards);
-- from version 0.3.29, your EFFORT totals (see EFFORT, below).
+- from version 0.3.29, your EFFORT totals (see EFFORT, below);
+- a random id for cross-play rooms (from version 0.3.33; sent only when you join one, see Cross-play rooms).
 
 They are not sent to us, except in a bug report you choose to send (below). Uninstalling the game removes them on
 Quest; on PC you can delete the folder.
@@ -40,7 +41,7 @@ In the WINDOW mode on Quest 3 / 3S the game asks for access to **spatial data**:
 room, used frame by frame on the headset to hide real things inside the court. It is not stored or sent anywhere,
 and you can refuse it (WINDOW then works without hiding them).
 
-## Hand tracking round the controller (Quest, from version 0.3.28)
+## Hand tracking round the controller (Quest from version 0.3.28, PC from 0.3.33)
 
 When you hold the controllers, the game asks the headset's **hand tracking** where your fingers are on them, so
 your own hands in the game sit on the controller as yours really do. It is used frame by frame on the headset to draw
@@ -48,7 +49,10 @@ your own hands, and nothing else: it is not stored, not kept in replays or clips
 players see your hands posed from your trigger and grip buttons only. If the headset doesn't sense your fingers
 (hand tracking turned off, or controllers that don't report it), your hands are posed from the buttons instead.
 
-## Playing with your bare hands (Quest, from version 0.3.29)
+Your game does tell the match which kind of controllers you hold (a Quest 2's, a Valve Index's), so other players see
+yours in your hands. It goes with your movements, a match's replay keeps it with them, and it is used only to draw them.
+
+## Playing with your bare hands (Quest from version 0.3.29, PC from 0.3.33)
 
 When you put the controllers down, the game uses the headset's **hand tracking** so your hands can play. On the
 headset, each frame, it turns where your hand's joints are into what a controller would give: where your palm is,
@@ -58,7 +62,8 @@ is bare so nobody draws a controller in it. With it goes which RELEASE setting t
 measures its throws as yours would; that isn't kept. The joints themselves (your fingers) are used on the headset to
 draw your own hands and, on PUSH TO TALK, to see when one finger is held out so your mic opens (POINT TO TALK), and
 nothing else: they are not stored, not kept in replays or clips, and not sent anywhere. Other players see your hands
-posed from open or closed only. SETTINGS > CONTROLLERS > HANDS: OFF keeps your hands out of matches; the menus still
+posed from open or closed only. On a PC your headset's software and SteamVR (or Meta's PC app) pass your hands'
+joints to the game on that PC, and the game does the same with them there. SETTINGS > CONTROLLERS > HANDS: OFF keeps your hands out of matches; the menus still
 work by pointing and pinching.
 
 The game also has a throw log for testing, which only a developer can turn on, for their own headset. In the game's
@@ -174,6 +179,29 @@ Voice is streamed live and is **never recorded or stored** by the game or by the
 for microphone permission the first time you press TALK in a room (from version 0.3.30 a panel shows TALK's button the
 first time you are in a room with someone; NO THANKS puts it away); you can refuse it and still play.
 
+## Cross-play rooms (only when you turn them on and join one)
+
+From version 0.3.33, **MULTIPLAYER > CROSS-PLAY ROOMS** (off unless you turn it on) lists rooms run by the communities of
+other games. When you join one, our server passes these on to the server that community runs:
+- your player name, with _PA after it;
+- a random id your game makes once and keeps, so that community can tell it is the same player next time (it is not
+  your player key, and it says nothing about your device);
+- your avatar's look;
+- your head and hand movement, and what you do in the match (throws, hits, blocks).
+
+Everyone in that room receives your name, look and movement. The server is run by the community, not by us: what it or
+its players keep, and for how long, is outside our control. Because the id stays the same, they can recognize you even
+after you change your name. Your voice, your private player key, your real device name and your internet address are not
+passed on. Nothing is passed on while you are not in such a room.
+
+**What our server keeps:** its log notes your player name, game version, which room you joined, and when you joined and
+left. When our practice bot is in the room, it also keeps a technical record of the match (throws, catches, blocks, ball
+positions, scores and results) with no names, player ids or looks. We use it to fix problems and improve the bot. It is
+deleted after 7 days. These matches do not count in your statistics.
+
+The id is made on your device. Uninstalling the game (or deleting its folder on PC) removes it, and a reinstalled game
+makes a new one.
+
 ## Player statistics (online matches against another player)
 
 When you play an online match against another person (never the practice bot), the official server keeps your career
@@ -274,7 +302,8 @@ storage).
 A community server forwards game and voice packets between players. It sees your IP address, as any internet
 service does, and does not show it to other players. The official server keeps a short log of when a player name
 joins and leaves, with the game's version number (from 0.3.11), to keep the service running, to see who needs an
-update and to deal with abuse. It does not store voice or game content.
+update and to deal with abuse. It does not store voice or movement.
+What it keeps about matches is under Player statistics and Cross-play rooms.
 Community servers run by other people follow their own rules.
 
 ## Discord status (PC, from version 0.3.13)
