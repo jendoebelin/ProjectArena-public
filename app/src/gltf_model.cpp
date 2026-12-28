@@ -303,18 +303,14 @@ struct Doc {
 
 }   // namespace
 
-bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const char* name, std::string* err, GltfRig* rig) {
-    auto fail = [&](const char* why) {
-        LOGE("gltf %s: %s", name, why);
-        if (err) *err = why;
-        return false;
-    };
+// the file's two chunks found and its JSON read; null: fine, else why not
+static const char* openDoc(const uint8_t* glb, size_t size, Doc& d) {
+    auto fail = [](const char* why) { return why; };
     if (size < 20 || std::memcmp(glb, "glTF", 4) != 0) return fail("not a glb");
     uint32_t ver, total;
     std::memcpy(&ver, glb + 4, 4);
     std::memcpy(&total, glb + 8, 4);
     if (ver != 2 || total > size) return fail("not glTF 2.0, or cut short");
-    Doc d;
     const uint8_t* json = nullptr;
     size_t jsonSize = 0;
     for (size_t at = 12; at + 8 <= total;) {
@@ -329,6 +325,34 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
     if (!json) return fail("no JSON chunk");
     Parser ps{(const char*)json, (const char*)json + jsonSize};
     if (!ps.value(d.j) || d.j.kind != Json::Obj) return fail("its JSON doesn't parse");
+    return nullptr;
+}
+
+// every picture in the file decoded, by its place in it; one that can't be read is left out
+static void readImages(const Doc& d, const char* name, std::map<int, GltfPrepared::Image>& out) {
+    if (!d.bin) return;
+    const Json* images = d.j.get("images"), * views = d.j.get("bufferViews");
+    for (int k = 0; images && views && k < (int)images->size(); ++k) {
+        const Json* bv = images->at(k)->get("bufferView") ? views->at(images->at(k)->i("bufferView", -1)) : nullptr;
+        if (!bv || bv->i("byteOffset", 0) < 0 || bv->i("byteLength", 0) <= 0) continue;
+        const size_t off = (size_t)bv->i("byteOffset", 0), len = (size_t)bv->i("byteLength", 0);
+        if (off + len > d.binSize) continue;
+        int w = 0, h = 0, ch = 0;
+        stbi_uc* px = stbi_load_from_memory(d.bin + off, (int)len, &w, &h, &ch, 4);
+        if (!px) { LOGW("gltf %s: image %d unreadable (%s)", name, k, stbi_failure_reason()); continue; }
+        out[k] = GltfPrepared::Image{w, h, std::vector<uint8_t>(px, px + (size_t)w * h * 4)};
+        stbi_image_free(px);
+    }
+}
+
+bool gltfPrepare(const uint8_t* glb, size_t size, GltfPrepared& out, const char* name, std::string* err, GltfRig* rig) {
+    auto fail = [&](const char* why) {
+        LOGE("gltf %s: %s", name, why);
+        if (err) *err = why;
+        return false;
+    };
+    Doc d;
+    if (const char* why = openDoc(glb, size, d)) return fail(why);
     const Json* nodes = d.j.get("nodes");
     const Json* meshes = d.j.get("meshes");
     if (!nodes || !meshes) return fail("no nodes or meshes");
@@ -426,8 +450,8 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
     const Json* mats = d.j.get("materials");
     const int nmat = mats ? (int)mats->size() : 0;
     std::vector<Material> outMats(nmat + 1);   // (the last: for primitives without a material)
-    std::map<int, GLuint> texOfImage;
-    std::vector<GLuint> made;   // (the textures made here: the model's own, or freed if it fails)
+    std::vector<int> imageOf(nmat + 1, -1);   // (each material's picture in out.images: its texture is made at the upload)
+    readImages(d, name, out.images);
     for (int k = 0; k < nmat; ++k) {
         const Json& mj = mats->arr[k];
         Material& mt = outMats[k];
@@ -441,27 +465,7 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
             if (const Json* bt = pbr->get("baseColorTexture")) {
                 const Json* tex = d.j.get("textures") ? d.j.get("textures")->at(bt->i("index", -1)) : nullptr;
                 const int img = tex ? tex->i("source", -1) : -1;
-                const Json* im = d.j.get("images") ? d.j.get("images")->at(img) : nullptr;
-                if (im && texOfImage.count(img)) mt.diffuse = texOfImage[img];
-                else if (im && im->get("bufferView")) {
-                    const Json* bvs = d.j.get("bufferViews");   // (none listed: no image, never a null read)
-                    const Json* bv = bvs ? bvs->at(im->i("bufferView", -1)) : nullptr;
-                    const bool fine = bv && d.bin && bv->i("byteOffset", 0) >= 0 && bv->i("byteLength", 0) > 0;
-                    const size_t off = fine ? (size_t)bv->i("byteOffset", 0) : 0, len = fine ? (size_t)bv->i("byteLength", 0) : 0;
-                    int w = 0, h = 0, ch = 0;
-                    if (fine && off + len <= d.binSize) {
-                        stbi_uc* px = stbi_load_from_memory(d.bin + off, (int)len, &w, &h, &ch, 4);
-                        if (px) {
-                            mt.diffuse = r.createTexture(w, h, px, true);
-                            made.push_back(mt.diffuse);
-                            stbi_image_free(px);
-                            LOGI("gltf %s: image %d %dx%d", name, img, w, h);
-                        } else {
-                            LOGW("gltf %s: image %d unreadable (%s)", name, img, stbi_failure_reason());
-                        }
-                    }
-                    texOfImage[img] = mt.diffuse;
-                }
+                if (out.images.count(img)) imageOf[k] = img;
             }
         }
         if (const Json* ds = mj.get("doubleSided"); ds && ds->b) mt.flags |= MAT_TWOSIDED;
@@ -598,28 +602,23 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
         }
     }
     // one vertex buffer, one index buffer, a section per material that has triangles
-    std::vector<uint8_t> allV;
-    std::vector<uint32_t> allI;
-    std::vector<Section> secs;
-    std::vector<Material> used;
     uint32_t vbase = 0;
     for (int k = 0; k <= nmat; ++k) {
         if (tris[k].empty()) continue;
-        Section s{(uint32_t)allI.size(), (uint32_t)tris[k].size(), (uint32_t)used.size()};
-        for (uint32_t ix : tris[k]) allI.push_back(ix + vbase);
-        allV.insert(allV.end(), verts[k].begin(), verts[k].end());
+        Section s{(uint32_t)out.indices.size(), (uint32_t)tris[k].size(), (uint32_t)out.materials.size()};
+        for (uint32_t ix : tris[k]) out.indices.push_back(ix + vbase);
+        out.vertices.insert(out.vertices.end(), verts[k].begin(), verts[k].end());
         vbase += vcount[k];
-        used.push_back(outMats[k]);
-        secs.push_back(s);
+        out.materials.push_back(outMats[k]);
+        out.imageOf.push_back(imageOf[k]);
+        out.sections.push_back(s);
     }
-    auto dropTextures = [&]() { for (GLuint t : made) glDeleteTextures(1, &t); };
-    if (allI.empty()) { dropTextures(); return fail("no triangles"); }
-    if (!r.createModel(out, allV.data(), vbase, skin, allI.data(), (uint32_t)allI.size(), secs, used, name)) {
-        dropTextures();
+    if (out.indices.empty()) {
         if (rig) rig->count = 0;
-        return fail("upload");
+        return fail("no triangles");
     }
-    out.ownTextures = made;
+    out.vertexCount = vbase;
+    out.skinned = skin;
     if (rig && skin) {   // (THE TALK BUTTON LIT: each slot's middle, and the parts known, for the log)
         std::string parts;
         static const char* kPart[] = {"", "trigger", "grip", "A", "B", "X", "Y", "stick", "menu", "system"};
@@ -634,9 +633,66 @@ bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const
         }
         LOGI("gltf %s: parts that can be lit: %s", name, parts.empty() ? "none" : parts.c_str());
     }
-    LOGI("gltf %s: %d primitives, %u vertices, %u triangles, %d materials%s", name, prims, vbase, (unsigned)allI.size() / 3,
-         (int)used.size(), skin ? ", skinned" : "");
+    LOGI("gltf %s: %d primitives, %u vertices, %u triangles, %d materials%s", name, prims, vbase, (unsigned)out.indices.size() / 3,
+         (int)out.materials.size(), skin ? ", skinned" : "");
     return true;
+}
+
+bool gltfReadFar(GltfPrepared& p, const uint8_t* d, size_t size) {
+    uint32_t h[2], n = 0;
+    if (size < 12 || std::memcmp(d, "SLOD", 4) != 0) return false;
+    std::memcpy(h, d + 4, 8);
+    const size_t at = 12 + size_t(h[1]) * 8, isz = h[0] == 2 ? 2 : 4;
+    if ((h[0] != 1 && h[0] != 2) || h[1] != p.sections.size() || size < at + 4) return false;
+    std::memcpy(&n, d + at, 4);
+    if (size < at + 4 + size_t(n) * isz) return false;
+    std::vector<uint32_t> idx(n);
+    for (uint32_t k = 0; k < n; ++k) {
+        std::memcpy(&idx[k], d + at + 4 + k * isz, isz);   // (little-endian, as everywhere here)
+        if (idx[k] >= p.vertexCount) return false;   // (not this model's)
+    }
+    std::vector<Section> secs;
+    for (uint32_t s = 0; s < h[1]; ++s) {
+        uint32_t fc[2];
+        std::memcpy(fc, d + 12 + size_t(s) * 8, 8);
+        if (size_t(fc[0]) + fc[1] > n) return false;
+        secs.push_back({fc[0], fc[1], p.sections[s].material});
+    }
+    p.farIndices = std::move(idx);
+    p.farSections = std::move(secs);
+    return true;
+}
+
+int gltfUploadStep(Renderer& r, GltfPrepared& p, Model& out, const char* name) {
+    for (size_t k = 0; k < p.materials.size(); ++k) {   // (a picture not made yet: that one, and no more this time)
+        const auto im = p.images.find(p.imageOf[k]);
+        if (im == p.images.end() || p.textures.count(im->first)) continue;
+        p.textures[im->first] = r.createTexture(im->second.w, im->second.h, im->second.rgba.data(), true);
+        return 0;
+    }
+    std::vector<GLuint> made;   // (the model's own, or freed if it fails)
+    for (const auto& t : p.textures) made.push_back(t.second);
+    for (size_t k = 0; k < p.materials.size(); ++k)
+        if (const auto t = p.textures.find(p.imageOf[k]); t != p.textures.end()) p.materials[k].diffuse = t->second;
+    if (!r.createModel(out, p.vertices.data(), p.vertexCount, p.skinned, p.indices.data(), (uint32_t)p.indices.size(), p.sections, p.materials, name)) {
+        for (GLuint t : made) glDeleteTextures(1, &t);
+        LOGE("gltf %s: upload", name);
+        return -1;
+    }
+    out.ownTextures = made;
+    if (!p.farIndices.empty()) r.addFar(out, p.farIndices, p.farSections);
+    return 1;
+}
+
+bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const char* name, std::string* err, GltfRig* rig) {
+    GltfPrepared p;
+    if (!gltfPrepare(glb, size, p, name, err, rig)) return false;
+    int up = 0;
+    while (up == 0) up = gltfUploadStep(r, p, out, name);
+    if (up > 0) return true;
+    if (rig) rig->count = 0;
+    if (err) *err = "upload";
+    return false;
 }
 
 int gltfPartOfName(const std::string& name) {

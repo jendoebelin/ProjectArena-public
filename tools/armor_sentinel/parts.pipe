@@ -1,0 +1,12 @@
+# Sentinel, part dimensions in millimetres at 1:1. X across, Y up, Z out.
+# A short extrusion is the gauge for the long swept steps of the ribs.
+_mm = 0.001
+_rib = [(-12,-1), (12,-1), (12,9), (10,13), (7,13), (7,16), (3,18), (-6,18), (-10,15), (-12,10)]
+ribGauge = extrude2d(_rib,0,10) | rot(90,0,0) | move(-100,0,0) | scale(_mm) | mat("brushed_steel")
+# Bolt-free service bezel with a cut-through lozenge for the power readout.
+_outer = [(-14,20),(-7,29),(7,29),(14,20),(14,-13),(0,-30),(-14,-13)]
+_aperture = [(-6,15),(-3,19),(3,19),(6,15),(6,-8),(0,-16),(-6,-8)]
+inspection = extrude2d(_outer,0,8, holes=[_aperture]) | scale(_mm) | mat("chrome")
+# Dust seal on the axis of the shoulder servo. Lathe section is radius, height.
+_shroud = [(24,0),(24,4),(21,7),(16,7),(14,5),(14,0),(24,0)]
+race = revolve(_shroud,segs=12) | move(85,0,0) | scale(_mm) | mat("brushed_steel")

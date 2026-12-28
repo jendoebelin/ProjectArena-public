@@ -84,6 +84,11 @@ constexpr int kGauntletStyles = 8;
 // the gauntlets a player can pick: CLASSIC (7) taken out (the owner, 2026-12-18: "I do not like our classic gauntlet"); its
 // code and models kept, but a 7 (a saved look, another game's) is STRIKER here, as in 0.3.31. 8 puts it back
 constexpr int kGauntletChoices = 7;
+// and CONTROLLER (3), your own hand round the controller, for now (the owner, 2026-12-24: "technically the energy ball should
+// be too spicy for you to touch barehanded"): passed over in the choices, a 3 is STRIKER, its code and models kept. true
+// puts it back
+constexpr bool kControllerLook = false;
+inline bool gauntletOffered(int k) { return k >= 0 && k < kGauntletChoices && (k != 3 || kControllerLook); }
 inline bool plateGauntlet(int k) { return k != 3 && k >= 0 && k < kGauntletStyles; }
 inline bool grappleGauntlet(int k) { return k >= 4 && k < kGauntletStyles; }
 // THE CONTROLLER IN YOUR HAND: where the forearm ends in that glove, in hand h's own grip frame (main sets it once the
@@ -122,6 +127,14 @@ constexpr int kSuitHoplite = 23, kSuitHopliteCloak = 24, kGearHoplite = 12;
 // The HOPLITE CLOAK's cloak sways on its own (capeKind 4: a second swing, so cloak and skirt each move their own way),
 // and the helm's horsehair, av_gear_12a, swings as hair does (the brush in three sections, the tassel hanging)
 constexpr int kLowerHoplite = 7;
+// SUIT 25 JUNGLE FIELD SHIRT and 26 JUNGLE CROP TOP (0.3.33; astrobleem's Arena-Jungle-Explorer-Four-Outfits, 2026-12-19):
+// olive explorer shirts, each on both bodies (the owner, 2026-12-19: every outfit on both, two outfits; his four tops
+// joined in pairs: the field shirt open at the front, tucked on a feminine body; the cropped shirt, tied over a bra top
+// on a feminine body). Both wear their own khaki UTILITY SHORTS (av_bottom_jungle_*) in the LOWER BODY's place (the row
+// greyed, kept, as under a dress). Their own colours, not MAIN or TRIM COLOR, so bots never draw them (random()).
+// Older versions: GRID RUNNER
+constexpr int kSuitJungleField = 25, kSuitJungleCrop = 26;
+inline bool jungleSuit(int suit) { return suit == kSuitJungleField || suit == kSuitJungleCrop; }
 inline bool machineHead(const AvatarDesc& d) { return d.headgear == kGearScarab; }
 // HIGH PIGTAILS under a helmet that closes round the sides of the head (GRID, RACER, HOOD, CREST, HORNED, VECTOR,
 // HOPLITE): their tails, tied high where the helmet is, aren't drawn (the owner, 2026-11-30: "might make sense to hide
@@ -235,6 +248,8 @@ struct Rig {
     bool arm[2] = {false, false};  // hand tracked
     Bone upper[2], fore[2];        // 0 = left, 1 = right
     Mat4 skin[BONE_COUNT];         // bind -> world for the skinned parts
+    float gapCovered[2] = {0, 0};  // (THE ARM COVERS THE GAP: how much of it the arm is drawn longer by, m)
+    Vec3 foreShort[2];             // (... and where the forearm would end without)
     float reachGap[2] = {0, 0};    // THE REACH: how far each forearm ends short of its gauntlet (m; the arm never stretches)
     Vec3 wrist[2];                 // THE WRIST BENDS: where each forearm is meant to end, in its gauntlet (fore.b, short by reachGap)
     // THE WRIST JOINT: the point each forearm and its cuff turn about (wrist, unless the joint took over: RigTuning
@@ -256,6 +271,7 @@ struct Rig {
     // out from the line, and the line's own way, shoulder to wrist), for stepRig; Ok: an arm bent enough to have one
     Vec3 elbowWant[2], elbowAxis[2];
     bool elbowWantOk[2] = {false, false};
+    struct ElbowOf { Vec3 S, aim, C; float rho = 0.f; } elbowOf[2];   // (... its shoulder, wrist, circle: world)
     // UPPER ARM TWIST (0.3.27): the same for each upper arm against its collarbone, turned back at the shoulder, less and
     // less toward the elbow: twist[32..63], 8 more vec4 laid out as the forearms' (the bind shoulder and shoulder ->
     // elbow, the shoulder (world), the upper arm's axis); upperRoll: the roll (rad; with the rig's state it goes on past
@@ -323,6 +339,7 @@ struct RigState {
     BeardMotion beard;            // FACIAL HAIR
     Vec3 elbowDir[2];             // ELBOW SWING: each elbow's way out from its shoulder-to-wrist line (torso space)
     bool elbowKnown[2] = {false, false};
+    float elbowPush[2] = {0, 0};  // ... and turned on from there by this, out of the body (rad; RigTuning swingClear)
     // UPPER ARM TWIST: each upper arm's roll as last drawn, so the next goes on from it past half a turn instead of
     // flipping to the other side (kept by solveRig itself: the drawn rig is the one that knows it)
     mutable float upperRoll[2] = {0, 0};
@@ -341,6 +358,7 @@ struct RigState {
     Vec3 foreDir[2] = {{0, 0, 1}, {0, 0, 1}};
     Vec3 foreEnd[2];
     bool foreKnown[2] = {false, false};
+    Vec3 foreB[2] = {{0, 0, 0}, {0, 0, 0}};   // (the forearm's end by the hand, in the grip's axes from it: the wrist strap)
     // THE WRIST JOINT: the cuff turns about foreEnd (Rig::pivot) carrying foreLine onto foreTurnTo (the elbow's way from
     // the joint), both grip frame, no further than kWristMostDeg until the joint takes over (pivotWeight: then all the way)
     Vec3 foreLine[2] = {{0, 0, 1}, {0, 0, 1}}, foreTurnTo[2] = {{0, 0, 1}, {0, 0, 1}};
@@ -352,6 +370,13 @@ struct RigState {
     float freeWeight[2] = {0, 0};     // (1: the hand is free of the ball)
     double shiftAt = -1.0;
     Vec3 foreElbow[2];
+    // OFF ITS OWN SHIELD (0.3.33): the raised shield's pane on each hand, set by whoever draws the body before it is
+    // stepped (main.cpp drawAvatarBody): the pane in the hand's grip frame (its normal the pane's y) and its half sizes
+    // (soon: up, or about to be: the hand holds the ball it rises with; the elbow is on its way before the shield is there)
+    struct Pane { bool up = false, soon = false; Pose at; float hx = 0.f, hz = 0.f; } pane[2];
+    // HANDS OUT OF THE BODY (0.3.33): how far each hand is drawn moved out of the torso (world, m), and when last eased
+    Vec3 outShift[2];
+    double outAt = -1.0;
 };
 
 // Skeleton and arm-attachment values the rig uses, adjustable live in developer mode (MENU > SETTINGS > TUNING; the
@@ -382,8 +407,19 @@ struct RigTuning {
     // ELBOW SWING (the jump rope, 2026-11-27): how fast an elbow may swing round its shoulder-to-wrist line (radians a
     // second; 0: as each frame's rig puts it, as before). A real elbow swings; a rule that changes its mind jumped it
     float elbowSwing = 18.85f;
-    bool swingClear = false;                    // ... and on its way round, kept out of the body
-    bool swingLong = false;                     // ... the long way round when the short way is through the body
+    // ... and on its way round, kept out of the body (on since 0.3.33): pushed, swing and push together no
+    // faster than pushSpeed (radians a second)
+    bool swingClear = true;
+    float pushSpeed = 18.85f;
+    // OFF ITS OWN SHIELD (0.3.33): an elbow whose forearm would go through its own raised shield swings to the shield's
+    // near side, where that keeps the arm out of the body too and bends the wrist no further. Drawing only: the shield and its blocks are untouched
+    bool shieldClear = true;
+    // THE ARM COVERS THE GAP (0.3.33): the gap left showing at a hand that holds the ball (noteArms), covered by the arm
+    // drawn that much longer, both bones by their share, for the moment it lasts
+    bool gapCover = true;
+    bool handsOut = true;                       // HANDS OUT OF THE BODY (0.3.33): handsOutOfBody
+    bool swingLong = false;                     // ... the long way round when the short way is through the body (tried on for
+                                                // 0.3.33: THE ROPE's elbows lifted like wings again, its upper arms spun)
     bool insideOut = true;                      // INSIDE OUT: the arms' bones turned so they can't flip (avatar.cpp)
     bool foreStraight = false;                  // ... the forearm's front from a straightened wrist (tried: its twist flipped more)
     bool upperTwist = true;                     // UPPER ARM TWIST: the upper arm's roll spread along it from the shoulder
@@ -463,6 +499,19 @@ Mat4 ueLocalToGrip(Vec3 locCm, Vec3 pyrDeg, Vec3 scale);
 Vec3 elbowIK(const Vec3& s, const Vec3& w, float l1, float l2, const Vec3& pole);
 // the rig: with st, as it stands this frame (stepRig); without, the posture the moment asks for, arms unsized
 Rig solveRig(const PlayerInput& in, const AvatarDesc& d, const RigState* st = nullptr);
+#if defined(PA_ASTER_QUEST_PORT)
+struct MirrorArmVisualState {
+    struct Arm {
+        Vec3 orbit{}, aim{}, upperFront{}, upperAxis{};
+        double frame = -1.0;
+        float upperPhase = 0.f;
+        bool directionKnown = false, upperKnown = false;
+    } arm[2];
+    Rig cached;
+    double cachedFrame = -1.0;
+};
+Rig mirrorArmVisuals(const AvatarDesc& d, const Rig& canonical, MirrorArmVisualState& visual, double frame);
+#endif
 // AT REST (0.3.30; the owner, 2026-12-08, of MOJO up close in the PICO trailer: "there is graphic glitching happening
 // in the video"): drawing only. Each untracked hand of `in` posed at rest, the arm hanging at its side and the hand
 // turned as real players hold one there, tracked and marked resting: the body draws that arm down and the caller its
@@ -484,6 +533,11 @@ constexpr float kWristMostDeg = 90.f;
 Quat cuffTurn(const Vec3& straight, const Vec3& fore, float mostDeg = kWristMostDeg);   // (mostDeg: THE WRIST JOINT's 180)
 // each arm as its body is drawn (r: solveRig's for `in`), noted in st for that hand's cuff (main.cpp drawAvatarBody)
 void noteArms(RigState& st, const Rig& r, const PlayerInput& in);
+// HANDS OUT OF THE BODY (0.3.33): `in` with a hand drawn inside its own torso (the headset guesses where the body is, and
+// a hand resting at the waist lands in it) moved out to the body's surface: kOutMost at most, eased at kOutSpeed; never a
+// hand that holds the ball or a raised shield (they stay where the game has them). Drawing only, never your own live hands
+constexpr float kOutMost = 0.12f, kOutSpeed = 0.8f;
+PlayerInput handsOutOfBody(const PlayerInput& in, RigState& st, double now);
 // hand h's cuff turned with its forearm, about where the forearm is meant to end, as st last noted them: in the frame
 // the gauntlet is drawn in (the hand's grip frame, the left's mirrored across its x); none when that arm wasn't noted
 Pose cuffBend(const RigState& st, int h);
@@ -514,6 +568,7 @@ Pose cuffBendFor(const RigState& st, int h, int style, bool moved);
 void poseBotHips(Rig& r, const PlayerInput& in, int slot, float sideMetres);
 // THE REACH: one step of an avatar's rig state, to `now` (s, the caller's clock).
 // visualFrame gives chest motion one common timestamp for all passes/eyes; miniatures skip it.
+inline unsigned long long rigSteps = 0;   // (postures worked out, all players: the perf line; one a frame for each body)
 void stepRig(RigState& st, const PlayerInput& in, const AvatarDesc& d, double now, double visualFrame = -1.0,
              bool chestVisible = true);
 // ELBOWS OUT OF THE BODY: how deep arm k of a solved rig is inside its torso (m, beyond RigTuning armClearShare of the

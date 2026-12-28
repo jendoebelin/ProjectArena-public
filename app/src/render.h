@@ -16,6 +16,7 @@ enum ShaderKind : uint32_t { SH_LIT = 0, SH_COURTMASK = 1, SH_ADDITIVE = 2, SH_U
 // bit 7 a soft line (SH_ADDITIVE: a ribbon turned about its line to face the eye, render.cpp kVS uSoftLine)
 enum : uint32_t { MAT_TWOSIDED = 1, MAT_PATTERN = 16, MAT_DESIGN = 32, MAT_CLOTH = 64, MAT_SOFTLINE = 128 };   // CLOTH: garment fabric   // DESIGN: mask texture R trim, G glow, B white
 inline uint32_t matChannel(uint32_t flags) { return (flags >> 8) & 15u; }
+inline uint32_t matFabric(uint32_t flags) { return (flags >> 12) & 7u; }   // MAT_CLOTH's cloth (0.3.33): tools/fabrics.py, render.cpp kFabric
 // SH_LIT: emissive.a = gloss (reflections of the arena; visors, polished armour)
 
 struct Material {
@@ -84,6 +85,9 @@ struct DrawParams {
     // ... and its WINDOW (the owner, 2026-12-14 evening: PORTAL's WIDTH and HEIGHT dials): (half-width, top, soft edge,
     // 1 the far side only through it / 2 a court: your side whole, the far side through it); null or 0 sides: open
     const float* portalWin = nullptr;
+    // AROUND THE ARM (0.3.33; not with a portal): the shield left out where its own arm still goes through it: 8 floats, a
+    // point on the arm (world) and minus the clear distance round it (m, 2 cm soft past it), the arm's way (unit), 0
+    const float* armHole = nullptr;
     float uvOff[2] = {0, 0};   // additive: UV scroll
     float erode = 0.f;         // additive: dissolve threshold 0..1
     uint64_t skip = 0;         // sections (the first 64, by index) not drawn
@@ -124,6 +128,7 @@ struct DrawParams {
     int decals = 0;
     Mat4 decal[2];
     GLuint decalTex = 0;
+    float patch[4] = {0, 0, 0, 0};   // (a team's: sewn on, its corners round, its stitched edge this colour (linear); [3] 0: a plain print)
     bool distant = false;   // the model's lighter triangles if it has them (Model::vaoLod: an avatar far away)
     // the floor's mirrored court (FLOOR REFLECTIONS, 0.3.27): x how deep under the floor it fades (m: half as bright
     // at 0.83 x, nearly gone at 2 x), y how much is left looking straight down (1 at a grazing look across the floor); 0: none
@@ -142,6 +147,7 @@ struct DrawParams {
 
 class Renderer {
 public:
+    uint64_t drawCalls = 0;   // draws handed to the graphics driver (the CPU's cost of a frame goes by these; the perf line)
     uint64_t trisDrawn = 0;   // triangles submitted through draw() (the game logs it per frame: performance checks)
     // DrawParams::reflFade for every draw() that has none of its own (the players in the floor: drawn by the avatar's
     // own code, which makes its own DrawParams); 0 0 after
@@ -167,6 +173,8 @@ public:
                      const std::vector<Section>& secs, const std::vector<Material>& mats, const char* name);
     void freeModel(Model& m);
     // a model's vertices replaced (the same count and layout: THE LIVE HAND, posed on the CPU each frame)
+    // FAR AWAY for a model made at run time: its lighter triangles over the same vertices, a section for each of its own
+    void addFar(Model& m, const std::vector<uint32_t>& idx, const std::vector<Section>& secs);
     void updateVertices(Model& m, const void* verts, size_t bytes);
     GLuint createTexture(int w, int h, const uint8_t* rgba, bool srgb);
     // pass 0 = opaque, pass 1 = blended
@@ -203,6 +211,15 @@ public:
     void drawSprite(const Vec3& c, float size, const float rgba[4], const Vec3& viewer, int tex = 0, float roll = 0.f);
     // flat sprite lying in the plane with normal `n` (e.g. a glow on the floor)
     void drawSpriteFlat(const Vec3& c, float size, const float rgba[4], const Vec3& n, int tex = 0);
+    // GLOW BATCH (0.3.33): the soft-blob sprites given between glowBegin and glowEnd, camera-facing and flat, in one draw.
+    // They only add light, so their order changes nothing: the same picture (FIREBALL BLITZ's twelve fireballs were some
+    // 500 draws a frame, half of them these, and a Quest 3 fell to 75-85 frames a second; ASTROBLEEM's log, 2026-12-26)
+    // MANY AT ONCE: draws that only add light, given between these two, in one instanced draw for each model's section
+    bool instOff = false;   // (to compare: PA_INSTCHECK)
+    void instBegin();
+    void instEnd();
+    void glowBegin();
+    void glowEnd();
     // a row of n flat sprites' soft blobs (size across, `spacing` apart along the pose's x, blob i weighted w[i], the first
     // at -x; flipX: at +x) drawn as one additive quad: their sum made once into a texture of its own (`slot`, 0..3; made
     // again if the row changes). The same light as the n sprites, one layer of blending where they were up to three
@@ -222,7 +239,7 @@ public:
     // a hair tuck map (w x h radius bytes, rows from straight down; tools/build_open_assets.py write_tuck) as a texture
     GLuint tuckTexture(int w, int h, const uint8_t* v);
     GLuint swishTexture(int cols, int rows, const float* v);
-    void drawScreenTexture(GLuint tex, float alpha);   // full-view overlay (cross-fades), bottom-up texture
+    void drawScreenTexture(GLuint tex, float alpha, bool behind = false);   // full-view overlay (cross-fades), bottom-up texture
     // a finished frame (sRGB texture, premultiplied, transparent behind) to the bound framebuffer as straight alpha for a
     // capture that keeps transparency (OBS Game Capture > Allow Transparency); additive glows become see-through light
     void transparentOut(GLuint srgbTex);
@@ -291,6 +308,7 @@ public:
     // `dst` (a framebuffer holding that frame); `overAlpha`: only over what is drawn (passthrough's room, a keyed
     // background). Leaves `dst` bound, the viewport the frame's
     void bloom(GLuint src, int w, int h, GLuint dst, float threshold, float strength, bool overAlpha);
+    void setBloomReloads(bool on) { bloomReloads_ = on; }   // (a measurement's: its targets read back in first, as to 0.3.32)
     // AMBIENT OCCLUSION and VIGNETTE (the PC spectator): `dst` (holding the frame `col`, its depth `depth`) darkened
     // where the depth says it is enclosed (ao: how much, 0 none; px, py the projection's x and y scale) and toward the
     // edges (vignette: how much at the corners). Leaves `dst` bound, the viewport the frame's
@@ -319,9 +337,10 @@ private:
     GLint uUVOff_ = -1, uErode_ = -1, uRefl_ = -1, uRim_ = -1, uPattern_ = -1, uPatCol_ = -1, uPatGlow_ = -1;
     GLint uSoftLine_ = -1, uEyeM_ = -1, uSoftMin_ = -1;
     GLint uSkinned_ = -1, uBones_ = -1, uBend_ = -1, uPelvis_ = -1, uTwist_ = -1, uTw_ = -1, uArmCut_ = -1, uArmEnd_ = -1, uArmFit_ = -1, uSwish_ = -1, uSw_ = -1, uSwC_ = -1, uSwP_ = -1, uSwF_ = -1, uDesign_ = -1, uDesCol_ = -1, uDesGlow_ = -1;
-    GLint uChar_ = -1, uCloth_ = -1, uSkin_ = -1, uHair_ = -1, uEyeball_ = -1, uLid_ = -1, uLidA_ = -1, uLidB_ = -1, uLidT_ = -1, uLidG_ = -1, uLidY_ = -1, uLidS_ = -1, uLidUV_ = -1, uEyeCol_ = -1, uCharPBR_ = -1, uTuck_ = -1, uTuckC_ = -1, uDecals_ = -1, uDecalM_ = -1;
+    GLint uChar_ = -1, uCloth_ = -1, uSkin_ = -1, uHair_ = -1, uEyeball_ = -1, uLid_ = -1, uLidA_ = -1, uLidB_ = -1, uLidT_ = -1, uLidG_ = -1, uLidY_ = -1, uLidS_ = -1, uLidUV_ = -1, uEyeCol_ = -1, uCharPBR_ = -1, uTuck_ = -1, uTuckC_ = -1, uDecals_ = -1, uDecalM_ = -1, uPatch_ = -1;
     bool charPBR_ = true;
-    GLuint fabricTex_ = 0;   // open_fabric: the knit for MAT_CLOTH
+    GLint uFab_ = -1;
+    GLuint fabricTex_[8] = {};   // the weave of each cloth (matFabric), 0 open_fabric: the knit
     GLint uMVP_, uModel_, uShader_, uTint_, uEmissive_, uUV_, uHasDiffuse_, uHasMask_, uTeam0_, uTeam1_, uEye_, uLightDir_;
     Mat4 view_, proj_, viewProj_;
     Vec3 eye_;
@@ -330,6 +349,21 @@ private:
     GLuint textVao_ = 0, textVbo_ = 0, textIbo_ = 0;   // drawText: a line's glyphs in one draw (2026-11-21)
     GLint uVColFade_ = -1;
     GLint uVColTint_ = -1;   // (UI BATCH: each vertex its own colour)
+    struct InstVert { float m[12], tint[4], uv[2]; };   // (the matrix by rows)
+    struct InstGroup { GLuint vbo = 0, ibo = 0, tex = 0; uint32_t first = 0, count = 0; GLenum type = 0; std::vector<InstVert> at; };
+    struct InstVao { GLuint vbo, ibo, vao; };
+    bool instOn_ = false;
+    size_t instGroups_ = 0;            // (how many of inst_ this batch uses: their room kept)
+    std::vector<InstGroup> inst_;
+    std::vector<InstVao> instVaos_;
+    GLuint instVbo_ = 0;
+    bool instTake(const Model& m, const Mat4& model, const DrawParams& dp);
+    struct GlowVert { float p[3], nrm[3], uv[2], c[4]; };
+    void glowQuad(const Mat4& m, const float rgba[4]);
+    bool glowOn_ = false;
+    std::vector<GlowVert> glow_;
+    GLuint glowVao_ = 0, glowVbo_ = 0, glowIbo_ = 0;
+    size_t glowCap_ = 0;
     struct UiVert { float p[3], nrm[3], uv0[2], uv1[2]; uint8_t c[4]; };
     std::vector<UiVert> uiQuads_, uiText_;
     bool uiOn_ = false;
@@ -348,6 +382,7 @@ private:
     GLuint bloomTex_[kBloomLevels] = {}, bloomFbo_[kBloomLevels] = {};
     int bloomLW_[kBloomLevels] = {}, bloomLH_[kBloomLevels] = {};
     int bloomW_ = 0, bloomH_ = 0;
+    bool bloomReloads_ = false;
     GLuint aoTex_[2] = {}, aoFbo_[2] = {};
     int aoW_ = 0, aoH_ = 0;
     GLuint linear_ = 0, nearest_ = 0;
@@ -382,6 +417,9 @@ private:
     bool disTried_[2] = {};
     unsigned disGen_[2] = {};
     bool initDissolve(int av);
+    // (the bones, waist and arm twists each main program holds: a body's parts share them, sent once, not once a part:
+    // the owner's match in THE SQUARE, 2026-12-24, 83 fps, the CPU's drawing 10 ms)
+    struct RigSent { float bones[144], pelvis[16], twist[64]; bool b = false, p = false, t = false; } rigSent_[4];
     bool armFitLive_[4] = {};   // (CLASSIC's CUFF: whether that main program holds one, draw())
     float arenaMaxLod_ = 0.f;   // (the arena cube's last mip: a main program made later needs it)
     void mainLoc(GLint& l, const char* name);
@@ -397,7 +435,8 @@ private:
            LU_GRADE, LU_GRADEK, LU_CUTN, LU_CUT, LU_CUTY, LU_ROOF, LU_FLOORBAKE, LU_PORTAL, LU_SOLIDA, LU_PORTALWIN, kLeanU };
     static constexpr int kLeanVars = 7;
     struct LeanVar { GLuint prog = 0; GLint loc[kLeanU] = {}; UVal val[kLeanU]; unsigned gen = 0; };
-    LeanVar lean_[kLeanVars + 3];   // (then: no PA_SH, every kind's code, as in 383: setLeanSplit(false); then the lightmap
+    static constexpr int kLeanInst = kLeanVars + 3;   // (MANY AT ONCE's, optional as the two before it)
+    LeanVar lean_[kLeanVars + 4];   // (then: no PA_SH, every kind's code, as in 383: setLeanSplit(false); then the lightmap
                                     //  with its reflection worked out: setLeanEnvMath(true); then THE FLOOR IN ONE PASS's)
     struct FloorBake {   // (THE FLOOR IN ONE PASS: the texture, and what floorBakeBegin keeps to put back)
         GLuint tex = 0, fbo = 0;

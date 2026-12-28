@@ -44,7 +44,11 @@ struct LanGame {
 // One arena's people, as the host reports them.
 struct RoomInfo {
     enum : uint8_t { WAITING = 2 };
-    struct Member { uint32_t id = 0; uint8_t role = 0; int8_t queuePos = -1; uint8_t spot = 0; PlayerInput in; };
+    // THE FUSHIGI BALL seen by everyone waiting (0.3.33; the owner, 2026-12-23): a waiting player's own ball, out or not,
+    // the hand holding it (-1: in the air), where it is and how it is turned. After INPUT's clock and after ROOM's
+    // addresses, so older games stop before it. Looks only: it touches nothing
+    struct Toy { bool on = false; int8_t held = -1; Vec3 pos; Quat q; };
+    struct Member { uint32_t id = 0; uint8_t role = 0; int8_t queuePos = -1; uint8_t spot = 0; PlayerInput in; Toy toy; };
     struct Watcher { uint32_t id = 0; uint8_t where = 0; Vec3 pos; };   // where: 0 lobby (lobby space), 1 this arena
     uint32_t slot[kMaxPlayers] = {0, 0, 0, 0};   // member id in the tank; 0 = empty (or a bot, see botMask)
     bool bot = false;                   // slot 1 is the practice bot (two players)
@@ -64,6 +68,67 @@ struct RoomInfo {
     std::vector<Addr> addrs;
 };
 
+// SMOOTH PEOPLE WAITING (0.3.33; ASTROBLEEM, 2026-12-26: a friend's avatar "lower framerate outside tank only", both
+// headsets at 90 fps): the people outside the tank come with ROOM, 15 times a second, and were drawn as each one came, in
+// steps (the tank's players come every frame, or are blended by ViewSmooth). Each frame their heads, hands and FUSHIGI
+// BALLS are blended from what was on screen when the latest ROOM came to where that says, over the usual spacing. A jump
+// (another spot), a hand just seen or lost, and anyone new go straight there. Only what is drawn; nothing sent changes
+struct RoomSmooth {
+    struct Who { uint32_t id = 0; Pose from[3], to[3]; bool on[3] = {}; RoomInfo::Toy toyFrom, toyTo; };
+    std::vector<Who> who;
+    double at = 0;
+    float dur = 1.f / 15;
+    void reset() { who.clear(); }
+    float alpha(double now) const { const double t = (now - at) / dur; return t <= 0 ? 0.f : t >= 1 ? 1.f : (float)t; }
+    static Pose shown(const Who& w, int k, float t) { return ViewSmooth::mix(w.from[k], w.to[k], t); }
+    static RoomInfo::Toy toyShown(const Who& w, float t) {
+        RoomInfo::Toy v = w.toyTo;
+        const Pose p = ViewSmooth::mix({w.toyFrom.q, w.toyFrom.pos}, {w.toyTo.q, w.toyTo.pos}, t);
+        v.pos = p.p; v.q = p.q;
+        return v;
+    }
+    void arrived(const RoomInfo& r, double now) {   // (a ROOM just read into r)
+        const double since = now - at;
+        const bool gap = who.empty() || since > 0.4;
+        const float a = alpha(now);
+        std::vector<Who> next;
+        for (const RoomInfo::Member& m : r.members) {
+            Who w;
+            w.id = m.id;
+            const Pose p[3] = {m.in.head, m.in.hand[0].grip, m.in.hand[1].grip};
+            const bool on[3] = {m.in.headTracked, m.in.hand[0].tracked, m.in.hand[1].tracked};
+            const Who* old = nullptr;
+            if (!gap) for (const Who& o : who) if (o.id == m.id) old = &o;
+            for (int k = 0; k < 3; ++k) {
+                w.to[k] = w.from[k] = p[k];
+                w.on[k] = on[k];
+                if (!old || !on[k] || !old->on[k]) continue;
+                const Pose s = shown(*old, k, a);
+                if (ViewSmooth::within(s.p, p[k].p)) w.from[k] = s;
+            }
+            w.toyTo = w.toyFrom = m.toy;
+            if (old && m.toy.on && old->toyTo.on) {
+                const RoomInfo::Toy s = toyShown(*old, a);
+                if (ViewSmooth::within(s.pos, m.toy.pos)) { w.toyFrom.pos = s.pos; w.toyFrom.q = s.q; }
+            }
+            next.push_back(w);
+        }
+        dur = gap ? 1.f / 15 : dur + (std::max(1.f / 30, std::min(0.15f, (float)since)) - dur) * 0.25f;
+        who.swap(next);
+        at = now;
+    }
+    void apply(RoomInfo& r, double now) const {   // (each frame: what to draw)
+        const float a = alpha(now);
+        for (RoomInfo::Member& m : r.members)
+            for (const Who& w : who) {
+                if (w.id != m.id) continue;
+                m.in.head = shown(w, 0, a);
+                for (int h = 0; h < 2; ++h) m.in.hand[h].grip = shown(w, h + 1, a);
+                if (m.toy.on) m.toy = toyShown(w, a);
+            }
+    }
+};
+
 // The Crowd: fans following an online match on their phones (the crowd web app, through the relay). Cheers in the
 // last half second, hype 0..100 and fans waving a flag, for each end; at = when it arrived (Net's clock).
 struct CrowdInfo { int fans = 0, cheers[2] = {0, 0}, hype[2] = {0, 0}, waves[2] = {0, 0}; double at = -100; };
@@ -80,6 +145,7 @@ struct SpecMatch {
                                    // room updates is WAITING, not a LIVE MATCH)
     std::vector<uint8_t> state;
     bool fresh = false;
+    RoomSmooth people;             // SMOOTH PEOPLE WAITING (0.3.33): those outside that arena's tank
     ViewSmooth smooth;             // SMOOTH VIEWS WHILE WAITING (0.3.26): what a spectator sees, between snapshots
     std::vector<GameEvent> events;   // new events since they were last taken
     CrowdInfo crowd;                 // its fans (The Crowd), as its host passes them on
@@ -110,6 +176,7 @@ public:
     // BALL LOOK-AHEAD (SETTINGS > GRAPHICS AND VIEW; off unless the player turns it on, owner 2026-11-05): not hosting,
     // the balls are drawn a round trip ahead and your throw leaves your hand at once (Game::lookAhead)
     void setLookAhead(bool on) { lookAhead_ = on; }
+    void setToy(const RoomInfo::Toy& t) { localToy_ = t; }   // (THE FUSHIGI BALL, yours, while you wait: before exchange)
     bool lookAhead() const { return lookAhead_; }
     void setPrivateTalk(bool on) { privateTalk_ = on; }
     bool privateTalk() const { return privateTalk_; }
@@ -328,6 +395,7 @@ private:
         PlayerInput in;
         int8_t queuePos = -1;
         uint8_t spot = 0;
+        bool stands = false;          // waiting on `spot`, theirs until they go into the tank or leave
         bool local = false;
         char name[17] = {};
         double active = 0;            // last moved or pressed something (IDLE ROOMS)
@@ -343,6 +411,7 @@ private:
         double clockOff = 0, clockAt = 0, sampleAt = -1;
         bool clockSet = false;
         int ver = 0;                  // their game's version (0.3.20 = 3020; 0: before 0.3.20, which don't say)
+        RoomInfo::Toy toy;            // THE FUSHIGI BALL they have out (0.3.33)
         bool takes = false;           // SEND MY SETTINGS: their game takes them (their JOIN says so; 0.3.30)
         double settingsAt = -100;     // ... when we last passed on an offer from them (one every 2 s)
     };
@@ -406,11 +475,13 @@ private:
     void removeMember(uint32_t id, Game& g);
     void hostRoomInfo();              // rebuild room_ from the host's members
     void sendRoom();
+    void sendIdleState(const Game& g);   // (an empty tank: which arena and rules this room has, twice a second)
+    void listedRules(Game& g);           // (just joined: the room's arena and rules as its row in the list has them)
     void reject(uint32_t ip, const char* why);
 
     int sock_ = -1;
     Mode mode_ = Mode::Offline;
-    double now_ = 0, searchStart_ = 0, lastBeacon_ = 0, peerSeen_ = 0, lastRoomSent_ = 0, rotateAt_ = 0, lastSlowState_ = 0;
+    double now_ = 0, searchStart_ = 0, lastBeacon_ = 0, peerSeen_ = 0, lastRoomSent_ = 0, rotateAt_ = 0, lastSlowState_ = 0, lastIdleState_ = 0;
     uint32_t peerIp_ = 0;                 // client: the host; host: unused
     char latest_[16] = {};
     uint8_t statsKey_[16] = {};
@@ -439,13 +510,14 @@ private:
     uint8_t token_[16] = {};
     uint32_t vip_ = 0;                    // our virtual address on the relay
     double lastHello_ = 0, lastRelayPing_ = 0, lastRelayHeard_ = 0, lastJoin_ = 0;
-    bool botFill_ = true, joinPlay_ = true, privateTalk_ = false;
+    bool botFill_ = true, joinPlay_ = true, joinRules_ = false, privateTalk_ = false;
     char serverName_[64] = {};
     int otherVer_ = 0;
     double otherVerSeen_ = -10;
     uint32_t seq_ = 0, lastRecvSeq_ = 0, lastRoomSeq_ = 0;
     uint32_t statRecv_ = 0, statLost_ = 0, statLate_ = 0;
     float pingAvg_ = -1;           // BALL LOOK-AHEAD: the round trip (ms), smoothed
+    RoomSmooth people_;            // SMOOTH PEOPLE WAITING (0.3.33)
     ViewSmooth smooth_;            // SMOOTH VIEWS WHILE WAITING (0.3.26): the room as a viewer in its waiting area sees it
     bool lookAhead_ = true;        // (on by default from 0.3.21: owner, 2026-11-17, after a player's lag report; it was
                                    // off while it was tried, owner 2026-11-05)
@@ -477,6 +549,7 @@ private:
     uint32_t slot_[kMaxPlayers] = {0, 0, 0, 0};   // host: member id in each tank slot (0 = empty / bot)
     bool oneFixed_ = false;           // host: THE ONE's corner picked by the host (MOVE PLAYERS): it stays
     std::vector<uint32_t> queue_;         // host: queued member ids, front first
+    RoomInfo::Toy localToy_;              // (THE FUSHIGI BALL, this player's own)
     RoomInfo room_;                       // host: built each frame; client: from ROOM packets
     std::vector<uint8_t> lastState_;
     std::deque<SentEvent> eventLog_;      // host: recent events, resent in every snapshot

@@ -1,0 +1,8 @@
+# Vanguard folding gauges, dimensions in mm. X follows the limb towards
+# the hand. Y measures the stand-off from the sleeve, including both roots.
+_mm = .001
+_arch = [(-52,-4),(-51,10),(-45,15),(-23,19),(6,22),(30,24),(49,25),
+         (54,21),(55,12),(61,12),(66,17),(89,17),(95,12),(96,-4)]
+shoulder = extrude2d(_arch,0,12) | scale(_mm) | mat("brushed_steel")
+_cuff = [(0,-4),(1,8),(7,13),(37,14),(78,12),(99,10),(104,7),(111,10),(138,8),(139,-4)]
+vambrace = extrude2d(_cuff,0,12) | move(0,-55,0) | scale(_mm) | mat("brushed_steel")

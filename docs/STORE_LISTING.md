@@ -183,9 +183,10 @@ spectating: **smooth (thumbsticks) and teleport-style cuts**; turning: **snap (d
 ## Content rating (IARC questionnaire)
 
 - **Country of origin:** United States. **Developer contact email:** vrsportsfan@gmail.com. **Certificate:** create new.
-- Violence, Blood or Gory Images: **No**
+- (Answered again 2026-12-27 for 0.3.33; each follow-up answer: docs/records/IARC_RATING.md. Result: ESRB Everyone 10+, PEGI 7.)
+- Violence, Blood or Gory Images: **Yes** (against humans, fantastical, unrealistic, often from a distance, no blood)
 - Fear: **No**
-- Sexuality, Suggestiveness or Dating Games: **No**
+- Sexuality, Suggestiveness or Dating Games: **Yes** (only Revealing Outfits: rarely, not erotic, not out of place)
 - Gambling: **No**
 - Language: **No**
 - Controlled Substance: **No**

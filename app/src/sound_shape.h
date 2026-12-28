@@ -40,6 +40,18 @@ inline SoundShape ballSoundShape(float grown, bool heavy) {
     return sh;
 }
 
+// BALL SOUND: CLASSIC DEEP (0.3.33; the owner, 2026-12-22, CLASSIC on MOJO: "The sounds are still too dinky"; the
+// original's are deep, her recording: sound-reference): every ball sound kClassicSemitones lower from the start, softer at
+// the top and with more of the echo; growing takes it half as far again as BY SIZE does
+constexpr float kClassicSemitones = -4.f, kClassicSoften = 0.25f, kClassicEcho = 0.1f;
+inline SoundShape classicSoundShape(float grown, bool heavy) {
+    SoundShape sh = ballSoundShape(0.5f * std::max(0.f, std::min(1.f, grown)), heavy);
+    sh.semitones += kClassicSemitones;
+    sh.soften = std::min(1.f, sh.soften + kClassicSoften);
+    sh.echo = std::min(1.f, sh.echo + kClassicEcho);
+    return sh;
+}
+
 // semitones as a playback rate (source frames a frame: 0.5 an octave down); 2 octaves down to 1 up at most
 inline float semitoneRate(float semitones) { return std::exp2(std::max(-24.f, std::min(12.f, semitones)) / 12.f); }
 

@@ -56,4 +56,23 @@ inline float sparkPhase(float t, int i, int n) {
 inline float sparkRadius(float phase) { return 1.9f - 1.4f * phase * phase; }   // (speeding up toward the middle)
 inline float sparkBright(float phase) { return std::sin(3.14159265f * phase); }
 
+// YOUR OWN KNUCKLE GUARD WHILE YOU HOLD THE BALL (the owner, 2026-12-24 and 12-25: "fade it out while holding the ball";
+// "Fix all of the classic guantlets to hide the knuckle guards"): its glass gone in 0.22 s, back in 0.16. Drawn only: it
+// blocks as ever. Every platform's (until 2026-12-26 inside the Shieldcaster's part, so PC and PICO kept CLASSIC's guard
+// before the ball: the 0.3.33 review)
+struct GuardFade {
+    float gone = 0.f, sampled = -1.f;
+    // 0 there, 1 gone; now: the game's clock (another match's, or a gap over 0.25 s: from the start)
+    float update(float now, bool holding) {
+        if (sampled < 0.f || now < sampled || now - sampled > 0.25f) gone = 0.f;
+        else {
+            gone += (now - sampled) / (holding ? 0.22f : -0.16f);
+            gone = gone < 0.f ? 0.f : gone > 1.f ? 1.f : gone;
+        }
+        sampled = now;
+        return gone;
+    }
+};
+inline float guardShown(float gone) { return 1.f - gone * gone * (3.f - 2.f * gone); }   // (its glass's share)
+
 }   // namespace gauntletfx

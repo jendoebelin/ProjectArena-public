@@ -8,7 +8,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
+#include <vector>
 #include "render.h"
 
 // THE CONTROLLER IN YOUR HAND: a controller's trigger and grip button, which move with the player's (the headset's own
@@ -40,6 +42,28 @@ struct GltfRig {
 // animation, the model is made skinned and rig filled (else rig->count is 0 and the model still)
 bool gltfToModel(Renderer& r, const uint8_t* glb, size_t size, Model& out, const char* name, std::string* err = nullptr,
                  GltfRig* rig = nullptr);
+// ...in its two halves: everything but the graphics calls, on any thread, then the upload (EVERYONE'S OWN CONTROLLER: a
+// player who comes in mid-match with a controller not seen yet is no hitch)
+struct GltfPrepared {
+    struct Image { int w = 0, h = 0; std::vector<uint8_t> rgba; };
+    std::map<int, Image> images;   // (by the picture's place in the file)
+    std::vector<uint8_t> vertices;
+    uint32_t vertexCount = 0;
+    bool skinned = false;
+    std::vector<uint32_t> indices;
+    std::vector<Section> sections;
+    std::vector<uint32_t> farIndices;   // (FAR AWAY: gltfReadFar's, none without it)
+    std::vector<Section> farSections;
+    std::vector<Material> materials;
+    std::vector<int> imageOf;      // (each material's picture, -1 none)
+    std::map<int, GLuint> textures;   // (the upload's so far)
+};
+bool gltfPrepare(const uint8_t* glb, size_t size, GltfPrepared& out, const char* name, std::string* err = nullptr,
+                 GltfRig* rig = nullptr);
+// FAR AWAY: a model's lighter triangles from its .lod (tools/ctl_lods.py); false and none when it isn't this model's
+bool gltfReadFar(GltfPrepared& p, const uint8_t* lod, size_t size);
+// (one graphics step a call, a picture or at the end the mesh, so a frame takes one: 0 more to do, 1 in, -1 failed)
+int gltfUploadStep(Renderer& r, GltfPrepared& p, Model& out, const char* name);
 
 // the 9 bone matrices for a rigged model (DrawParams::bones): trigger and squeeze 0..1, each part pressed that far
 void gltfRigBones(const GltfRig& rig, float trigger, float squeeze, Mat4 bones[9]);

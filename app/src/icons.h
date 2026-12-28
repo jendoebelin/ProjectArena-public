@@ -14,7 +14,9 @@ enum Icon : uint8_t {
     Speed, Star, Trash, Film, Prev, Next, Ball,
     // (THE EFFORT CARD, 0.3.30: the owner, 2026-12-12, "images for Knuckle Guards or No Knuckle Guards, Shields or No
     // Shields, Timer or Rounds", and the three effort levels as one, two and three bars)
-    Guard, NoGuard, Shield, NoShield, Timer, Rounds, Effort1, Effort2, Effort3, Count
+    Guard, NoGuard, Shield, NoShield, Timer, Rounds, Effort1, Effort2, Effort3,
+    EffortClassic,   // (CLASSIC, 2026-12-21: the ball in its strike ring)
+    Count
 };
 constexpr int kCell = 64, kCols = 8, kRows = 5, kW = kCell * kCols, kH = kCell * kRows;
 
@@ -176,6 +178,8 @@ inline bool inside(int icon, float x, float y) {
         }
         return false;
     }
+    case EffortClassic:   // (CLASSIC - the ball inside a ring, the strike zone it aims at)
+        return ring(x, y, 0, 0, 0.8f, 0.12f) || circle(x, y, 0, 0, 0.36f);
     default: return false;
     }
 }

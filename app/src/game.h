@@ -29,6 +29,11 @@ struct ArenaData {
     int n[3] = {0, 0, 0};
     std::vector<uint32_t> first;   // per cell (x fastest, then y, z): its first entry in `items`; one more at the end
     std::vector<uint16_t> items;   // triangle indices
+    // each entry's plane (n, and dot(n, a point of it)), beside it: a ball further from the plane than its radius can't
+    // touch the triangle, and most of a cell's aren't near it (0.3.33: a throw's aim search, 6.5 ms in THE DIAMOND on a
+    // Quest 3, missed a frame). A triangle with no area: n 0, so always tested
+    struct Plane { Vec3 n; float d; };
+    std::vector<Plane> planes;
 };
 // arena.col (tools/build_open_assets.py): "SCOL", the triangle count (u32), then per triangle 9 floats and tags (u32).
 // Empty when the data isn't one (wrong magic, cut short).
@@ -105,14 +110,16 @@ struct Tunables {
     // statistics are kept by mode: 0 STANDARD (the rules as they come, at the STANDARD effort), 1 HOTDOG (no shields,
     // any other options), 2 custom (other options), 3 LESSER and 4 HARDER (THE EFFORT CARD, 0.3.30: the rules as they
     // come at that effort; LESSER is the standard as it was to 0.3.29, so its records are the standard's so far)
-    enum { MODE_STANDARD = 0, MODE_HOTDOG = 1, MODE_CUSTOM = 2, MODE_LESSER = 3, MODE_HARDER = 4 };
+    // 5 CLASSIC (the owner, 2026-12-21: the reference game's rules as one level; a relay without it files it custom)
+    enum { MODE_STANDARD = 0, MODE_HOTDOG = 1, MODE_CUSTOM = 2, MODE_LESSER = 3, MODE_HARDER = 4, MODE_CLASSIC = 5 };
     int statsMode() const {
         if (!shields) return MODE_HOTDOG;
         const bool format = knuckleGuards() == !advanced && (advanced ? advancedRoundTime <= 0.f : basicMatchTime == 180.0f) &&
                             foulMove() == 0.f && !maidenNow() && (!advanced || roundsToWinNow() == 2) && shieldSizeNow() == 0;
         if (!format) return MODE_CUSTOM;
         const int e = effortNow();
-        return e == EFFORT_STANDARD ? MODE_STANDARD : e == EFFORT_LESSER ? MODE_LESSER : e == EFFORT_HARDER ? MODE_HARDER : MODE_CUSTOM;
+        return e == EFFORT_STANDARD ? MODE_STANDARD : e == EFFORT_LESSER ? MODE_LESSER : e == EFFORT_HARDER ? MODE_HARDER
+             : e == EFFORT_CLASSIC ? MODE_CLASSIC : MODE_CUSTOM;
     }
     // ... as games to 0.3.29 counted it (MATCH's first mode byte, read by a server that knows no other: 0 the rules as
     // they were, now LESSER, 1 HOTDOG, 2 anything else)
@@ -142,15 +149,26 @@ struct Tunables {
     // ASSIST, AIM ASSIST LOW, BALL GROWTH QUARTER, NATURAL THROWS and PUNCH RETURNS; strikes, the strike zone and the
     // gutter at regulation. The defaults below are this STANDARD's. 0.3.30's STANDARD (LIVELY WALLS alone) is custom
     // from then on (settings.cfg 13, effort.cfg 3, the relay's modes)
-    enum { EFFORT_LESSER = 0, EFFORT_STANDARD = 1, EFFORT_HARDER = 2, EFFORT_CUSTOM = 3 };
+    // CLASSIC (EFFORT_CLASSIC 4, after CUSTOM so the numbers saved and sent before it keep their meaning; the owner,
+    // 2026-12-21: "build the classic level and add the return behavior as well"): the reference game's rules as far as
+    // our options have them: its throws (THROW POWER REGULATION: the straight line to 14 m/s at a 6.5 m/s hand), its
+    // strikes (RETURNS ONLY: 0.5 m/s a strike on a return, nothing on a throw), its ball growth (CLASSIC), its walls
+    // (CLASSIC) with its CURVE ASSIST and AIM OFF WALLS, its aim assist (as the rules say: Basic 3, Advanced 1.5
+    // degrees), its gutter (the research, 2026-12-21: an 11.3 cm faceted cove along the long edges: our 12 CM) and its returns: STRAIGHT, aimed
+    // as the reference aims them (Game::returnAim; returnsHoming false; every other level HOMING, as from 2026-12-17).
+    // KNUCKLE RETURNS CLASSIC (0.3.33: its knuckles and shields), STRIKE ZONE CLASSIC. Its assists the reference's pro
+    // ones (Brawl: aim 4.5 degrees as recorded, curve 5 degrees / 10%, knuckle 1, shield 2) with a TIMER or ROUNDS alike (the owner,
+    // 2026-12-21: KNUCKLE GUARDS, SHIELDS and TIMER or ROUNDS the player's, "everything else would feel the same") (touch + 10 cm, final). With a game before 0.3.32 in the match the
+    // CLASSIC BALL's options play as REGULATION and HOMING as STRAIGHT (FAIR MATCHES), so it counts as custom then
+    enum { EFFORT_LESSER = 0, EFFORT_STANDARD = 1, EFFORT_HARDER = 2, EFFORT_CUSTOM = 3, EFFORT_CLASSIC = 4 };
     void setEffort(int level) {
-        const bool hard = level == EFFORT_HARDER, std_ = level == EFFORT_STANDARD;
-        wallsLively = std_; wallGrip = std_; bankAssist = std_ ? 2 : 0; aimOffWalls = false;
-        wallsClassic = hard; curveAssist = hard || std_;
-        throwPower = hard ? 3 : std_ ? 1 : 0; knuckleReturns = hard ? 3 : std_ ? 1 : 0;
-        strikeSpeed = hard ? 1 : 0; ballGrowth = hard || std_ ? 1 : 3; aimAssist = hard || std_ ? 1 : -1;
-        strikeZone = 1; gutter = 1;
-        returnsHoming = true;   // (RETURNS: HOMING at every level, in every 0.3.32 match: the owner, 2026-12-17)
+        const bool hard = level == EFFORT_HARDER, std_ = level == EFFORT_STANDARD, cls = level == EFFORT_CLASSIC;
+        wallsLively = std_; wallGrip = std_; bankAssist = std_ ? 2 : 0; aimOffWalls = cls;
+        wallsClassic = hard || cls; curveAssist = hard || std_ || cls;
+        throwPower = hard ? 3 : std_ ? 1 : cls ? 4 : 0; knuckleReturns = hard ? 3 : std_ ? 1 : cls ? 4 : 0;   // (CLASSIC's own, 0.3.33)
+        strikeSpeed = hard ? 1 : cls ? 4 : 0; ballGrowth = cls ? 4 : hard || std_ ? 1 : 3; aimAssist = cls ? 3 : hard || std_ ? 1 : -1;   // (CLASSIC: 4.5 degrees, HIGH, 0.3.33: the reference turned 14 of the owner's 34 throws the whole 4.5, her recording of 2026-12-22)
+        strikeZone = cls ? 3 : 1; gutter = 1;   // (CLASSIC's own zone, 0.3.33)
+        returnsHoming = !cls;   // (RETURNS: HOMING at every other level, in every 0.3.32 match: the owner, 2026-12-17)
     }
     // ... 0.3.30's STANDARD, as chosen (settings.cfg 13 moves rules left at it to this STANDARD, once): LIVELY WALLS
     // alone. Aim assist by what it gives; knuckle returns only with the guards on
@@ -173,13 +191,14 @@ struct Tunables {
     // which level the options are set at, as chosen (the card's lit level; EFFORT_CUSTOM: none). Aim assist by what
     // it gives (-1, as the rules say, is MEDIUM in Basic); knuckle returns only with the guards on
     int effortLevel() const {
-        for (int lv : {EFFORT_STANDARD, EFFORT_LESSER, EFFORT_HARDER}) {
+        for (int lv : {EFFORT_STANDARD, EFFORT_LESSER, EFFORT_HARDER, EFFORT_CLASSIC}) {
             Tunables r = *this;
             r.setEffort(lv);
             const auto aim = [](const Tunables& t) { return t.aimAssist >= 0 ? std::min(3, t.aimAssist) : (t.advanced ? 1 : 2); };
             if (wallsLively == r.wallsLively && wallGrip == r.wallGrip && bankAssist == r.bankAssist && aimOffWalls == r.aimOffWalls &&
                 wallsClassic == r.wallsClassic && curveAssist == r.curveAssist && throwPower == r.throwPower &&
-                (!knuckleGuards() || knuckleReturns == r.knuckleReturns) && strikeSpeed == r.strikeSpeed &&
+                (!knuckleGuards() || knuckleReturns == r.knuckleReturns) && (knuckleReturns == 4) == (r.knuckleReturns == 4) &&
+                strikeSpeed == r.strikeSpeed &&   // (KNUCKLE RETURNS: CLASSIC counts without the guards: its shields)
                 ballGrowth == r.ballGrowth && aim(*this) == aim(r) && strikeZone == r.strikeZone && gutter == r.gutter &&
                 returnsHoming == r.returnsHoming)
                 return lv;
@@ -192,7 +211,10 @@ struct Tunables {
     // (below); anything else changed, custom. In a room without the walls'
     // options (FIREBALL BLITZ) LESSER and STANDARD are the same, and STANDARD is asked first
     int effortNow() const {
-        for (int lv : {EFFORT_STANDARD, EFFORT_LESSER, EFFORT_HARDER}) {
+        for (int lv : {EFFORT_STANDARD, EFFORT_LESSER, EFFORT_HARDER, EFFORT_CLASSIC}) {
+            // (its throws, knuckles, shields and strike zone need every game 0.3.33: with a 0.3.32 one they play as
+            // REGULATION, so the match isn't CLASSIC's to count; the 0.3.33 review, 2026-12-26)
+            if (lv == EFFORT_CLASSIC && matchVersion < kVerClassicDeflect) continue;
             // (STANDARD from 0.3.31 plays whole only with every game in the match 0.3.27 or later, CURVE ASSIST's: with an
             // older one it counts as what plays, LESSER's rules (a 0.3.20 player: no room options) or custom, so STANDARD's
             // statistics are its own. 0.3.30's STANDARD differed from LESSER in its walls alone, so it could stay the host's
@@ -206,7 +228,8 @@ struct Tunables {
                 fullThrowNow() == r.fullThrowNow() && firmThrowNow() == r.firmThrowNow() &&
                 (!knuckleGuards() || (punchReturnsNow() == r.punchReturnsNow() && fullPunchNow() == r.fullPunchNow() &&
                                       maxPunchNow() == r.maxPunchNow())) &&
-                perStrike() == r.perStrike() && aimAssistNow() == r.aimAssistNow() && strikeZoneNow() == r.strikeZoneNow() &&
+                classicDeflectNow() == r.classicDeflectNow() && classicThrowNow() == r.classicThrowNow() &&
+                perStrike() == r.perStrike() && returnPerStrike() == r.returnPerStrike() && aimAssistNow() == r.aimAssistNow() && strikeZoneNow() == r.strikeZoneNow() &&
                 ballGrowthNow() == r.ballGrowthNow() && gutterNow() == r.gutterNow() && returnsHomingNow() == r.returnsHomingNow())
                 return lv;
         }
@@ -295,6 +318,7 @@ struct Tunables {
     // (3 RETURNS ONLY, 0.3.32: with an older game in the match, REGULATION)
     int strikeSpeedNow() const {
         if (matchVersion < kVerStrikeSpeed) return 0;
+        if (strikeSpeed >= 4) return matchVersion >= kVerClassicDeflect ? 4 : 0;   // (4 THROWS AND RETURNS, 0.3.33)
         if (strikeSpeed >= 3) return matchVersion >= kVerClassicBall ? 3 : 0;
         return std::max(0, strikeSpeed);
     }
@@ -308,12 +332,13 @@ struct Tunables {
     float perStrike() const {   // (a throw's, and a deflection's cap)
         const bool twoPlayer = !experimental || expRoom == ROOM_DIAMOND;
         if (twoPlayer && strikeSpeedNow() == 3) return 0.f;   // (RETURNS ONLY: nothing on a throw)
+        if (twoPlayer && strikeSpeedNow() == 4) return speedIncreasePerStrike;   // (THROWS AND RETURNS: regulation's on a throw)
         return speedIncreasePerStrike * (1 + (twoPlayer ? strikeSpeedNow() : 0));
     }
     // ... and a return's to its owner, for each of the owner's strikes (RETURNS ONLY's alone; otherwise none, as ever)
     float returnPerStrike() const {
         const bool twoPlayer = !experimental || expRoom == ROOM_DIAMOND;
-        return twoPlayer && strikeSpeedNow() == 3 ? speedIncreasePerStrike : 0.f;
+        return twoPlayer && strikeSpeedNow() >= 3 ? speedIncreasePerStrike : 0.f;
     }
     // ROOMS AND THEIR OPTIONS (0.3.21; the owner's design, 2026-11-17, and players' reports that day: the ball grows
     // too big too fast, maybe more aim assist): more of the host's options for a room, in the two-player rooms (the
@@ -325,7 +350,9 @@ struct Tunables {
     // AIM ASSIST (the owner: four steps): -1 as the rules say (Basic MEDIUM, Advanced LOW), 0 OFF, 1 LOW
     // (aimCorrectAdvancedDeg, 1.5 deg), 2 MEDIUM (aimCorrectBasicDeg, 3), 3 HIGH (half as much again, 4.5)
     int aimAssist = 1;   // (LOW: the STANDARD from 0.3.31; to 0.3.30 -1)
-    // STRIKE ZONE: 0 SMALL (a ring of 50 cm radius), 1 REGULATION (strikeZoneRadius, 70 cm), 2 LARGE (90 cm)
+    // STRIKE ZONE: 0 SMALL (a ring of 50 cm radius), 1 REGULATION (strikeZoneRadius, 70 cm), 2 LARGE (90 cm), 3 CLASSIC
+    // (0.3.33, the owner, 2026-12-21: CLASSIC with "the same values they remember": REGULATION's 70 cm counted as the
+    // reference counts it, the ball touching it, without our 10 cm beyond; REGULATION with a game before 0.3.33 in the match)
     int strikeZone = 1;
     // BALL GROWTH with strikes (the owner: none, quarter, half, regulation): that share of the regulation growth
     int ballGrowth = 1;   // (QUARTER: the STANDARD from 0.3.31; to 0.3.30 regulation, 3)
@@ -333,7 +360,12 @@ struct Tunables {
     bool roomOptionsNow() const { return matchVersion >= kVerRoomOptions && (!experimental || expRoom == ROOM_DIAMOND); }
     bool maidenNow() const { return shields && maiden && roomOptionsNow(); }
     int aimAssistNow() const { return roomOptionsNow() && aimAssist >= 0 ? std::min(3, aimAssist) : (advanced ? 1 : 2); }
-    int strikeZoneNow() const { return roomOptionsNow() ? std::max(0, std::min(2, strikeZone)) : 1; }
+    int strikeZoneNow() const {
+        if (!roomOptionsNow()) return 1;
+        if (strikeZone >= 3) return matchVersion >= kVerClassicDeflect ? 3 : 1;
+        return std::max(0, strikeZone);
+    }
+    float strikeGraceNow() const { return strikeZoneNow() == 3 ? 0.f : strikeGrace; }   // (CLASSIC: touching, no more)
     int ballGrowthNow() const {   // (4 CLASSIC, 0.3.32: with an older game in the match, REGULATION, as theirs reads it)
         if (!roomOptionsNow()) return 3;
         if (ballGrowth >= 4) return matchVersion >= kVerClassicBall ? 4 : 3;
@@ -348,6 +380,11 @@ struct Tunables {
     // STRIKES: RETURNS ONLY (strikeSpeed 3): a throw gets nothing for strikes; a return to its owner (off the
     //   opponent's back wall, or blocked into the blocker's own zone) flies at returnSpeed + 0.5 m/s for each of the
     //   owner's strikes (returnPerStrike).
+    // STRIKES: THROWS AND RETURNS (strikeSpeed 4, 0.3.33, THE EFFORT CARD's CLASSIC): both: a throw's top speed 0.5 m/s
+    //   more a strike (regulation's), and RETURNS ONLY's on a return. The original's, measured: her recorded throws
+    //   there rose with her strikes as (14 + 0.5 N) / 6.5 of her hand's speed (THROW POWER: CLASSIC, above); the
+    //   researcher's reading (re/knuckle/Researcher_Answers.md 5: throws never read it) didn't match the recording.
+    //   With an older game in the match: REGULATION
     // RETURNS: HOMING (returnsHoming): a return turns toward the owner's chest at up to homingTurnRate degrees a second
     //   all the way, its speed kept. Not a fouled or short ball's way home (homing, the magnetic pull to the spawner):
     //   those as ever. From 2026-12-17 the rule in every 0.3.32 match (the owner: "i think it needs to be always on"),
@@ -364,12 +401,18 @@ struct Tunables {
     bool homingSeeks = false;
     float homingTurnRate = 90.f;
     bool returnsHomingNow() const { return returnsHoming && matchVersion >= kVerClassicBall; }
+    // STRAIGHT in a match of 0.3.32 games (only THE EFFORT CARD's CLASSIC sets it, 2026-12-21): the reference's own aim
+    // (Game::returnAim): older games' STRAIGHT aims at the chest, as theirs does
+    bool returnsClassicNow() const { return !returnsHoming && matchVersion >= kVerClassicBall; }
     bool returnsSeekNow() const { return homingSeeks && returnsHomingNow(); }   // (the ball turning toward the head all the way)
     float aimAssistDeg() const {   // how far a throw may be turned toward its target
         const int s = aimAssistNow();
         return s == 0 ? 0.f : s == 1 ? aimCorrectAdvancedDeg : s == 2 ? aimCorrectBasicDeg : 1.5f * aimCorrectBasicDeg;
     }
-    float strikeRadius() const { return strikeZoneRadius + 0.2f * (float)(strikeZoneNow() - 1); }
+    float strikeRadius() const {   // (CLASSIC: REGULATION's size)
+        const int z = strikeZoneNow() == 3 ? 1 : strikeZoneNow();
+        return strikeZoneRadius + 0.2f * (float)(z - 1);
+    }
     float growthShare() const { static const float k[5] = {0.f, 0.25f, 0.5f, 1.f, 1.f}; return k[ballGrowthNow()]; }   // (CLASSIC: its own, Game::strikeScale)
     // ROUNDS (the owner, 2026-11-17: how many rounds; timed rounds too, advancedRoundTime): a match of rounds is BEST
     // OF 1, 3, 5, 7 or 9 (advancedRoundsToWin 1 to 5 rounds won; regulation BEST OF 3; the owner: a most we allow)
@@ -421,6 +464,13 @@ struct Tunables {
     // THROW POWER: 0 REGULATION (the ball 2.15 times the hand's speed: maxInputSpeed to projectileMaxSpeed, straight),
     //   1 NATURAL (on a curve, (hand / maxInputSpeed) ^ throwCurve of the full speed: a light throw slow, a full throw
     //   as fast as ever). People's throws only: a bot's arm is its level, so the bots throw as they always have.
+    //   4 CLASSIC (0.3.33; the owner, 2026-12-22, after playing the original: "like throwing in molasses"): REGULATION's
+    //   straight line, the hand's speed taken at the controller (its grip pose), not at the launcher point 25 cm ahead
+    //   of it, as the original measured it: her 2026-12-13 recording in the original (ReGenerator scratch\vr1.jsonl,
+    //   25 throws) has every ball at the controller's own 0.15 s average x (14 + 0.5 a strike) / 6.5 (2.15 at no
+    //   strikes, 9 throws, within 6%), the launcher point's at about half that. A wrist snap swings the point ahead
+    //   twice as fast as the hand: her CLASSIC throws, 2026-12-21, read 6.3 m/s there for 3.4 at the hand. A throw at or
+    //   under classicTossSpeed (2.8 m/s) is a slow toss: juggling, home on its spawner's spring, as the original's
     // KNUCKLE RETURNS: 0 REGULATION (the ball bounces off the moving fist: deflectRestitution of its speed into the guard
     //   back, the fist's speed along the guard's face added), 1 PUNCH (punchRestitution of it back, and the fist's speed
     //   punchGain more on top: a still fist drops it back softly, a real punch sends it hard whatever came in)
@@ -439,8 +489,36 @@ struct Tunables {
     // they play as NATURAL and PUNCH (theirs); older, REGULATION
     static constexpr int kVerFullEffort = 3026;
     float fullEffort = 1.5f;
-    bool naturalThrowNow() const { return feelNow() && throwPower >= 1; }
-    bool punchReturnsNow() const { return feelNow() && knuckleReturns >= 1; }
+    bool naturalThrowNow() const { return feelNow() && throwPower >= 1 && throwPower <= 3; }   // (4: CLASSIC, below)
+    bool classicThrowNow() const { return feelNow() && throwPower == 4 && matchVersion >= kVerClassicDeflect; }
+    // THE CLASSIC THROW's hand (0.3.33; the owner, 2026-12-22: "a 1 to 1 experience with classic"), with THROW POWER:
+    // CLASSIC, on controllers: (1) the ball is held while the trigger is fully pulled and let go as it leaves that, as
+    // the original's lancer (her 12-13 recording: its InLancerActive went 0 in the very packet of each of 25 launches,
+    // the trigger then 0.75 at most, a frame before 0.8 to 1.0): the trigger read through classicTrigger, so under
+    // classicFullPull it is under the release's 0.35 and a pickup or catch (0.5, 0.55) takes about 0.85; (2) a held
+    // ball sits at the launcher, 25 cm in front of the controller, where the original holds and launches it
+    // (holdLocal), not in the fist (the owner's TUNING, 10-19, kept for every other level)
+    // (0.9: the ReGenerator's reading of the lancer's own state, 2026-12-22: never active under 0.8995 in 4018 packets)
+    float classicFullPull = 0.9f;
+    // ... and its spin (the researcher, 2026-12-22, Researcher_Answers.md 11): only how far the hand turns round the
+    // release, from classicSpinHalf before it to classicSpinHalf after: q_end x inverse(q_start), the shorter way, its
+    // angle over the 43.3 ms its rate (capped at maxSpin, 30), its axis the turn's. So the ball leaves classicSpinHalf
+    // after the trigger does, its speed measured then (her recording: the ball left about 40 ms after the hand's peak).
+    // Every release launches, however slow (the recording has 0.2 and 0.5 m/s launches): a slow one is the toss
+    float classicSpinHalf = 0.0217f;
+    // ... and a SLAP SHOT (my ball caught and sent back in one swing; the owner, 2026-12-25): its speed counts the hand's
+    // motion since the catch only, as the original empties its record there (Researcher_Answers.md 18; 14 slaps of the
+    // owner's own in the original, 2026-12-24). Counted from before it, the hand still reaching back made slaps weak.
+    // Over classicSlapMin at least: two or three samples
+    float classicSlapMin = 0.03f;
+    float classicTrigger(float t) const {
+        return t <= classicFullPull ? t * (0.35f / classicFullPull) : 0.35f + (t - classicFullPull) * (0.65f / (1.f - classicFullPull));
+    }
+    // THE CLASSIC BALL's life (0.3.33): with CLASSIC returns, none of the port's own helpers, as the original: no short
+    // throw sent home (recallSpeed / recallTime), no stuck ball sent home (stuckDistance / stuckTime: its 16 bounces
+    // end a ball), no second reach round the fist; its slow toss (THROW POWER: CLASSIC) and its fouls as ever
+    bool classicPlayNow() const { return returnsClassicNow() && matchVersion >= kVerClassicDeflect; }
+    bool punchReturnsNow() const { return feelNow() && knuckleReturns >= 1 && knuckleReturns <= 3; }   // (4: CLASSIC, below)
     bool fullThrowNow() const { return naturalThrowNow() && throwPower >= 2 && matchVersion >= kVerFullEffort; }
     bool fullPunchNow() const { return punchReturnsNow() && knuckleReturns >= 2 && matchVersion >= kVerFullEffort; }
     // FULL EFFORT'S STEPS (0.3.27; the same player, after trying 0.3.26's: "the full effort throw went a little too far
@@ -455,6 +533,22 @@ struct Tunables {
     bool maxPunchNow() const { return fullPunchNow() && knuckleReturns == 3 && matchVersion >= kVerEffortSteps; }
     float throwEffortNow() const { return firmThrowNow() ? firmThrowEffort : fullEffort; }
     float punchEffortNow() const { return maxPunchNow() ? maxPunchEffort : fullEffort; }
+    // KNUCKLE RETURNS: CLASSIC (0.3.33; the owner, 2026-12-21: "yes, build CLASSIC KNUCKLES & SHIELDS"): 4, knuckles and
+    // shields as the reference's (re/knuckle, the research of 2026-12-21): the ball off the guard (the plane the player
+    // faces) or the shield (its face), its speed against the hand's; then toward where the hand moves, wholly from
+    // classicFullHand m/s, and up to classicDeflectAdd m/s faster with it (a shield moving away: a plain bounce); the
+    // cap projectileMaxSpeed + classicCapExtra + 0.5 a strike; aim assist classicKnuckleAssistDeg (an opponent's ball)
+    // and classicShieldAssistDeg; a shield's glance spins it (classicFriction, to classicMaxSpin) and curves it as CURVE
+    // ASSIST does; the ball blocks nothing for classicQuiet s after. Your own ball off your guard: JUGGLING, the ball
+    // small (juggleRadius), no longer at one speed, pulled to your spawner on a damped spring (juggleSpring,
+    // juggleDamp, juggleSquare; per metre), its spin fading at juggleSpinFade a second; held there, it is yours to take
+    // as ever. With a game before 0.3.33 in the match: REGULATION (FAIR MATCHES)
+    static constexpr int kVerClassicDeflect = 3033;
+    float classicFullHand = 8.f, classicDeflectAdd = 5.f, classicCapExtra = 5.f, classicKnuckleAssistDeg = 1.f;
+    int classicMaxStrikes = 42;   // (BALL GROWTH: CLASSIC grows to the reference's last strike, MaxStrikes 42, and no further)
+    float classicShieldAssistDeg = 2.f, classicFriction = 25.f, classicMaxSpin = 30.f, classicQuiet = 0.2f, classicTossSpeed = 2.8f;
+    float juggleRadius = 0.056f, juggleSpring = 25.f, juggleDamp = 16.f, juggleSquare = 10.f, juggleSpinFade = 0.2f;
+    bool classicDeflectNow() const { return feelNow() && knuckleReturns == 4 && matchVersion >= kVerClassicDeflect; }
     // THE PICKUP (0.3.29; the owner, 2026-12-07, on MOJO: "the ball is getting picked up by the tractor beam too far
     // from the ball"; the trigger held, walking up to it, it came 49 to 53 cm off the spawner into her palm). Until
     // 0.3.28 a ball came off the spawner within the catch's reach (catchHalfHeight and the ball's radius round the
@@ -494,7 +588,8 @@ struct Tunables {
     // the rooms with BOUNCES, off by default (the owner's rule for feel changes); a 0.3.26 player in the match: neither.
     // WALLS: CLASSIC, the reference's flight and bounces: every surface cuts only the speed into it, to elasticity (0.9),
     // the speed along it kept, and that is the ball's new speed; then its spin pushes it sideways, classicSpinBounce
-    // (0.1 m/s) for each rad/s across the surface, which turns it without changing its speed; the spin kept. In flight
+    // (0.1 m/s) for each rad/s across the surface, which turns it without changing its speed (the CLASSIC level, 0.3.33:
+    // and changes its speed, as the reference's recorded bounces do); the spin kept. In flight
     // its curve is classicMagnus x |v| x (spin x v) x (1 - |axis . v^|) (the reference's 1.5e-5 in cm: about ours at
     // 10 m/s, twice at 20), the spin never fading. LIVELY and WALL GRIP don't play with it.
     // CURVE ASSIST: at a person's throw with spin, its axis turned about the throw by up to curveAssistDeg and its rate
@@ -518,6 +613,13 @@ struct Tunables {
     float aimOffWallsSubstep = 0.06f;                                 // (its tries' substep, 6 cm of flight; the game's 2 cm)
     float flightSubstep = 0.02f;   // (a flying ball's substep: 2 cm of its flight)
     bool aimOffWallsNow() const { return bouncesNow() && aimOffWalls && matchVersion >= kVerClassic; }
+    // SHARP (0.3.33, AIM OFF WALLS' third step; the owner, 2026-12-23): the tries of AIM OFF WALLS and of CLASSIC's curve
+    // help without two mistakes found that day: a try crossing the strike zone left its strike for the tries after it
+    // (their ball drawn bigger than the throw's), and the players "out of the way" left a body low in the middle of the
+    // court. Off until the owner has compared the two; it doesn't change which EFFORT level the options are (the CLASSIC
+    // level can have it). Needs every game 0.3.33
+    bool aimSharp = false;
+    bool aimSharpNow() const { return bouncesNow() && aimSharp && matchVersion >= kVerClassicDeflect; }
     // STRIKE BY TOUCH (0.3.27, the owner, 2026-11-26: "any touch counts"; a player hit the zone and got no strike): a
     // strike when any part of the ball crosses inside the strike zone, not only its middle, a grown ball by its own
     // size: what the player sees is what counts (until then the middle,
@@ -530,7 +632,15 @@ struct Tunables {
     bool feelStandard() const { return !naturalThrowNow() && !punchReturnsNow(); }
     float sideWallElasticity = 0.97f, bankFriction = 0.10f, knuckleFriction = 0.14f, bankTurnRate = 24.f;
     float shieldScale() const { return 1.f + 0.25f * (float)shieldSizeNow(); }
-    Vec3 shieldHalfNow() const { const float s = shieldScale(); return {shieldHalfExtents.x * s, shieldHalfExtents.y, shieldHalfExtents.z * s}; }
+    // (CLASSIC, 0.3.33; the owner, 2026-12-23: "yes to ... the original size shield": the original blocks with the hull of
+    // its shield's mesh, 73.9 x 53.0 x 6.0 cm, and shows a plate of 65.9 x 45.0: Researcher_Answers.md 13.4. Ours, every
+    // other mode's, is its sweep box, 64 x 40 x 4)
+    Vec3 classicShieldHalf = {0.265f, 0.03f, 0.3695f}, classicShieldSeen = {0.450f, 0.f, 0.659f};
+    Vec3 shieldHalfNow() const {
+        const float s = shieldScale();
+        const Vec3& e = classicThrowNow() ? classicShieldHalf : shieldHalfExtents;
+        return {e.x * s, e.y, e.z * s};
+    }
     // BALL FEEL (the owner, 2026-11-17, from the BALL FEEL (TEST) switches: a room option, the host's, and its pick the
     // default): how the ball looks and feels, BALL_* bits. Drawing and haptics only: no rule (nothing in play, no FAIR
     // MATCHES version, not custom in the stats); a guest of an older host keeps its own
@@ -602,6 +712,15 @@ struct Tunables {
     Vec3 fistReachOffset = {0.0f, 0.0f, -0.04f};
     Vec3 catcherOffset = {-0.01f, 0.0f, -0.22f};           // CatcherTransform (22,-1,0) cm
     Vec3 launcherOffset = {-0.02f, 0.02f, -0.25f};         // LauncherTransform (25,-2,2) cm (throw physics)
+    // THE CLASSIC HOLD (right hand; the left's mirrored): where the original holds the ball and its shield, on the hand
+    // (the owner, 2026-12-22: "I want the placement of the ball to mirror the original games and make the gauntlets in
+    // this mode make sense with that placement"). The original hangs both on the SteamVR controller pose plus its hand
+    // offset (the researcher, Researcher_Answers.md sections 13 and 14): from the OpenXR grip, the held ball at (5.70,
+    // -17.11, -3.83) cm and the blocking shape's middle at (15.19, -11.73, -4.06), turned -70.6 degrees about X. Here in
+    // our hand's frame (main.cpp: the grip's place, the aim's turn, then the TUNING defaults), so the ball lies 9.5 cm off
+    // the shield's middle on the hand's side. The 16:58 match's 37 launches agree with the ball's place: median miss 3.2 cm
+    Vec3 classicHoldOffset = {0.0169f, -0.1127f, -0.1295f};
+    Vec3 classicShieldPos = {0.1200f, -0.0772f, -0.1270f}, classicShieldRot = {-36.69f, 18.96f, -97.77f};   // (as shieldBackPos / Rot)
     Vec3 holdOffset = {-0.079f, 0.011f, -0.010f};         // where a held ball sits: in the fist (owner's TUNING export,
                                                           // 2026-10-19; was 15 cm out, before that the launcher point)
     Vec3 shieldOffset = {0.0f, 0.10f, -0.20f};             // ShieldTransform (20,0,10) cm, roll 180
@@ -664,6 +783,10 @@ struct Tunables {
 
     // ---- body hit volumes; torso offset below the head
     float headRadius = 0.12f, torsoRadius = 0.165f, torsoTop = 0.25f, torsoBottom = 0.85f;
+    // CLASSIC's body (0.3.33; the owner, 2026-12-22: "a 1 to 1 experience with classic"): Game::classicBodyTouches. The
+    // bots' own reckoning of a body keeps a capsule: as wide and as low as the CLASSIC one
+    float torsoRadiusNow() const { return classicThrowNow() ? 0.201f : torsoRadius; }
+    float torsoBottomNow() const { return classicThrowNow() ? 0.62f : torsoBottom; }
 
     // ---- practice bot its level (botSkill below; practice MATCH OPTIONS), and its body. A person's reach and
     // shoulders, as the avatar draws them: each wrist (grip-local botWrist) stays within botArm of its shoulder (head +
@@ -741,6 +864,9 @@ struct HandInput {
     // RELEASE: SWING on this bare hand (its player's HAND SETTINGS): under the hands rules its throw is measured over
     // Tunables::swingThrowWindow (Game::handVelocity). Sent with tracked too; a game without it reads it as bare
     bool swing = false;
+    // EVERYONE'S OWN CONTROLLER (0.3.33): the kind in this hand (ctl_kinds.h), drawn in its gauntlet on everybody's screen;
+    // 0 not known (an older version, a bot). Drawing only: nothing of the game's goes by it
+    uint8_t ctl = 0;
     // AT REST (0.3.30): drawing only, never sent or recorded: an untracked hand posed hanging at its side
     // (avatar::restingHands), its arm drawn down and its glove on
     bool resting = false;
@@ -835,6 +961,8 @@ struct Ball {
     // a foul (owner, 2026-10-21): the ball no longer dissolves. It bounces on, off the wall it is heading for, then
     // flies home to its launch spot (homing), harmless all the way; fouled = still before that wall
     bool fouled = false, homing = false;
+    bool juggling = false;      // KNUCKLE RETURNS: CLASSIC: off its owner's guard, on its way back to their spawner
+    float quietUntil = -1;      // (CLASSIC: the game time until which nothing blocks it)
     float progX = 0, progT = 0;   // stuck balls: where along the court (x) it was at progT (its timer), last metre on
     float progZ = 0;              // (four players: across the room too)
     // CATCHES ONLINE: the game time it reached its owner, a player who isn't hosting, on its way back (-1: not). The
@@ -870,6 +998,8 @@ struct HandState {
     bool shieldUp = false;
     bool knuckleUp = false;
     float prevTrigger = 0;
+    float releaseT = -1;   // (THE CLASSIC THROW: the hand's sample time when the trigger let go; the launch classicSpinHalf on)
+    float heldT = -1;      // (... and when it took the ball: a SLAP SHOT's speed counts from there, Game::handVelocity)
 };
 
 struct PlayerState {
@@ -1072,8 +1202,9 @@ public:
     Vec3 bendOver(const Vec3& vel, Vec3 spin, float dist) const;
     // AIM OFF WALLS (0.3.27): the direction, within aimAssistDeg of the throw's own `raw`, whose flight passes nearest a
     // rival's chest; `straight` (today's AIM ASSIST turn) the first tried and kept on a tie
+    Vec3 classicCurveSpin(int p, const Vec3& from, const Vec3& dir, float speed, Vec3 spin) const;   // THE CLASSIC THROW's curve help (0.3.33)
     Vec3 aimOffWallsDir(int p, const Vec3& from, const Vec3& raw, const Vec3& straight, float speed, const Vec3& spin) const;
-    mutable float aimOffWallsMs = 0.f;   // (its last search's time, for the game's log: what it costs on a headset)   // where aim assist turns p's ball toward (unit)
+    mutable float aimOffWallsMs = 0.f; mutable float curveHelpMs = -1.f;   // (its last search's time, for the game's log: what it costs on a headset)   // where aim assist turns p's ball toward (unit)
     // TRAINING (and tests): p's ball thrown from `from` as a hand would (a Throw; aim assist unless !assist)
     void serve(int p, const Vec3& from, const Vec3& dir, float speed, const Vec3& spin, bool assist = true);
     void respawnBall(int p) { spawnBall(p); }
@@ -1095,7 +1226,14 @@ public:
     // ball) glides over to the real flight (a big one snaps). Two players; and from hosts on 0.3.24, four in FOUR
     // CORNERS (the host's clock and the balls' spin: ahead.snapNow) and FIREBALL BLITZ's fireballs (their spin and
     // bounces and the clock: ahead.fireKnown; my throw a fireball at once, in the slot the host will put it in).
-    void lookAhead(int local, float lead, float dt);
+    // false: it did nothing (an older host's four players), and guestFrame has the frame instead
+    bool lookAhead(int local, float lead, float dt);
+    // A GUEST'S FRAME WITHOUT IT (BALL LOOK-AHEAD off, astrobleem's reports on 2026-12-26; also waiting or watching, local
+    // -1): the clock runs, my hands' movement is kept and the ball I hold is drawn in my hand. Without these the held
+    // ball had no buzz, a shield caster never extended, and the held ball trailed the hand by a round trip. The balls in
+    // flight stay as the host's snapshots have them
+    void guestFrame(int local, float dt);
+    void knowFlights(float lead);
     struct Ahead {
         bool mine = false;          // my throw, flying here since I let go, until the snapshots show it
         float mineAt = 0;
@@ -1109,6 +1247,8 @@ public:
         bool held = false;          // my grab or catch, in my hand here until the snapshots show it
         int heldHand = -1;
         float heldAt = 0, prevTrig[2] = {0, 0};
+        float relT[2] = {-1, -1};   // (THE CLASSIC THROW: my trigger's release, its launch classicSpinHalf on)
+        int holds = -1;                 // (... the hand my ball is drawn in: HandState::heldT as it takes it)
         bool blk[kMaxPlayers] = {};   // my block of that ball, flying on here until the snapshots show the host's
         Ball blkBall[kMaxPlayers];    // ... just after it
         float blkAt[kMaxPlayers] = {}, blkReal[kMaxPlayers] = {};   // ... its time as drawn (my clock less the lead's part), and when seen
@@ -1121,14 +1261,24 @@ public:
         Ball fireBlkBall[kMaxPlayers][kMaxFire];
         float fireBlkAt[kMaxPlayers][kMaxFire] = {}, fireBlkReal[kMaxPlayers][kMaxFire] = {};
         int mineSlot = -1;
+        // each ball's flight, from the snapshots (which don't say): since when on the host's clock, its last metre of
+        // headway, and whether its owner's throw has yet to cross their foul line (Game::knowFlights)
+        struct Flight { int kind = 0; bool pending = false; float since = 0, progX = 0, progZ = 0, progT = 0; } flight[kMaxPlayers];
         bool fireKnown = false;   // the latest snapshot had the fireballs' spin and bounces and the host's clock (0.3.24)
     } ahead;
 
     // helpers exposed for rendering / tests
     Pose handPose(int p, int h) const;   // a hand as the rules have it (a bot's: PlayerState::botPhysQ)
     Vec3 launcherPoint(int p, int h) const;
+    // where throws leave hand h, in its grip space: the launcher; CLASSIC's, where it holds the ball (THE CLASSIC HOLD)
+    Vec3 launcherLocal(int h) const { return tun.classicThrowNow() ? holdLocal(h) : tun.launcherOffset; }
     // where a ball held in hand h sits, in its grip space (THE BALL IN THE LEFT PALM: holdOffset, mirrored for the left)
     Vec3 holdLocal(int h) const {
+        if (tun.classicThrowNow()) {   // (THE CLASSIC HOLD: before its shield, the left hand's mirrored)
+            Vec3 o = tun.classicHoldOffset;
+            if (h == 0) o.x = -o.x;
+            return o;
+        }
         Vec3 o = tun.holdOffset;
         if (h == 0 && tun.palmHoldNow()) o.x = -o.x;
         return o;
@@ -1147,6 +1297,7 @@ public:
     bool meetLit(int p, int h) const;     // ... and closed: its ring lights up (offered)
     float meetLitT[2] = {-1, -1};         // host: since when each player has had a fist lit in its ring (-1: not)
     Pose shieldLocal(int h) const;           // plate pose in grip space (plate normal = local +Y)
+    bool noBodies = false;   // (AIM OFF WALLS: SHARP's tries, on their copy of the game: no ball hits a player)
     Vec3 strikeZoneCenter(int p) const;
     // every ball crossing a strike zone's plane, counted or not, for the log (main.cpp writes and clears them each frame;
     // a player's report, 2026-11-26: "just hit one that definitely didn't count"): whose ball, whose zone, how far from
@@ -1154,6 +1305,7 @@ public:
     struct ZoneCross { int ball, victim, state; float dist, reach, scale; Vec3 at; bool counted; };
     std::vector<ZoneCross> zoneCrosses;
     Vec3 peakAngVel(int p, int h, float now) const;
+    Vec3 classicSpin(int p, int h, float releaseT) const;   // (THE CLASSIC THROW: Tunables::classicSpinHalf)
     Vec3 recentHandVel(int p, int h, const Vec3& localPoint, float now) const;   // velocity of a grip-local point
     Pose knucklePose(int p, int h) const;
     Vec3 idlePoint(int p) const { return tun.spawner[p] + Vec3{0, tun.spawnerIdleHeight, 0}; }
@@ -1175,6 +1327,10 @@ public:
     // or a swing through it with the trigger already held; from 0.3.29, either only near the palm (the old way with an
     // older version in the match)
     bool pickupInReach(int p, int h, const Vec3& pos, bool pressed, float trigger) const {
+        // (THE CLASSIC THROW, 0.3.33: the original's catcher, its capsule's reach round the point 22 cm ahead, which takes in
+        //  the hand as well; the held ball's place at the launcher, 25 cm ahead, had put the pickup out past the hand:
+        //  the owner on MOJO, 2026-12-22, "I was having a hard time grabbing the ball")
+        if (tun.classicThrowNow() && !pl[p].in.hand[h].bare) return trigger > 0.5f && inReach(p, h, pos, catchReach(p));
         if (tun.pickupCloseNow()) return trigger > 0.5f && length(palmPoint(p, h) - pos) < pickupReach(p);
         return (pressed && length(launcherPoint(p, h) - pos) < 0.25f * (pl[p].onHands ? tun.handsReach : 1.f)) ||
                (trigger > 0.5f && inReach(p, h, pos, catchReach(p)));
@@ -1184,6 +1340,7 @@ public:
         const Ball& b = pl[p].ball;
         if (!pl[p].in.hand[h].tracked || b.state == BallState::Held || b.scored) return false;
         if (!grabbable(b) && b.state != BallState::Flying && b.state != BallState::Returning) return false;
+        if (grabbable(b) && tun.classicThrowNow() && !pl[p].in.hand[h].bare) return inReach(p, h, b.pos, catchReach(p));   // (CLASSIC, 0.3.33)
         if (grabbable(b) && tun.pickupCloseNow()) return length(palmPoint(p, h) - b.pos) < pickupReach(p);   // (0.3.29)
         return inReach(p, h, b.pos, tun.catchHalfHeight + ballRadius(p));
     }
@@ -1219,7 +1376,7 @@ public:
     void addStrike(int againstPlayer, const Vec3& where, int ball = -1, int by = -1);
     Vec3 handVelocity(int p, int h, float now) const;
     float catchReach(int p) const;
-    float ballRadius(int p) const { return tun.projectileRadius * pl[p].ball.scale; }
+    float ballRadius(int p) const { return pl[p].ball.juggling ? tun.juggleRadius : tun.projectileRadius * pl[p].ball.scale; }
     float strikeScale(int strikes) const;
     // a ball that raises its shield when held: charged, or any ball with SHIELDS: ALWAYS ON (MAIDEN)
     bool shieldCharged(const Ball& b) const { return b.charged || tun.maidenNow(); }
@@ -1239,7 +1396,35 @@ public:
     Vec3 homingTarget(int p) const { return p == homeFor ? homeChest : homingPoint(p); }
     // (a return's aim as it starts: everyone's, the bots' too; they go for the catch of their own ball every time,
     // botWatch, so how often it gets them is their reach, hands and read, as a person's)
-    Vec3 returnAim(int p) const { return tun.returnsHomingNow() ? homingTarget(p) : chestPoint(p); }
+    // where p's return off the far wall at `from` is aimed: HOMING the head; CLASSIC's STRAIGHT the reference's spot (the
+    // research, 2026-12-21: the ball's place across the court, sideways over +-2.5 m and its height about 2 m over +-2 m,
+    // mirrored onto a 65 cm disc 1.35 m up on the centre line at the owner's depth: off the ceiling it comes back low,
+    // off one side to the other); an older game's STRAIGHT the chest. DIAMOND: in the rolled court's own axes, as the
+    // reference builds it in its court's space (the research, 2026-12-21): the classic court's cross-section about its
+    // centre (2 m up) is DIAMOND's end about kRollCY, turned 45 degrees (exparena::diamondEnd). FOUR CORNERS: about each
+    // player's own line to the centre, across the way they face (corners 2 and 3 face along z: aimed about x's line
+    // theirs flew past them through the middle; the 0.3.33 review, 2026-12-26)
+    // KNUCKLE RETURNS: CLASSIC: ball `owner`'s ball off q's guard (knuckle) or shield, n its plane, vs the hand's speed
+    void classicDeflect(Ball& b, int owner, int q, bool knuckle, const Vec3& n, const Vec3& vs, const Vec3& from);
+    Vec3 returnAim(int p, const Vec3& from) const {
+        if (tun.returnsHomingNow()) return homingTarget(p);
+        if (!tun.returnsClassicNow()) return chestPoint(p);
+        const bool rolled = arenaKind == ARENA_DIAMOND;
+        const float c = 0.70710678f, cy = rolled ? exparena::kRollCY : 2.f;
+        const bool cornerZ = !rolled && std::fabs(facing(p).z) > 0.5f;   // (across the court is x for them)
+        const float across = cornerZ ? from.x : from.z;
+        const float lz = rolled ? c * ((from.y - cy) + from.z) : across, ly = rolled ? c * ((from.y - cy) - from.z) : from.y - cy;
+        float sx = clampf(lz / 2.5f, -1.f, 1.f), sy = clampf(ly / 2.f, -1.f, 1.f);
+        const float r = std::sqrt(sx * sx + sy * sy);
+        if (r > 1.f) { sx /= r; sy /= r; }
+        // (the disc's centre stays 1.35 m over the platform on the centre line, in front of the player as on the classic
+        // court; only the mirrored offset is turned with the rolled walls: the reference has no DIAMOND, and its own
+        // centre turned with the court would sit low off to one side)
+        const float tz = -0.65f * sx, ty = -0.65f * sy;
+        if (cornerZ) return {tz, 1.35f + ty, pl[p].in.head.p.z};
+        if (!rolled) return {pl[p].in.head.p.x, 1.35f + ty, tz};
+        return {pl[p].in.head.p.x, 1.35f + c * (tz + ty), c * (tz - ty)};
+    }
     // the bot's body: where its shoulder is and where a grip puts its wrist (within tun.botArm of the shoulder), and
     // whether a ball of radius r at pos would touch a body whose head is at `head` (as hitsBody)
     Vec3 botShoulder(int p, int h) const;
@@ -1263,6 +1448,9 @@ public:
     Vec3 botInReach(int p, int h, const Pose& grip) const;   // the grip's position, moved in if the arm can't reach it
     Pose botTuck(int p, int h, const Vec3& head) const;       // hand h pulled in to its side (a shield out of the way)
     bool bodyTouches(const Vec3& head, const Vec3& pos, float r) const;
+    bool hitsBody(int victim, const Vec3& pos, float r) const;
+    static bool classicBodyTouches(const Pose& head, const Vec3& pos, float r);
+    static Pose facingMiddle(const Vec3& head);   // (a head known only by its place: level, toward the other end)
     bool bodyTouchesPath(const Vec3& head, const Vec3& from, const Vec3& to, float r) const;   // anywhere from `from` to `to`
     float now = 0;
 
@@ -1321,11 +1509,11 @@ private:
     Pose botBlockGrip(int p, int h, int plan, const BallPathPt& at) const;   // the grip that puts the shield / guard / catcher on the ball
     void launch(int p, int h, Vec3 dir, float speed, Vec3 spin, bool assist = true);
     void spawnBall(int p);
+    void riseAfterHit(Ball& b);   // (a ball that hit someone: home up from the floor, 0.3.33)
     void deflect(Ball& b, const Vec3& n, int deflector, float assistDeg, const Vec3& from);
 public:   // (BALL MARKS ask it which surface a bounce was on)
     bool sweepArena(const Vec3& from, const Vec3& to, float r, Vec3& hitPos, Vec3& hitN, uint32_t& tags) const;
 private:
-    bool hitsBody(int victim, const Vec3& pos, float r) const;
     bool hitsShield(int p, int h, const Vec3& from, const Vec3& to, float r, Vec3& n) const;
     bool hitsBox(const Pose& box, const Vec3& half, const Vec3& from, const Vec3& to, float r, Vec3& n,
                  float* entry = nullptr) const;   // (entry: how far along from -> to it met the box)

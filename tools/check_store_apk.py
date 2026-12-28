@@ -4,6 +4,7 @@ Rules from https://developers.meta.com/horizon/resources/publish-mobile-manifest
     python -I tools/check_store_apk.py build/ProjectArena-release-open.apk [--release] [--store | --github]
 --store: the Meta upload must carry the entitlement check (Meta's lib/arm64-v8a/libovrplatformloader.so, VRC.Quest.Security.1);
 --github: the GitHub / SideQuest APK must not (sideloaded copies never check, and Meta's SDK isn't ours to share there).
+With --release, either of the two must have the gauntlets' shield casters too: their files and the code that draws them.
 """
 import os
 import re
@@ -11,6 +12,11 @@ import subprocess
 import sys
 import zipfile
 
+# the gauntlets' shield casters (0.3.33; build.sh, app/assets_aster_quest): a Quest release without them looks whole to every
+# other check (the 0.3.33 review, 2026-12-26)
+CASTER = ['aster_cuff_left.mdl', 'aster_cuff_right.mdl'] + ['shieldcaster_%s.%s' % (part, ext) for part in (
+    'mount_foot', 'hinge_rocker', 'housing', 'lid', 'piston_slider', 'fixed_drawbar', 'guide_rail', 'wing_runner', 'wing_sleeve',
+    'wing_tongue') for ext in ('mdl', 'lod')]
 AAPT2 = os.path.join(os.environ.get('ANDROID_HOME', r'C:\Android\sdk'), 'build-tools', '34.0.0', 'aapt2.exe')
 
 
@@ -75,6 +81,12 @@ def main():
             need(mdl and slim == len(mdl), 'the models slim (SMDQ): %d of %d' % (slim, len(mdl)))
             need(tex and astc >= len(tex) // 2, 'the textures as ASTC (STXA; a few stay raw): %d of %d' % (astc, len(tex)))
             need(wav and adpcm >= len(wav) // 2, 'the sounds as IMA ADPCM: %d of %d' % (adpcm, len(wav)))
+        if release and ('--store' in sys.argv or '--github' in sys.argv):
+            there = sum('assets/' + n in z.namelist() for n in CASTER)
+            lib = 'lib/arm64-v8a/libprojectarena.so'
+            drawn = lib in z.namelist() and b'shieldcaster_housing' in z.read(lib)
+            need(there == len(CASTER) and drawn, "the gauntlets' shield casters: %d of %d files, the game %s" % (
+                there, len(CASTER), 'draws them' if drawn else "doesn't draw them (built with PA_ASTER_QUEST_PORT=0?)"))
     extra = [n for n in libs if n.rsplit('/', 1)[-1] not in ('libprojectarena.so', 'libopenxr_loader.so', 'libovrplatformloader.so')]
     need(not extra, "only the game's own native libraries: %s" % (', '.join(extra) if extra else 'yes'))
     if '--store' in sys.argv:

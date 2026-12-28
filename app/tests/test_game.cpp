@@ -1,6 +1,7 @@
 // Desktop tests for the Project Arena gameplay simulation, run against the real baked arena collision.
 // Build/run: tools/run_tests.bat
 #define _CRT_SECURE_NO_WARNINGS
+#include "../src/ctl_kinds.h"
 #include "../src/game.h"
 #include "../src/avatar.h"
 #include "../src/record.h"
@@ -20,6 +21,8 @@
 #include "../src/code_rain.h"
 #include "../src/gauntlet_fx.h"
 #include "../src/buzz_feel.h"
+#include "../src/saved_rules.h"
+#include "../src/held_trail.h"
 #include <chrono>
 #include <functional>
 #include <string>
@@ -127,6 +130,272 @@ static void fireOpponentBall(Game& g, Vec3 target, float speed = 10.f) {
 static Vec3 xform(const Mat4& M, const Vec3& p) {
     return {M.m[0] * p.x + M.m[4] * p.y + M.m[8] * p.z + M.m[12], M.m[1] * p.x + M.m[5] * p.y + M.m[9] * p.z + M.m[13],
             M.m[2] * p.x + M.m[6] * p.y + M.m[10] * p.z + M.m[14]};
+}
+
+// KNUCKLE RETURNS: CLASSIC (0.3.33): knuckles and shields as the reference's (re/knuckle, 2026-12-21)
+// THE CLASSIC THROW (0.3.33): the hand's speed at the controller (a wrist snap doesn't add the launcher point's swing),
+// and strikes on throws and returns; with a 0.3.32 game in the match, REGULATION
+static void testClassicThrow(const std::vector<CollisionTri>& tris) {
+    auto swing = [&](int throwPower, int strikes, int version) {
+        PlayerInput in[2];
+        Game g = makeGame(tris, in);
+        g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+        g.tun.throwPower = throwPower;
+        g.tun.matchVersion = version;
+        g.pl[1].strikesAgainst = strikes;   // (player 0's strikes: hits on player 1's zone)
+        // the right hand moves forward at 3.25 m/s for 0.3 s, its wrist turning 8 rad/s (a snap) about the up axis
+        const Vec3 start = in[0].hand[1].grip.p;
+        Vec3 v{};
+        for (int i = 0; i < 22; ++i) {
+            const float t = i / 72.f;
+            in[0].hand[1].grip.p = start + Vec3{3.25f * t, 0, 0};
+            in[0].hand[1].grip.q = Quat::axisAngle({0, 1, 0}, -8.f * t);
+            in[0].hand[1].tracked = true;
+            stepCopy(g, in);
+        }
+        v = g.handVelocity(0, 1, g.now);
+        return std::make_pair(length(v), g.throwSpeedFromHandSpeed(length(v), 0));
+    };
+    const auto cls = swing(4, 0, Tunables::kVerAll), reg = swing(0, 0, Tunables::kVerAll), old = swing(4, 0, 3032);
+    const auto cls4 = swing(4, 4, Tunables::kVerAll);
+    std::printf("[the CLASSIC throw: hand 3.25 m/s with a wrist snap: CLASSIC reads %.2f m/s, ball %.2f (with 4 strikes %.2f); "
+                "REGULATION reads %.2f, ball %.2f; with a 0.3.32 game %.2f]\n", cls.first, cls.second, cls4.second, reg.first,
+                reg.second, old.first);
+    CHECK(std::fabs(cls.first - 3.25f) < 0.1f && std::fabs(cls.second - 7.f) < 0.25f && reg.first > cls.first + 0.2f &&
+              std::fabs(old.first - reg.first) < 1e-3f && std::fabs(cls4.second - 3.25f / 6.5f * 16.f) < 0.25f,
+          "THROW POWER: CLASSIC: the controller's own speed (a wrist snap adds nothing), 2.15 times it, 0.5 a strike; "
+          "with a 0.3.32 game: REGULATION's");
+    Tunables t; t.setEffort(Tunables::EFFORT_CLASSIC);
+    Tunables o = t; o.matchVersion = 3032;
+    CHECK(t.throwPower == 4 && t.strikeSpeed == 4 && t.classicThrowNow() && !t.naturalThrowNow() && !t.fullThrowNow() &&
+              t.perStrike() == 0.5f && t.returnPerStrike() == 0.5f && t.effortNow() == Tunables::EFFORT_CLASSIC &&
+              !o.classicThrowNow() && o.strikeSpeedNow() == 0 && o.perStrike() == 0.5f && o.returnPerStrike() == 0.f,
+          "CLASSIC sets THROW POWER: CLASSIC and STRIKES: THROWS AND RETURNS (0.5 a strike on each); a 0.3.32 game: REGULATION");
+    // a slow throw (2.15 m/s, under 2.8): the original's toss, juggling home to the spawner; REGULATION's flies on
+    auto toss = [&](int throwPower) {
+        PlayerInput in[2];
+        Game g = makeGame(tris, in);
+        g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+        g.tun.throwPower = throwPower;
+        Ball& b = g.pl[0].ball;
+        g.serve(0, g.idlePoint(0) + Vec3{1.0f, 0.3f, 0.f}, {1, 0, 0}, 2.15f, {}, false);
+        const bool jug = b.juggling;
+        float home = -1;
+        for (float t = 0; t < 4.f && home < 0; t += 1.f / 72) {
+            stepCopy(g, in);
+            if (g.pl[0].ball.state == BallState::Idle) home = t;
+        }
+        return std::make_pair(jug, home);
+    };
+    const auto tc = toss(4), tr = toss(0);
+    CHECK(tc.first && tc.second > 0.1f && tc.second < 3.f && !tr.first,
+          "THROW POWER: CLASSIC: a throw at 2.8 m/s or slower is the original's toss, juggling home to the spawner; "
+          "REGULATION's flies on");
+    // the original's lancer: held while the trigger is fully pulled, let go as it leaves that (0.8); held at the launcher
+    auto heldAt = [&](int throwPower, float trig) {
+        PlayerInput in[2];
+        Game g = makeGame(tris, in);
+        g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+        g.tun.throwPower = throwPower;
+        Ball& b = g.pl[0].ball;
+        b.state = BallState::Held; b.heldHand = 1;
+        in[0].hand[1].trigger = 1.f; in[0].hand[1].tracked = true;
+        stepCopy(g, in);
+        const bool full = b.state == BallState::Held;
+        const Pose hp = g.handPose(0, 1);
+        const Vec3 local = hp.q.conj().rotate(b.pos - hp.p);
+        in[0].hand[1].trigger = trig;
+        for (int i = 0; i < 6; ++i) stepCopy(g, in);   // (CLASSIC: launched classicSpinHalf after the release)
+        return std::make_tuple(full, b.state == BallState::Held, local);
+    };
+    const auto c7 = heldAt(4, 0.85f), c9 = heldAt(4, 0.95f), r7 = heldAt(0, 0.7f);
+    const Tunables T;
+    std::printf("[the lancer: CLASSIC 0.7 held %d->%d at (%.3f %.3f %.3f); 0.9 held %d; REGULATION 0.7 held %d at (%.3f %.3f %.3f)]\n",
+                std::get<0>(c7), std::get<1>(c7), std::get<2>(c7).x, std::get<2>(c7).y, std::get<2>(c7).z, std::get<1>(c9),
+                std::get<1>(r7), std::get<2>(r7).x, std::get<2>(r7).y, std::get<2>(r7).z);
+    CHECK(std::get<0>(c7) && !std::get<1>(c7) && std::get<1>(c9) && std::get<1>(r7) &&
+              length(std::get<2>(c7) - T.classicHoldOffset) < 0.01f && length(T.classicHoldOffset) < 0.2f && length(std::get<2>(r7) - T.holdOffset) < 0.01f &&
+              T.classicTrigger(0.89f) < 0.35f && T.classicTrigger(0.91f) > 0.35f && T.classicTrigger(0.94f) > 0.55f &&
+              std::fabs(T.classicTrigger(1.f) - 1.f) < 1e-5f,
+          "THROW POWER: CLASSIC: the ball held while the trigger is fully pulled, let go under 0.9 (REGULATION's holds at "
+          "0.7), and held where the original holds it, beside the fist before its shield (THE CLASSIC HOLD; "
+          "REGULATION's in the fist)");
+    {   // a controller away for a moment (trigger 0, not tracked) lets nothing go: held when it is back with its trigger still
+        // pulled; let go when it is back with it open (the 0.3.33 review)
+        auto dropout = [&](int throwPower, int frames, float back) {
+            PlayerInput in[2];
+            Game g = makeGame(tris, in);
+            g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+            g.tun.throwPower = throwPower;
+            Ball& b = g.pl[0].ball;
+            b.state = BallState::Held; b.heldHand = 1;
+            in[0].hand[1].trigger = 1.f; in[0].hand[1].tracked = true;
+            for (int i = 0; i < 4; ++i) stepCopy(g, in);
+            // (every step looked at: a ball let go by a still hand is caught again by its pulled trigger within a few frames)
+            bool kept = b.state == BallState::Held;
+            auto step = [&] {
+                stepCopy(g, in);
+                for (const GameEvent& e : g.events) if (e.player == 0 && (e.type == EventType::Throw || e.type == EventType::ThrowFail)) kept = false;
+                kept = kept && b.state == BallState::Held;
+            };
+            in[0].hand[1].trigger = 0.f; in[0].hand[1].tracked = false;
+            for (int i = 0; i < frames; ++i) step();
+            const bool during = kept;
+            in[0].hand[1].trigger = back; in[0].hand[1].tracked = true;
+            for (int i = 0; i < 8; ++i) step();
+            return during && kept;
+        };
+        CHECK(dropout(4, 1, 1.f) && dropout(4, 30, 1.f) && dropout(0, 1, 1.f) && dropout(0, 30, 1.f) && !dropout(4, 1, 0.f) && !dropout(4, 30, 0.f),
+              "THROW POWER: CLASSIC: a controller away for a moment throws nothing: still held when it is back with the trigger "
+              "pulled (as REGULATION's), let go when it is back with it open");
+    }
+    {   // the pickup off the spawner with THE CLASSIC THROW: the original's catcher reach, the hand on the ball takes it (the
+        // held ball's place 25 cm out had put the pickup past the hand: the owner on MOJO, 2026-12-22)
+        auto takes = [&](int throwPower, float ahead) {
+            PlayerInput in[2];
+            Game g = makeGame(tris, in);
+            g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+            g.tun.throwPower = throwPower;
+            const Vec3 ball = g.idlePoint(0);
+            HandInput& hi = g.pl[0].in.hand[1];
+            hi.tracked = true; hi.bare = false; hi.trigger = 1.f;
+            hi.grip = Pose{Quat{}, {}};
+            hi.grip.p = ball - hi.grip.q.rotate(Vec3{0, 0, -ahead});   // (the ball `ahead` m in front of the controller)
+            return g.pickupInReach(0, 1, ball, true, 1.f);
+        };
+        const bool onC = takes(4, 0.f), nearC = takes(4, 0.1f), farC = takes(4, 0.7f), onR = takes(0, 0.f);
+        std::printf("[CLASSIC pickup: hand on the ball %d, 10 cm ahead %d, 70 cm ahead %d; REGULATION hand on it %d]\n", onC, nearC, farC, onR);
+        CHECK(onC && nearC && !farC && onR, "THE CLASSIC THROW: the hand on the ball takes it off the spawner (the original's catcher reach)");
+    }
+    {   // a SLAP SHOT (the owner, 2026-12-25): my ball caught as the hand reaches back at 1.5 m/s and sent out again in one
+        // swing at 5 m/s, held `hold` samples: CLASSIC counts the hand since the catch, the rest as ever. Through the
+        // host's own step, and as a guest draws it (lookAhead)
+        auto slap = [&](int throwPower, int hold, bool guest, bool bare = false) {
+            PlayerInput in[2];
+            Game g = makeGame(tris, in);
+            g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+            g.tun.throwPower = throwPower;
+            HandInput& hi = in[0].hand[1];
+            hi.tracked = true; hi.trigger = 0.f; hi.bare = bare;
+            auto step = [&]() { if (guest) { g.pl[0].in = in[0]; g.lookAhead(0, 0.1f, 1.f / 72); } else stepCopy(g, in); };
+            for (int i = 0; i < 20; ++i) { hi.grip.p.x -= 1.5f / 72; step(); }
+            Ball& b = g.pl[0].ball;
+            b.state = BallState::Flying; b.instigator = 0; b.spin = {}; b.vel = {-0.1f, 0, 0}; b.speedLimit = 5.f;
+            hi.grip.p.x -= 1.5f / 72; hi.trigger = 1.f;
+            g.pl[0].in = in[0];
+            b.pos = g.catcherPoint(0, 1);
+            step();
+            const bool caught = guest ? g.ahead.held : b.state == BallState::Held;
+            for (int i = 0; i < hold; ++i) { hi.grip.p.x += 5.f / 72; step(); }
+            hi.trigger = 0.f;
+            float speed = -1;
+            for (int i = 0; i < 5 && speed < 0; ++i) {
+                hi.grip.p.x += 5.f / 72;
+                step();
+                if (guest ? g.ahead.mine : b.state == BallState::Flying) speed = length(guest ? g.ahead.mineBall.vel : b.vel);
+            }
+            return caught ? speed : -1.f;
+        };
+        const float full = 5.f / 6.5f * 14.f;
+        bool since = true, same = true;
+        std::printf("[a slap shot at 5 m/s of hand (ball %.1f): held 1 to 5 samples, CLASSIC", full);
+        for (int n = 1; n <= 5; ++n) {
+            const float host = slap(4, n, false), seen = slap(4, n, true);
+            since = since && std::fabs(host - full) < 0.35f;
+            same = same && std::fabs(host - seen) < 0.35f;
+            std::printf(" %.1f/%.1f", host, seen);
+        }
+        const float reg = slap(0, 5, false), held = slap(4, 30, false), hand = slap(4, 5, false, true);
+        std::printf("; held 0.4 s %.1f; 5 samples in REGULATION %.1f, with a bare hand %.1f]\n", held, reg, hand);
+        CHECK(since && same && std::fabs(held - full) < 0.35f,
+              "THROW POWER: CLASSIC: a slap shot goes as fast as a held throw of the same hand, on the host and as a guest draws it");
+        CHECK(reg > 0 && reg < full - 1.5f && hand > 0 && hand < full - 1.5f, "a slap shot counts as ever in REGULATION, and with a bare hand");
+    }
+    {   // the original's spin: the hand's turn over the 43 ms round the release (a 30 degree turn: 12.1 rad/s round its axis)
+        PlayerInput in[2];
+        Game g = makeGame(tris, in);
+        g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+        HandState& hs = g.pl[0].hands[1];
+        hs.histN = 0; hs.histHead = 0;
+        for (int i = 0; i < 12; ++i) {
+            const float t = i / 120.f;
+            hs.histT[i] = t;
+            hs.gripHist[i] = Pose{Quat::axisAngle({0, 1, 0}, std::max(0.f, t - 0.0333f) / 0.0433f * 0.5236f), {}};
+            hs.histN++; hs.histHead = i + 1;
+        }
+        // (release at sample 4, 1/30 s: from 0.0117 to the newest, 0.0917 is too long a window; take the window's end)
+        hs.histN = 10; hs.histHead = 10;   // newest at 0.075 = release 0.0533 + 0.0217
+        const Vec3 w = g.classicSpin(0, 1, 0.0533f);
+        std::printf("[classic spin: (%.2f %.2f %.2f)]\n", w.x, w.y, w.z);
+        CHECK(std::fabs(w.y - 12.1f) < 1.5f && std::fabs(w.x) < 0.01f && std::fabs(w.z) < 0.01f,
+              "THROW POWER: CLASSIC: the spin is the hand's turn round the release over 43 ms (the original's)");
+    }
+    Tunables pc; pc.setEffort(Tunables::EFFORT_CLASSIC);
+    Tunables po = pc; po.matchVersion = 3032;
+    Tunables ps; ps.setEffort(Tunables::EFFORT_STANDARD);
+    CHECK(pc.classicPlayNow() && !po.classicPlayNow() && !ps.classicPlayNow(),
+          "CLASSIC: the port's helpers (short throws and stuck balls sent home, the reach round the fist) off; a 0.3.32 game "
+          "or another level: on");
+}
+
+static void testClassicKnuckles(const std::vector<CollisionTri>& tris) {
+    PlayerInput in[2];
+    Game g = makeGame(tris, in);
+    g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+    const Vec3 at{-6.5f, 1.3f, 0.f};
+    auto hit = [&](bool knuckle, int owner, Vec3 vin, Vec3 vs, int strikes = 0) {
+        Ball b = g.pl[owner].ball;
+        b.state = BallState::Flying; b.pos = at; b.vel = vin; b.spin = {}; b.juggling = false;
+        g.pl[1].strikesAgainst = strikes;
+        g.classicDeflect(b, owner, 0, knuckle, knuckle ? g.facing(0) : Vec3{1, 0, 0}, vs, at);
+        g.pl[1].strikesAgainst = 0;
+        return b;
+    };
+    const Ball still = hit(true, 1, {-10, 0, 0}, {});          // (a still fist: a plain bounce, its speed kept)
+    const Ball punch = hit(true, 1, {-10, 0, 0}, {8, 0, 0});    // (a full punch: 5 m/s more, where the fist goes)
+    const Ball half = hit(true, 1, {-10, 0, 0}, {4, 0, 0});     // (half: 2.5 more)
+    const Ball capped = hit(true, 1, {-16, 0, 0}, {9, 0, 0});   // (19 m/s at the most at 0 strikes...)
+    const Ball capped4 = hit(true, 1, {-16, 0, 0}, {9, 0, 0}, 4);   // (... 21 with 4)
+    const Ball away = hit(false, 1, {-10, 0, 0}, {-6, 0, 0});   // (a shield moving away with it: a plain bounce)
+    const Ball glance = hit(false, 1, {-8, 0, 6}, {});          // (a shield's glance: spun)
+    CHECK(std::fabs(length(still.vel) - 10.f) < 0.01f && still.vel.x > 9.9f && std::fabs(length(punch.vel) - 15.f) < 0.01f &&
+              punch.vel.x > 14.9f && std::fabs(length(half.vel) - 12.5f) < 0.01f && std::fabs(length(capped.vel) - 19.f) < 0.01f &&
+              std::fabs(length(capped4.vel) - 21.f) < 0.01f && std::fabs(length(away.vel) - 10.f) < 0.01f && away.vel.x > 0.f &&
+              length(glance.spin) > 1.f && length(glance.spin) <= 30.f + 1e-3f && !punch.juggling &&
+              std::fabs(punch.quietUntil - (g.now + 0.2f)) < 1e-4f,
+          "CLASSIC knuckles and shields: the hand's speed adds up to 5 m/s, to 19 m/s and 0.5 a strike; a shield moving away "
+          "a plain bounce; a glance spins it");
+    {   // your own ball off your own guard: JUGGLING, home to your spawner on the spring, and waiting there
+        Ball& b = g.pl[0].ball;
+        b.state = BallState::Flying; b.pos = g.idlePoint(0) + Vec3{3.f, 0.5f, 0.f}; b.vel = {4, 0, 0}; b.instigator = 0;
+        g.classicDeflect(b, 0, 0, true, g.facing(0), {6, 0, 0}, b.pos);
+        const bool jug = b.juggling && std::fabs(g.ballRadius(0) - 0.056f) < 1e-4f;
+        float home = -1;
+        for (float t = 0; t < 4.f && home < 0; t += 1.f / 72) {
+            stepCopy(g, in);
+            if (g.pl[0].ball.state == BallState::Idle) home = t;
+        }
+        CHECK(jug && home > 0.2f && home < 3.f && !g.pl[0].ball.juggling,
+              "CLASSIC: your own ball knuckled juggles home to your spawner, small, and waits there");
+    }
+    {   // with a 0.3.32 game in the match: REGULATION, and the level still CLASSIC (FAIR MATCHES)
+        Tunables t; t.setEffort(Tunables::EFFORT_CLASSIC);
+        Tunables o = t; o.matchVersion = 3032;
+        CHECK(t.knuckleReturns == 4 && t.classicDeflectNow() && !t.punchReturnsNow() && !t.fullPunchNow() &&
+                  !o.classicDeflectNow() && !o.punchReturnsNow() && t.effortLevel() == Tunables::EFFORT_CLASSIC,
+              "KNUCKLE RETURNS: CLASSIC at the CLASSIC level; REGULATION with an older game in the match");
+    }
+    {   // STRIKE ZONE: CLASSIC (touching, no 10 cm to spare) and BALL GROWTH: CLASSIC to the 42nd strike, uncapped by ours
+        Tunables t; t.setEffort(Tunables::EFFORT_CLASSIC);
+        Tunables o = t; o.matchVersion = 3032;
+        Game c; c.tun = t;
+        const float s42 = c.strikeScale(42), s60 = c.strikeScale(60);
+        CHECK(t.strikeZone == 3 && t.strikeZoneNow() == 3 && t.strikeGraceNow() == 0.f && std::fabs(t.strikeRadius() - 0.70f) < 1e-5f &&
+                  o.strikeZoneNow() == 1 && o.strikeGraceNow() == 0.10f && std::fabs(s42 * 0.10f - 0.2257f) < 0.001f && s60 == s42 &&
+                  o.effortLevel() == Tunables::EFFORT_CLASSIC,
+              "CLASSIC: its strike zone counts a touch, no more; its ball grows to the 42nd strike (22.6 cm); REGULATION's "
+              "zone with an older game in the match");
+    }
 }
 
 static void avatarTests(const std::vector<CollisionTri>& tris) {
@@ -477,6 +746,22 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         auto mx = [](Vec3 v) { v.x = -v.x; return v; };
         const Vec3 v{0.1f, 0.2f, -0.3f};
         CHECK(length(t0.q.rotate(mx(v)) - mx(t1.q.rotate(v))) < 1e-5f, "a tuned shield stays mirrored between the hands");
+        // THE CLASSIC HOLD: the held ball on the hand's side of the shield, as the original's settings have them (its shield
+        // pivot to the ball: 5 cm along, 2 cm across, 8 cm toward the hand; the blocking shape 1.5 cm further out)
+        Game c;
+        c.tun.setEffort(Tunables::EFFORT_CLASSIC);
+        bool ok = c.tun.classicThrowNow();
+        for (int h = 0; h < 2; ++h) {
+            const Pose s = c.shieldLocal(h);
+            const Vec3 b = s.q.conj().rotate(c.holdLocal(h) - s.p), hand = s.q.conj().rotate(Vec3{} - s.p);
+            std::printf("[THE CLASSIC HOLD: hand %d, the ball in its shield's frame (%.3f %.3f %.3f), the hand (%.3f %.3f %.3f)]\n",
+                        h, b.x, b.y, b.z, hand.x, hand.y, hand.z);
+            ok = ok && std::fabs(std::fabs(b.y) - 0.095f) < 0.004f && b.y * hand.y > 0.f && std::fabs(std::fabs(b.x) - 0.02f) < 0.004f &&
+                 std::fabs(b.z + 0.05f) < 0.004f;
+        }
+        const Pose c1 = c.shieldLocal(1), c0 = c.shieldLocal(0);
+        ok = ok && length(c0.q.rotate(mx(v)) - mx(c1.q.rotate(v))) < 1e-5f && length(c0.p - mx(c1.p)) < 1e-6f;
+        CHECK(ok, "THE CLASSIC HOLD: the ball sits before the shield as the original's do, on both hands");
     }
     {
         std::printf("[avatar: FACE shares the body byte]\n");
@@ -923,6 +1208,17 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         }
         grapples &= !avatar::plateGauntlet(3) && !avatar::grappleGauntlet(2);   // (the CONTROLLER is no plate gauntlet)
         CHECK(grapples, "the grapple gauntlets a player picks are GAUNTLET 4-6, plate gauntlets that open");
+        {   // CONTROLLER (3) taken out for now (the owner, 2026-12-24): a 3 is STRIKER, its country kept; the arrows pass it
+            AvatarDesc d;
+            const int n = std::min(40, avatar::nationCount());
+            avatar::setNation(d, n);
+            d.gauntlet = (uint8_t)((d.gauntlet & ~31) | 3);
+            avatar::sanitize(d);
+            bool passed = avatar::gauntletOf(d) == 0 && avatar::nationOf(d) == n && !avatar::gauntletOffered(3);
+            passed &= avatar::stepOption(avatar::F_GAUNTLET, 2, 1) == 4 && avatar::stepOption(avatar::F_GAUNTLET, 4, -1) == 2;
+            passed &= avatar::stepOption(avatar::F_GAUNTLET, 6, 1) == 0 && avatar::stepOption(avatar::F_GAUNTLET, 0, -1) == 6;
+            CHECK(passed, "CONTROLLER (GAUNTLET 3) taken out: a 3 is STRIKER, the country kept, the choices pass it over");
+        }
         {   // CLASSIC (0.3.32): GAUNTLET 7, a grapple gauntlet; a game that doesn't know a number (0.3.31 and older, as
             // with 4-6 before them) draws it as STRIKER, its country kept (the country's high bits share the byte)
             AvatarDesc d;
@@ -1187,6 +1483,35 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
         }
         CHECK(valid, "random looks are always in range");
         CHECK(roundTrip, "avatar.cfg text round-trips every field");
+        {   // EVERYONE'S OWN CONTROLLER (0.3.33): which is in the hands, by the headset's names and the profile bound
+            using namespace ctlkind;
+            static const struct { const char* headset, * profile; uint8_t want; } kSeen[] = {
+                {"Quest 3 Meta Quest 3", "/interaction_profiles/oculus/touch_controller", QUEST3},
+                {"Quest 3S", "", QUEST3}, {"Quest 2", "/interaction_profiles/oculus/touch_controller", QUEST2},
+                {"Quest Pro", "/interaction_profiles/oculus/touch_controller", QUESTPRO}, {"Quest", "", RIFTS},
+                {"Oculus Quest2", "/interaction_profiles/oculus/touch_controller", QUEST2},
+                {"SteamVR/OpenXR : oculus Miramar", "/interaction_profiles/oculus/touch_controller", QUEST2},
+                {"SteamVR/OpenXR : vrlink Meta Quest 3", "/interaction_profiles/oculus/touch_controller", QUEST3},
+                {"Oculus Rift S", "/interaction_profiles/oculus/touch_controller", RIFTS},
+                {"Oculus Rift CV1", "/interaction_profiles/oculus/touch_controller", RIFT},
+                {"SteamVR/OpenXR : lighthouse Index", "/interaction_profiles/valve/index_controller", INDEX},
+                {"SteamVR/OpenXR : lighthouse Vive Pro", "/interaction_profiles/valve/index_controller", INDEX},
+                {"SteamVR/OpenXR : lighthouse Vive Cosmos Elite", "/interaction_profiles/htc/vive_controller", VIVE},
+                {"SteamVR/OpenXR : vive_cosmos Vive Cosmos", "/interaction_profiles/oculus/touch_controller", COSMOS},
+                {"SteamVR/OpenXR : holographic HP Reverb Virtual Reality Headset G20", "/interaction_profiles/microsoft/motion_controller", REVERB},
+                {"SteamVR/OpenXR : holographic Lenovo VR-2511N", "/interaction_profiles/microsoft/motion_controller", WMR},
+                {"VIVE Focus 3", "", FOCUS3}, {"A9210", "", PICO4U}, {"A8110", "/interaction_profiles/bytedance/pico4_controller", PICO4},
+                {"SteamVR/OpenXR : pico PICO 4 Ultra", "/interaction_profiles/oculus/touch_controller", PICO4U},
+                {"SteamVR/OpenXR : playstation_vr2 PlayStation VR2", "/interaction_profiles/oculus/touch_controller", OTHER},
+                {"", "", OTHER}};
+            bool right = true;
+            for (const auto& c : kSeen)
+                if (detect(c.headset, c.profile) != c.want) { right = false; std::printf("       %s %s: %d\n", c.headset, c.profile, detect(c.headset, c.profile)); }
+            CHECK(right, "EVERYONE'S OWN CONTROLLER: told by the headset's names and the controllers' profile, never guessed");
+            bool names = byName("") == UNKNOWN && ctlkind::valid(kCount) == UNKNOWN && ctlkind::valid(OTHER) == OTHER && kCount <= OTHER;
+            for (int k = 1; k < kCount; ++k) names &= byName(kKinds[k].name) == k;
+            CHECK(names, "... each kind by its name, all in four bits");
+        }
         AvatarDesc bad;
         std::memset(&bad, 0xEE, sizeof bad);
         avatar::sanitize(bad);
@@ -1504,6 +1829,23 @@ static void botTests(const std::vector<CollisionTri>& tris) {
             }
             std::printf("       you hold your ball 14 s, the bot free to throw: its taunt %.2f, %d throws\n", most, throws);
             CHECK(most > 0.8f && throws >= 1, "you hold your ball, it keeps attacking: it taunts between its throws");
+        }
+        for (int four = 0; four < 2; ++four) {   // UNBEATABLE without knuckle guards keeps its ball (its shield) while you hold
+            // yours; with no shot clock its taunts put its timer back each time, and it never threw (2026-12-23)
+            Game h; h.setArena(tris); h.tun.advanced = true; h.tun.meetTime = 0; h.tun.botLevel = kBotLevels - 1;
+            if (four) h.tun.players = 4; else h.tun.useShotClock = false;
+            if (four) h.resetWithBots(0xEu); else h.reset(true);
+            PlayerInput hin[kMaxPlayers] = {standing(h, 0)};
+            for (int i = 0; i < 72 * 20 && h.match != MatchState::InProgress; ++i) stepCopy(h, hin);
+            grabBall(h, hin);
+            int throws = 0;
+            float stall = 0;
+            for (int i = 0; i < 72 * 25; ++i) {
+                stepCopy(h, hin);
+                for (int p = 1; p < h.np; ++p) { throws += hasEvent(h.events, EventType::Throw, p); stall = std::max(stall, h.pl[p].botStall); }
+            }
+            std::printf("       %s, you hold your ball 25 s, no shot clock: UNBEATABLE throws %d (held up to %.0f s)\n", four ? "FOUR CORNERS" : "two players", throws, stall);
+            CHECK(throws >= 2, four ? "... FOUR CORNERS: UNBEATABLE throws all the same" : "... no shot clock: UNBEATABLE waits 7 s, then throws");
         }
         hold(2.f, []() {});
         Vec3 rel0[2];
@@ -2040,6 +2382,41 @@ static void botTests(const std::vector<CollisionTri>& tris) {
               "TALK on Y with a Vive or Windows Mixed Reality controller: the left grip talks (with Touch: Y)");
         CHECK(v2.job[S_LGRIP] == J_TALK && v2.job[S_A] == J_READY && v2.job[S_B] == J_RECENTER,
               "on a Vive: READY and TALK without a button there take their usual ones, RECENTER keeps one");
+        // PC VR with Touch controllers: SteamVR keeps the menu button, so Y held opens the menu there and X peeks
+        {
+            CHECK(!menuJob(K_TOUCH) && sameMap(effective(st, K_TOUCH), st) && count(effective(st, K_TOUCH), J_MENU, K_TOUCH) == 0,
+                  "in a headset by itself the standard is as it was, and no button is MENU's");
+            g_menuIsJob = true;
+            const Map ps = effective(st, K_TOUCH), pl = effective(lh, K_TOUCH);
+            CHECK(ps.job[S_Y] == J_MENU && ps.job[S_X] == J_PEEK && ps.job[S_A] == J_READY && ps.job[S_B] == J_RECENTER &&
+                  ps.job[S_LGRIP] == J_TALK && ps.job[S_LSTICK] == J_NAMES, "on a PC, Touch: Y is MENU, X PEEK, the rest as standard");
+            CHECK(pl.job[S_B] == J_MENU && pl.job[S_A] == J_PEEK && pl.job[S_X] == J_READY && sameMap(mirrored(pl), ps),
+                  "LEFT-HANDED there is its mirror: B is MENU, A PEEK, X READY");
+            CHECK(sameMap(effective(st, K_INDEX), st) && sameMap(effective(st, K_VIVE), st) && sameMap(effective(st, K_WMR), st) &&
+                  sameMap(effective(ps, K_TOUCH), ps), "Index, Vive and Windows Mixed Reality as they were; settled once made");
+            Map gp = st;   // an older game's own choice: PEEK on a grip and TALK on Y
+            gp.job[S_Y] = J_TALK; gp.job[S_LGRIP] = J_PEEK;
+            const Map ge = effective(gp, K_TOUCH);
+            CHECK(ge.job[S_Y] == J_TALK && ge.job[S_LGRIP] == J_PEEK && ge.job[S_LSTICK] == J_MENU,
+                  "your own map keeps its jobs, MENU on the next free button");
+            CHECK(!canLeave(ps, S_Y, K_TOUCH) && !allowedOn(S_LGRIP, J_MENU, K_TOUCH) && !allowedOn(S_Y, J_MENU, K_INDEX),
+                  "the last MENU button keeps it, never a grip");
+            Map rb = st;
+            CHECK(load(rb, save(ps)) && sameMap(rb, ps), "it saves and reads back");
+            int lost = 0;
+            Map q = ps;
+            uint32_t sd = 777u;
+            for (int i = 0; i < 4000; ++i) {   // pressed at random: never without TALK, MENU, READY or RECENTER
+                sd = sd * 1664525u + 1013904223u;
+                const int s = (int)((sd >> 8) % S_COUNT);
+                q.job[s] = (uint8_t)nextJob(q, s, K_TOUCH);
+                q = effective(q, K_TOUCH);
+                for (int j = 0; j < J_COUNT; ++j) lost += required(j, K_TOUCH) && count(q, j, K_TOUCH) == 0;
+            }
+            CHECK(lost == 0, "however the buttons are set, the menu, TALK, READY and RECENTER each keep one");
+            g_menuIsJob = false;
+            CHECK(effective(ps, K_TOUCH).job[S_Y] == J_NONE, "a map with MENU read where it isn't a job: that button does nothing");
+        }
         // settings.cfg: read back as saved; a map this game can't read is refused (STANDARD kept)
         Map r = st, bad = st;
         const bool round = load(r, save(lh)) && sameMap(r, lh);
@@ -2417,6 +2794,7 @@ static void recordTests(const std::vector<CollisionTri>& tris) {
                 rec::KeptPlayer& kp = keep.frames[keep.frames.size() / 2].pl[1];
                 kp.tracked[0] = kp.tracked[1] = kp.bare[0] = true;
                 kp.bare[1] = false;
+                kp.ctl = ctlkind::INDEX;
             }
             rec::SavedRoom room;
             room.experimental = false; room.players = 2; room.rules = {1, 0, -1, 60, 0, 3};
@@ -2444,6 +2822,7 @@ static void recordTests(const std::vector<CollisionTri>& tris) {
                 const PlayerInput bi = loaded && mid < back.frames.size() ? back.input(mid, 1) : PlayerInput{};
                 CHECK(bi.hand[0].tracked && bi.hand[0].bare && bi.hand[1].tracked && !bi.hand[1].bare,
                       "BARE HANDS: a bare hand saved and read back bare, the other on its controller (none drawn in the bare one)");
+                CHECK(bi.hand[1].ctl == ctlkind::INDEX && bi.hand[0].ctl == 0, "EVERYONE'S OWN CONTROLLER: a replay keeps which controller it was");
             }
             {   // (a file from a test build of 0.3.28 with MY NAME IN CLIPS, taken out before it shipped: a CLPN section after
                 // "END!", a byte a player. Read as any other, the names in it)
@@ -3702,8 +4081,83 @@ static void testEffort() {
         CHECK(std::string(effort::levelName(Tunables::EFFORT_LESSER)) == "LESSER" &&
                   std::string(effort::levelName(Tunables::EFFORT_STANDARD)) == "STANDARD" &&
                   std::string(effort::levelName(Tunables::EFFORT_HARDER)) == "HARDER" &&
-                  std::string(effort::levelName(Tunables::EFFORT_CUSTOM)) == "CUSTOM" && effort::kLevels == Tunables::EFFORT_CUSTOM + 1,
+                  std::string(effort::levelName(Tunables::EFFORT_CUSTOM)) == "CUSTOM" &&
+                  std::string(effort::levelName(Tunables::EFFORT_CLASSIC)) == "CLASSIC" && effort::kLevels == Tunables::EFFORT_CLASSIC + 1,
               "effort by level: the levels numbered as THE EFFORT CARD's");
+        // CLASSIC (the owner, 2026-12-21): the reference's rules as one level, STRAIGHT returns with it
+        Tunables c;
+        c.setEffort(Tunables::EFFORT_CLASSIC);
+        CHECK(c.throwPower == 4 && c.strikeSpeedNow() == 4 && c.perStrike() == 0.5f && c.returnPerStrike() == 0.5f &&   // (THE CLASSIC THROW, 2026-12-22)
+                  c.ballGrowthNow() == 4 && c.wallsClassicNow() && c.curveAssistNow() && c.aimOffWallsNow() && c.gutterNow() == 1 &&
+                  c.aimAssistNow() == 3 && std::fabs(c.aimAssistDeg() - 4.5f) < 1e-4f && !c.returnsHomingNow() && c.effortLevel() == Tunables::EFFORT_CLASSIC &&
+                  c.effortNow() == Tunables::EFFORT_CLASSIC && c.statsMode() == Tunables::MODE_CLASSIC && c.statsModeOld() == 2,
+              "CLASSIC: the reference's throws, strikes, ball, walls, aim assist, 12 cm gutter, straight returns; its own level and mode");
+        Tunables c2 = c;
+        c2.aimAssist = 2;
+        Tunables c3 = c;
+        c3.matchVersion = 3032;   // (0.3.32 has its ball, not its throws, knuckles, shields and zone: the 0.3.33 review)
+        Tunables s;
+        s.setEffort(Tunables::EFFORT_STANDARD);
+        CHECK(c2.effortLevel() == Tunables::EFFORT_CUSTOM && c3.effortNow() != Tunables::EFFORT_CLASSIC &&
+                  c3.statsMode() != Tunables::MODE_CLASSIC && s.returnsHoming && s.effortLevel() == Tunables::EFFORT_STANDARD,
+              "CLASSIC: changed, custom; with a 0.3.32 game in the match not counted as CLASSIC; the other levels home");
+        {   // MY SAVES and a sent slot: CLASSIC kept whole, and its choices REGULATION where an older game looks (the 0.3.33
+            // review: 0.3.32 read its strike zone as LARGE and its knuckle returns as MAX EFFORT)
+            auto same = [](const Tunables& a, const Tunables& b) {
+                return a.effortLevel() == b.effortLevel() && a.strikeZone == b.strikeZone && a.knuckleReturns == b.knuckleReturns &&
+                       a.throwPower == b.throwPower && a.strikeSpeed == b.strikeSpeed && a.ballGrowth == b.ballGrowth &&
+                       a.returnsHoming == b.returnsHoming && a.aimSharp == b.aimSharp && a.aimOffWalls == b.aimOffWalls;
+            };
+            bool back = true, old = true, test = true;
+            size_t n = 0;
+            for (int lv : {Tunables::EFFORT_LESSER, Tunables::EFFORT_STANDARD, Tunables::EFFORT_HARDER, Tunables::EFFORT_CLASSIC})
+                for (int zone = 0; zone < 4; ++zone)
+                    for (int kr = 0; kr < 5; ++kr) {
+                        Tunables t;
+                        t.setEffort(lv);
+                        t.strikeZone = zone; t.knuckleReturns = kr; t.aimSharp = kr == 2;
+                        std::vector<int> v = saveOfRules(t);
+                        n = v.size();
+                        back = back && same(rulesOfSave(Tunables(), v), t);
+                        // (0.3.32 holds the zone to 2 and the returns to 3: what it reads there is what it plays)
+                        old = old && std::max(0, std::min(2, v[13])) == (zone == 3 ? 1 : zone) && std::max(0, std::min(3, v[22])) == (kr == 4 ? 0 : kr);
+                        // (a slot from 0.3.33's own test builds: 37 numbers, CLASSIC's 3 and 4 in the old places)
+                        std::vector<int> w(v.begin(), v.begin() + 37);
+                        w[13] = zone; w[22] = kr;
+                        test = test && same(rulesOfSave(Tunables(), w), t);
+                    }
+            CHECK(back && old && test, "MY SAVES: CLASSIC's strike zone and knuckle returns kept; REGULATION in the places an older game reads");
+            CHECK(n <= kSaveFields + 16 && n <= (size_t)sendset::kMaxFields && 11 + 2 * n <= sendset::kMaxBody,
+                  "... and a slot's numbers fit settings.cfg's line and a sent slot");
+        }
+        {   // CLASSIC's returns: the reference's spot (the research, 2026-12-21), not the body
+            Game g;
+            g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+            g.reset(false);
+            g.pl[0].in.head.p = {-6.5f, 1.7f, 0.8f};
+            const Vec3 mid = g.returnAim(0, {7.f, 2.f, 0.f}), ceil = g.returnAim(0, {7.f, 4.f, 0.f}), side = g.returnAim(0, {7.f, 2.f, 2.5f}),
+                       corner = g.returnAim(0, {7.f, 4.f, 2.5f});
+            g.tun.matchVersion = 3031;   // (an older game in the match: STRAIGHT at the chest, as theirs)
+            const Vec3 old = g.returnAim(0, {7.f, 4.f, 2.5f});
+            CHECK(std::fabs(mid.x + 6.5f) < 1e-4f && std::fabs(mid.y - 1.35f) < 1e-4f && std::fabs(mid.z) < 1e-4f &&
+                      std::fabs(ceil.y - 0.70f) < 1e-4f && std::fabs(side.z + 0.65f) < 1e-4f && std::fabs(side.y - 1.35f) < 1e-4f &&
+                      std::fabs(corner.z + 0.46f) < 0.01f && std::fabs(corner.y - 0.89f) < 0.01f &&
+                      std::fabs(old.y - 1.35f) < 1e-4f && std::fabs(old.z - 0.8f) < 1e-4f,
+                  "CLASSIC's returns: mirrored onto the 65 cm disc 1.35 m up at the owner's depth; an older game's at the chest");
+        }
+        {   // DIAMOND: the same mirror in the rolled court's axes (the research, 2026-12-21: its court's own space)
+            Game g;
+            g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+            g.reset(false);
+            g.arenaKind = ARENA_DIAMOND;
+            g.pl[0].in.head.p = {-6.5f, 1.7f, 0.f};
+            const float c = 0.70710678f, cy = exparena::kRollCY;
+            const Vec3 mid = g.returnAim(0, {7.f, cy, 0.f});
+            const Vec3 wall = g.returnAim(0, {7.f, cy + 2.5f * c, 2.5f * c});   // (on the rolled court's local side, +z)
+            CHECK(std::fabs(mid.y - 1.35f) < 1e-4f && std::fabs(mid.z) < 1e-4f &&
+                      std::fabs(wall.y - (1.35f - 0.65f * c)) < 1e-3f && std::fabs(wall.z + 0.65f * c) < 1e-3f,
+                  "CLASSIC's returns in DIAMOND: mirrored in the rolled axes, the disc 1.35 m up in front of the player");
+        }
     }
 }
 
@@ -3769,6 +4223,19 @@ static void testGauntletFx(const std::vector<CollisionTri>& tris) {
     for (float ph = 0.f; ph < 1.f; ph += 0.01f) in = in && sparkRadius(ph + 0.01f) < sparkRadius(ph) && sparkBright(ph) >= 0.f;
     CHECK(in && sparkRadius(0.f) < 2.f && sparkRadius(1.f) >= 0.5f && sparkBright(0.f) < 0.01f && sparkBright(0.999f) < 0.01f,
           "the sparks come in toward the ball's middle, from under 2 radii, fading in and out");
+    {   // your own knuckle guard while you hold the ball: gone within a quarter of a second, back as fast, and whole again
+        // after a gap or in another match
+        GuardFade f;
+        float t = 10.f, start = f.update(t, true), gone = 0, held = 0, back = 0;
+        for (int i = 0; i < 18; ++i) gone = f.update(t += 1.f / 72, true);
+        for (int i = 0; i < 200; ++i) held = f.update(t += 1.f / 72, true);
+        for (int i = 0; i < 13; ++i) back = f.update(t += 1.f / 72, false);
+        for (int i = 0; i < 18; ++i) f.update(t += 1.f / 72, true);
+        const float gap = f.update(t + 1.f, true), other = f.update(2.f, true);
+        CHECK(start == 0.f && gone == 1.f && held == 1.f && back == 0.f && gap == 0.f && other == 0.f && guardShown(0.f) == 1.f &&
+                  guardShown(1.f) == 0.f && guardShown(0.5f) > 0.4f && guardShown(0.5f) < 0.6f,
+              "your knuckle guard fades out while you hold the ball and back as it goes, on every platform");
+    }
 }
 
 // THE BUZZ AND THE TEE NUDGE (buzz_feel.h; the owner, 2026-12-17): holding buzzes in every BUZZ choice, the throw near
@@ -3923,11 +4390,22 @@ static void wristMeetsArmTests(const std::vector<CollisionTri>& tris) {
         PlayerInput in[4] = {};
         float stockGap = 0, drawnGap = 0, stockCuff = 0, cuffMost = 0, bendFree = 0, heldMoved = 0, fastest = 0, unmovedOff = 0;
         Vec3 last[2];
+        int thrown = -1, by = 0;
         for (int t = 0; t <= 800; ++t) {
+            const int held = g.pl[0].ball.state == BallState::Held ? g.pl[0].ball.heldHand : -1;
             g.step(1.f / 90.f, in);
+            for (const GameEvent& e : g.events)
+                if (e.type == EventType::Throw && e.player == 0 && t > 740) { thrown = t; by = held == 1; }
             if (t < 540) continue;
             PlayerInput p = in[0];
             p.avatar = d;
+            // (the bots' calmer hands, 2026-12-26, no longer throw themselves this far out: the same throw, its hand 10 cm
+            // further from its shoulder at full extension, out in 5 ticks and back in 12, as far as the issue's was)
+            if (thrown >= 0 && t - thrown < 17) {
+                const int n = t - thrown;
+                const float out = n < 5 ? 0.5f - 0.5f * std::cos(n * kPi / 5.f) : 0.5f + 0.5f * std::cos((n - 5) * kPi / 12.f);
+                p.hand[by].grip.p += normalize(p.hand[by].grip.p - (p.head.p - Vec3{0, 0.27f, 0})) * (0.10f * out);
+            }
             for (int k = 0; k < 2; ++k) p.hand[k].holding = g.pl[0].ball.state == BallState::Held && g.pl[0].ball.heldHand == k;
             avatar::stepRig(st, p, d, t / 90.0);
             const avatar::Rig r = avatar::solveRig(p, d, &st);
@@ -3961,6 +4439,7 @@ static void wristMeetsArmTests(const std::vector<CollisionTri>& tris) {
         std::printf("       (body %d: the forearm %.0f mm short at most, drawn %.1f; the cuff %.1f deg off the forearm, now %.1f; "
                     "the wrist bent %.1f deg at most once free; the fix moves the fist %.2f m/s at most)\n",
                     body, stockGap * 1000, drawnGap * 1000, stockCuff, cuffMost, bendFree, fastest);
+        CHECK(thrown >= 0, "the bot throws in that rally");
         CHECK(stockGap > 0.10f, body ? "the bot's throw (feminine): its forearm falls short of the grip (the issue's gap)"
                                      : "the bot's throw (masculine): its forearm falls short of the grip (the issue's gap)");
         CHECK(drawnGap < 0.002f, body ? "...the gauntlet drawn on the forearm's end, no gap (feminine)" : "...the gauntlet drawn on the forearm's end, no gap (masculine)");
@@ -3988,12 +4467,178 @@ static void wristMeetsArmTests(const std::vector<CollisionTri>& tris) {
     }
 }
 
+// OFF ITS OWN SHIELD, THE ARM COVERS THE GAP, HANDS OUT OF THE BODY (0.3.33; the owner's recorded matches measured, 2026-12-27)
+static void testArmsAndShield() {
+    std::printf("[avatar: the arm off its own shield, the gap at the glove covered, hands out of the body]\n");
+    avatar::RigTuning& T = avatar::rigTuning();
+    const avatar::RigTuning keep = T;
+    Game g;
+    g.setArena({});
+    AvatarDesc d;
+    PlayerInput base;
+    base.headTracked = true;
+    base.head = {Quat{}, {0, 1.65f, 0}};
+    base.avatar = d;
+    for (int k = 0; k < 2; ++k) {
+        base.hand[k].tracked = true;
+        base.hand[k].grip = {Quat{}, {k ? 0.25f : -0.25f, 1.25f, -0.35f}};
+    }
+    auto through = [&](const avatar::RigState& st, const avatar::Rig& r, const PlayerInput& in, int h) {
+        const Pose pane = in.hand[h].grip * st.pane[h].at;
+        const Quat iq = pane.q.conj();
+        const Vec3 a = iq.rotate(r.fore[h].a - pane.p), b = iq.rotate(r.fore[h].b - pane.p);
+        if (a.y * b.y >= 0.f) return false;
+        const Vec3 c = lerp(a, b, a.y / (a.y - b.y));
+        return std::fabs(c.x) <= st.pane[h].hx && std::fabs(c.z) <= st.pane[h].hz;
+    };
+    auto settle = [&](const PlayerInput& in, bool up, avatar::RigState& st) {
+        avatar::Rig r;
+        for (int i = 0; i < 90; ++i) {
+            for (int h = 0; h < 2; ++h) st.pane[h] = {up, up, g.shieldLocal(h), g.tun.shieldHalfNow().x, g.tun.shieldHalfNow().z};
+            avatar::stepRig(st, in, d, 20.0 + i / 90.0);
+            r = avatar::solveRig(in, d, &st);
+            avatar::noteArms(st, r, in);
+        }
+        return r;
+    };
+    int was = 0, now = 0, deeper = 0, moved = 0, tried = 0;
+    for (int yaw = -80; yaw <= 80; yaw += 20)
+        for (int pitch = -80; pitch <= 80; pitch += 20)
+            for (int h = 0; h < 2; ++h) {
+                PlayerInput in = base;
+                in.hand[h].grip.q = Quat::axisAngle({0, 1, 0}, deg2rad((float)yaw)) * Quat::axisAngle({1, 0, 0}, deg2rad((float)pitch));
+                T.shieldClear = false;
+                avatar::RigState s0, s1, s2;
+                const avatar::Rig r0 = settle(in, true, s0);
+                T.shieldClear = true;
+                const avatar::Rig r1 = settle(in, true, s1), r2 = settle(in, false, s2);
+                ++tried;
+                const bool t0 = through(s0, r0, in, h), t1 = through(s1, r1, in, h);
+                was += t0;
+                now += t1;
+                if (avatar::armInBody(r1, d, h) > std::max(0.02f, avatar::armInBody(r0, d, h) + 0.01f)) ++deeper;
+                if (length(r2.upper[h].b - r0.upper[h].b) > 1e-5f || (!t0 && length(r1.upper[h].b - r0.upper[h].b) > 0.03f)) ++moved;
+            }
+    std::printf("  %d wrists tried with the shield up: the forearm through it in %d, now %d\n", tried, was, now);
+    CHECK(was >= 10 && now < was, "a raised shield: the forearm goes through it less often (the rest: AROUND THE ARM, drawn)");
+    CHECK(deeper == 0, "...the arm no deeper in the body for it");
+    CHECK(moved == 0, "...and an arm that was clear of it, or with no shield up, drawn as before");
+
+    // a hand holding the ball far out of reach: the forearm drawn right to the glove, wherever the glove is drawn
+    PlayerInput far = base;
+    far.hand[1].grip.p = {0.30f, 1.40f, -0.72f};
+    far.hand[1].holding = true;
+    avatar::RigState st;
+    float worst = 0.f, bare = 0.f;
+    PlayerInput in = base;
+    in.hand[1].holding = true;
+    for (int i = 0; i < 60; ++i) {
+        in.hand[1].grip.p = lerp(base.hand[1].grip.p, far.hand[1].grip.p, std::min(1.f, i / 9.f));
+        avatar::stepRig(st, in, d, 40.0 + i / 90.0);
+        const avatar::Rig r = avatar::solveRig(in, d, &st);
+        avatar::noteArms(st, r, in);
+        const Vec3 glove = r.wrist[1] + in.hand[1].grip.q.rotate(st.handShift[1]);
+        worst = std::max(worst, length(glove - r.fore[1].b));
+        bare = std::max(bare, length(glove - r.foreShort[1]));
+    }
+    std::printf("  a fast reach with the ball: a gap of up to %.1f cm at the glove, now %.2f\n", bare * 100, worst * 100);
+    CHECK(bare > 0.03f && worst < 0.002f, "the gap at a hand that holds the ball: covered by the arm, every frame");
+
+    // a hand resting in the waist: drawn outside it, slowly; never the one with the ball or the shield; not one that is clear
+    PlayerInput rest = base;
+    rest.hand[0].grip.p = {-0.05f, 1.05f, -0.02f};
+    avatar::RigState so;
+    PlayerInput out = rest;
+    float step = 0.f;
+    for (int i = 0; i < 60; ++i) {
+        avatar::stepRig(so, rest, d, 60.0 + i / 90.0);
+        const PlayerInput n = avatar::handsOutOfBody(rest, so, 60.0 + i / 90.0);
+        if (i > 0) step = std::max(step, length(n.hand[0].grip.p - out.hand[0].grip.p));
+        out = n;
+    }
+    const float by = length(out.hand[0].grip.p - rest.hand[0].grip.p);
+    std::printf("  a hand resting in the waist: drawn %.1f cm out\n", by * 100);
+    CHECK(by > 0.02f && by <= avatar::kOutMost + 1e-4f && step <= avatar::kOutSpeed / 90.f + 1e-4f,
+          "a hand inside the body: drawn moved out of it, no further than kOutMost, no faster than kOutSpeed");
+    CHECK(length(out.hand[1].grip.p - rest.hand[1].grip.p) < 1e-6f, "...the other, clear of the body, where it is");
+    rest.hand[0].holding = true;
+    CHECK(length(avatar::handsOutOfBody(rest, so, 60.8).hand[0].grip.p - rest.hand[0].grip.p) < 1e-6f,
+          "...and at once where the game has it when it holds the ball");
+    T = keep;
+}
+
+// THE CLASSIC HOLD'S FLOAT (held_trail.h): the held ball drawn trailing the hand as the original's does
+static void testHeldTrail() {
+    std::printf("the classic hold's float:\n");
+    const Vec3 hold{0.017f, -0.113f, -0.130f};
+    const Quat q = Quat::axisAngle(normalize(Vec3{0.3f, 1, 0.2f}), 1.1f);
+    for (float hz : {72.f, 90.f, 120.f}) {
+        HeldTrail t;
+        const float dt = 1.f / hz;
+        const Vec3 v{2.f, 0, 0};
+        Vec3 p{0, 1, 0};
+        t.step({q, p}, hold, 1, dt);
+        const bool starts = length(t.off) < 1e-6f;
+        for (int i = 0; i < int(hz * 0.6f); ++i) { p += v * dt; t.step({q, p}, hold, 1, dt); }
+        const Vec3 w = q.rotate(t.off);   // (in the world: straight behind the move)
+        std::printf("       (%.0f a second, 2 m/s: %.2f cm behind)\n", hz, -w.x * 100);
+        CHECK(starts && std::fabs(w.x + 2.f * HeldTrail::kDelay) < 0.001f && std::fabs(w.y) < 0.001f && std::fabs(w.z) < 0.001f,
+              "a hand moving at 2 m/s has its ball 4.3 cm behind, whatever the headset's rate, starting from none");
+        for (int i = 0; i < int(hz * 0.6f); ++i) t.step({q, p}, hold, 1, dt);
+        CHECK(length(t.off) < 0.0001f, "the hand still again, the ball is back in its place");
+    }
+    HeldTrail t;
+    Vec3 p{0, 1, 0};
+    for (int i = 0; i < 40; ++i) { p += Vec3{0, 0, 0.03f}; t.step({q, p}, hold, 1, 1 / 90.f); }
+    t.step({q, p + Vec3{3, 0, 0}}, hold, 1, 1 / 90.f);
+    CHECK(length(t.off) < 1e-6f, "moved to another place, the ball goes along at once");
+    for (int i = 0; i < 40; ++i) { p += Vec3{0, 0, 0.03f}; t.step({q, p}, hold, 1, 1 / 90.f); }
+    t.step({q, p}, hold, 0, 1 / 90.f);
+    CHECK(length(t.off) < 1e-6f, "the other hand's ball starts in its place");
+    float worst = 0;
+    for (int i = 0; i < 200000; ++i) { t.step({q, p}, hold, 0, 1 / 72.f); worst = std::max(worst, length(t.off)); }   // (46 minutes)
+    p += Vec3{0.02f, 0, 0};
+    t.step({q, p}, hold, 0, 1 / 72.f);
+    CHECK(worst < 1e-4f && length(t.off) > 0.001f && length(t.off) < 0.02f, "held a long time, it still trails as it did");
+    t.step({q, p + Vec3{0.1f, 0, 0}}, hold, 0, 0.5f);
+    CHECK(length(t.off) < 0.13f, "a long frame doesn't throw it past its place");
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);   // (unbuffered: a crash shows where it stopped)
     const char* col = argc > 1 ? argv[1] : "app/assets/arena.col";
     auto tris = loadCol(col);
     std::printf("loaded %zu collision tris\n", tris.size());
     CHECK(tris.size() > 100, "arena collision loaded");
+    {   // THE BOTS' HANDS CALM (the owner, 2026-12-26): their to-and-fro of 4 to 10 mm, a hand a minute, bot against bot
+        // (109 before, 31 after at UNBEATABLE; 42 to 112 and 14 to 31 over the levels, Basic and Advanced)
+        Game g; g.setArena(tris); g.tun.advanced = true; g.tun.basicMatchTime = 0; g.tun.meetTime = 0;
+        g.tun.botLevel = kBotLevels - 1; g.reset(true);
+        g.pl[0].isBot = true; g.pl[0].botLevel = g.pl[1].botLevel = kBotLevels - 1; g.rngSeed(982u);
+        struct Turn { float at = 0, last = 99.f; int dir = 0; } turn[2][2][3];
+        int small = 0;
+        PlayerInput in[2] = {{}, {}};
+        for (int i = 0; i < 72 * 120; ++i) {
+            for (int p = 0; p < 2; ++p) in[p] = g.pl[p].in;
+            stepCopy(g, in);
+            for (int p = 0; p < 2; ++p)
+                for (int h = 0; h < 2; ++h) {
+                    const Vec3 r = g.pl[p].in.hand[h].grip.p - g.pl[p].in.head.p;
+                    const float at[3] = {r.x, r.y, r.z};
+                    for (int k = 0; k < 3; ++k) {
+                        Turn& t = turn[p][h][k];
+                        const float d = at[k] - t.at;
+                        if (t.dir != 0 && d * t.dir > 0) { t.last += std::fabs(d); t.at = at[k]; }
+                        else if (std::fabs(d) > 0.004f) {
+                            small += t.dir != 0 && t.last < 0.010f;
+                            t.last = std::fabs(d); t.dir = d > 0 ? 1 : -1; t.at = at[k];
+                        }
+                    }
+                }
+        }
+        std::printf("       UNBEATABLE against itself: a hand trembles %.0f times a minute\n", small / 8.0);
+        CHECK(small / 8.0 < 60.0, "a bot's hands reach their place without trembling about it");
+    }
     if (const char* m = std::getenv("PA_BOT_MEASURE")) {   // BOT IDLE MOTION (0.3.26): each level hit by a strong
         // player's throws, with its idle motion and without, over many seeds (PA_BOT_MEASURE=seeds; nothing else runs)
         const int seeds = std::max(1, std::atoi(m));
@@ -4619,6 +5264,38 @@ int main(int argc, char** argv) {
             for (int p = 0; p < 4; ++p) facesIn &= dot(g.facing(p), Vec3{0, 0, 0} - g.tun.start[p]) > 6.9f;
             CHECK(facesIn && g.teamCount() == 4, "each faces the centre; free-for-all: four teams");
         }
+        {   // CLASSIC's returns come back to whoever threw them, in every corner (the 0.3.33 review: corners 2 and 3 stand at
+            // z = -7 and +7, and theirs were aimed at the middle of the room)
+            bool aimed = true, comes = true;
+            float nearest[4];
+            for (int p = 0; p < 4; ++p) {
+                PlayerInput in[4]; Game g = make4(TEAMS_FFA, 0, in);
+                g.tun.setEffort(Tunables::EFFORT_CLASSIC);
+                const Vec3 f = g.facing(p), side{-f.z, 0, f.x}, head = g.pl[p].in.head.p;
+                for (float off : {-2.f, 0.f, 1.5f}) {
+                    const Vec3 a = g.returnAim(p, f * 6.5f + side * off + Vec3{0, 2.f, 0});
+                    aimed = aimed && std::fabs(dot(a, f) - dot(head, f)) < 1e-3f && std::fabs(dot(a, side) + 0.65f * off / 2.5f) < 1e-3f &&
+                            std::fabs(a.y - 1.35f) < 1e-3f;
+                }
+                // (thrown past the one opposite, off the wall behind them, and home: how near the thrower's head it passes)
+                Ball& b = g.pl[p].ball;
+                b.state = BallState::Flying; b.instigator = p; b.rechargePending = true; b.scored = false; b.spin = {};
+                b.pos = head + f * 1.0f + side * 1.6f; b.vel = f * 11.f; b.speedLimit = 11.f; b.timer = 0;
+                b.progX = b.pos.x; b.progZ = b.pos.z; b.progT = 0; b.bounces = 0; b.fouled = b.homing = false; b.heldHand = -1;
+                nearest[p] = 99.f;
+                for (int i = 0; i < 72 * 6; ++i) {
+                    PlayerInput tmp[4] = {in[0], in[1], in[2], in[3]};
+                    for (int h = 0; h < 2; ++h) tmp[p].hand[h].tracked = false;   // (nobody catches it)
+                    g.step(1.f / 72, tmp);
+                    if (b.state == BallState::Returning) nearest[p] = std::min(nearest[p], length(b.pos - head));
+                    else if (nearest[p] < 90.f) break;
+                }
+                comes = comes && nearest[p] < 1.0f;
+            }
+            std::printf("       (FOUR CORNERS, CLASSIC: a return passes %.2f, %.2f, %.2f, %.2f m from its thrower's head)\n", nearest[0], nearest[1],
+                        nearest[2], nearest[3]);
+            CHECK(aimed && comes, "FOUR CORNERS, CLASSIC: a return is aimed about its owner's own line and comes back to them, in every corner");
+        }
         {   // 2 v 2: partners in opposite corners
             PlayerInput in[4]; Game g = make4(TEAMS_2V2, 0, in);
             CHECK(g.team(0) == g.team(1) && g.team(2) == g.team(3) && g.team(0) != g.team(2), "2 v 2: partners in opposite corners");
@@ -4811,6 +5488,40 @@ int main(int argc, char** argv) {
         CHECK(throws[0] > 3 && throws[1] > 3 && nan == 0, "both bots throw (the lobby's match runs by itself)");
         CHECK(g.match != MatchState::Meet, "bots never wait for a fist bump");
     }
+    for (int lv : {Tunables::EFFORT_STANDARD, Tunables::EFFORT_CLASSIC}) {   // (CLASSIC, 0.3.33: the bots play it as well as STANDARD)
+        int throws[2] = {}, ret[2] = {}, caught[2] = {}, blocks[2] = {}, hits[2] = {}, strikes[2] = {}, jug = 0, nan = 0;
+        for (int seed = 0; seed < 3; ++seed) {
+            Game g; g.setArena(tris); g.tun.setEffort(lv); g.tun.basicMatchTime = 0; g.reset(true);
+            g.pl[0].isBot = true;
+            PlayerInput in[2] = {standing(g, 0), {}};
+            bool wasJug[2] = {};
+            bool pending[2] = {};
+            for (float t = 0; t < 120.f + 20.f * seed; t += 1.f / 72) {
+                stepCopy(g, in);
+                for (const GameEvent& e : g.events) {
+                    if (e.player < 0 || e.player > 1) continue;
+                    if (e.type == EventType::Throw) ++throws[e.player];
+                    if (e.type == EventType::Returned) { ++ret[e.player]; pending[e.player] = true; }
+                    if (e.type == EventType::Caught && pending[e.player]) { ++caught[e.player]; pending[e.player] = false; }
+                    if (e.type == EventType::Throw) pending[e.player] = false;
+                    if (e.type == EventType::ShieldBlock || e.type == EventType::KnuckleBlock) ++blocks[e.player];
+                    if (e.type == EventType::HitPlayer) ++hits[e.player];
+                    if (e.type == EventType::Strike) ++strikes[e.player];
+                }
+                for (int p = 0; p < 2; ++p) {
+                    if (g.pl[p].ball.juggling && !wasJug[p]) ++jug;
+                    wasJug[p] = g.pl[p].ball.juggling;
+                    nan += !std::isfinite(g.pl[p].ball.pos.x);
+                }
+            }
+        }
+        std::printf("[bots at %s, three matches: throws %d %d, returns caught %d/%d %d/%d, blocks %d %d, hits %d %d, strikes %d %d, "
+                    "juggles %d]\n", lv == Tunables::EFFORT_CLASSIC ? "CLASSIC" : "STANDARD", throws[0], throws[1], caught[0], ret[0],
+                    caught[1], ret[1], blocks[0], blocks[1], hits[0], hits[1], strikes[0], strikes[1], jug);
+        CHECK(throws[0] > 20 && throws[1] > 20 && nan == 0 && caught[0] + caught[1] > (ret[0] + ret[1]) / 2,
+              lv == Tunables::EFFORT_CLASSIC ? "bots play CLASSIC: they throw, catch most returns, nothing breaks"
+                                             : "bots play STANDARD: they throw, catch most returns, nothing breaks");
+    }
     {
         std::printf("[shield needs a held, charged ball]\n");
         PlayerInput in[2]; Game g = makeGame(tris, in);
@@ -4922,7 +5633,7 @@ int main(int argc, char** argv) {
             g.seenLate[0] = pass == 0 ? 0.f : 0.1f;
             std::vector<GameEvent> log;
             int arrived = -1;
-            for (int i = 0; i < 72 && b.state != BallState::Dead && b.state != BallState::Held; ++i) {
+            for (int i = 0; i < 72 && b.state != BallState::Spawning && b.state != BallState::Held; ++i) {
                 if (pass == 2 && b.hitWaitAt >= 0.f) {   // the catch, as the player made it, arriving during the wait
                     const Vec3 off = in[0].hand[1].grip.q.rotate(g.tun.catcherOffset);
                     in[0].hand[1].grip.p = b.pos - off;
@@ -5421,6 +6132,41 @@ int main(int argc, char** argv) {
                 run(g, in, 2.0f, &log);
                 return hasEvent(log, EventType::ShieldBlock, 0);
             };
+            {   // (CLASSIC, 0.3.33: the original's blocking shape, 53 x 73.9 cm; with a 0.3.32 player, every other mode's)
+                Tunables k; k.setEffort(Tunables::EFFORT_CLASSIC); k.matchVersion = Tunables::kVerAll;
+                const Vec3 e = k.shieldHalfNow(), s = Tunables().shieldHalfNow();
+                k.matchVersion = 3032;
+                const Vec3 o = k.shieldHalfNow();
+                CHECK(std::fabs(e.x - 0.265f) < 1e-5f && std::fabs(e.z - 0.3695f) < 1e-5f && std::fabs(e.y - 0.03f) < 1e-5f &&
+                          std::fabs(s.x - 0.20f) < 1e-5f && std::fabs(s.z - 0.32f) < 1e-5f && std::fabs(o.x - s.x) < 1e-5f && std::fabs(o.z - s.z) < 1e-5f,
+                      "CLASSIC's shield blocks at the original's size; the other modes' as before; a 0.3.32 player in the match: as before");
+                // CLASSIC's body: eight hits the original gave (a match in it; where each touched, forward, right and up
+                // from the neck, and the way it faced there): each lies on ours
+                const float hit[8][6] = {{0.014f, 0.020f, -0.605f, 0.71f, 0.07f, -0.70f}, {0.141f, -0.001f, 0.117f, 0.94f, -0.30f, -0.17f},
+                                         {0.097f, 0.119f, -0.216f, 0.96f, 0.29f, 0.04f}, {0.101f, 0.031f, -0.124f, 0.96f, 0.11f, 0.24f},
+                                         {0.097f, -0.050f, -0.079f, 0.96f, 0.02f, 0.27f}, {0.084f, 0.142f, -0.442f, 0.90f, 0.41f, -0.13f},
+                                         {0.065f, 0.173f, -0.072f, 0.96f, 0.25f, 0.14f}, {0.165f, 0.121f, -0.200f, 0.98f, -0.17f, 0.01f}};
+                int on = 0;
+                float worst = 0;
+                for (const auto& c : hit) {   // (looking along -z: forward -z, right +x)
+                    const Pose head{Quat{}, {0, 1.7f, 0}};
+                    const Vec3 at = head.p + Vec3{c[1], c[2] - 0.183f, 0.049f - c[0]}, n{c[4], c[5], -c[3]};
+                    float off = 0;
+                    if (Game::classicBodyTouches(head, at, 0.001f)) while (off > -0.2f && Game::classicBodyTouches(head, at + n * -off, 0.001f)) off -= 0.005f;
+                    else while (off < 0.2f && !Game::classicBodyTouches(head, at, off + 0.001f)) off += 0.005f;
+                    worst = std::max(worst, std::fabs(off));
+                    on += std::fabs(off) <= 0.07f;
+                }
+                std::printf("       (CLASSIC's body: %d of 8 of the original's hits on it, the furthest %.1f cm off)\n", on, worst * 100);
+                Game body;
+                body.tun = k; body.tun.matchVersion = Tunables::kVerAll;
+                body.pl[0].in.head = {Quat{}, {0, 1.7f, 0}};
+                const float br = 0.05f;
+                const bool hips = body.hitsBody(0, {0, 0.75f, 0}, br), chest = body.hitsBody(0, {0.22f, 1.3f, 0.05f}, br);
+                body.tun = Tunables();
+                CHECK(on == 8 && !hips && chest && body.hitsBody(0, {0, 0.75f, 0}, br) && !body.hitsBody(0, {0.22f, 1.3f, 0.05f}, br),
+                      "CLASSIC's body as the original's: its hits lie on it, wider at the chest, nothing under it; the other modes' body as before");
+            }
             Tunables c; c.shieldSize = 4; c.matchVersion = 3020;
             CHECK(!blocks(0) && blocks(2) && c.shieldSizeNow() == 0 && std::fabs(c.shieldScale() - 1.f) < 1e-6f,
                   "SHIELD SIZE: a ball 35 cm out from the middle passes a regulation shield, a +50% one blocks it; a 0.3.20 player: regulation");
@@ -5576,9 +6322,11 @@ int main(int argc, char** argv) {
                   "WALL GRIP: the wall grips the ball as a solid sphere: 8.93 m/s kept, spinning 23.8 rad/s, a little steeper out");
             {   // CLASSIC BOUNCES (0.3.27): the reference game's bounce and curve
                 // (a 30 degree bank at 10 m/s, no gutter: the speed into the wall 5 -> 4.5, along it 8.66 kept: 9.76 m/s, out at 27.5)
-                auto classic = [&](bool on, int version, const Vec3& spin, float& speed, float& outDeg, float& spinAfter, float& spinBefore) {
+                auto classic = [&](bool on, int version, const Vec3& spin, float& speed, float& outDeg, float& spinAfter, float& spinBefore,
+                                   bool level = false) {
                     PlayerInput in[2]; Game g = makeGame(tris, in);
                     g.tun.wallsClassic = on; g.tun.matchVersion = version; g.tun.gutter = 0;
+                    if (level) g.tun.returnsHoming = false;   // (the CLASSIC level's: classicPlayNow)
                     g.tun.wallsLively = false;   // (against LESSER's walls, the standard to 0.3.29: HARDER's CLASSIC sets LIVELY off)
                     const float a = deg2rad(30.f);
                     g.serve(0, g.tun.start[0] + Vec3{3.f, 1.3f, 0}, Vec3{std::cos(a), 0, std::sin(a)}, 10.f, spin, false);
@@ -5606,6 +6354,17 @@ int main(int argc, char** argv) {
                           wb2 < 9.9f && w2 < wb2,
                       "CLASSIC: spin turns the bounce; the spin never fades, in flight or at the wall (STANDARD: it does)");
                 CHECK(std::fabs(c3 - 9.f) < 0.02f, "CLASSIC FAIR MATCHES: a 0.3.26 player in the match: STANDARD");
+                {   // the CLASSIC level (0.3.33): the spin's push changes the speed too (the owner's recording, 2026-12-22:
+                    // 5.96 m/s into the floor, 8.01 out); the along-wall 8.66 pushed 1 m/s (0.1 x 10 rad/s) one way or the other
+                    float e0, f0, x0, y0, e1, f1, x1, y1, e2, f2, x2, y2;
+                    classic(true, Tunables::kVerAll, {0, 10.f, 0}, e0, f0, x0, y0, true);
+                    classic(true, Tunables::kVerAll, {0, -10.f, 0}, e1, f1, x1, y1, true);
+                    classic(true, 3032, {0, 10.f, 0}, e2, f2, x2, y2, true);
+                    std::printf("       (the CLASSIC level, 10 rad/s either way: %.2f and %.2f m/s out; with a 0.3.32 game %.2f)\n", e0, e1, e2);
+                    const float lo = std::sqrt(7.66f * 7.66f + 4.5f * 4.5f), hi = std::sqrt(9.66f * 9.66f + 4.5f * 4.5f);
+                    CHECK(std::fabs(std::min(e0, e1) - lo) < 0.15f && std::fabs(std::max(e0, e1) - hi) < 0.15f && std::fabs(e2 - c1) < 0.05f,   // (the curve in flight first)
+                          "CLASSIC level: a bounce's spin push changes its speed (about 8.9 or 10.6 m/s, not 9.8); with a 0.3.32 game: as before");
+                }
                 // CURVE ASSIST: a curving throw at the other player, sideways spin enough to miss them; with it, nearer
                 auto curve = [&](bool on, bool advanced, float& nearest) {
                     PlayerInput in[2]; Game g = makeGame(tris, in, advanced);
@@ -5631,6 +6390,100 @@ int main(int argc, char** argv) {
                           !cl.wallsLivelyNow() && cl.statsMode() == 2 && !Tunables().wallsClassicNow() && Tunables().curveAssistNow(),
                       "CLASSIC and CURVE ASSIST: CLASSIC off by default, CURVE ASSIST on (STANDARD from 0.3.31); CURVE ASSIST alone on 0.3.30's "
                       "rules custom in the stats; CLASSIC plays without LIVELY or WALL GRIP; a 0.3.26 player: neither");
+                // THE CLASSIC THROW's curve help (0.3.33): the owner's own throws in the reference (from, velocity, spin as
+                // her hand gave it, at most 30), and what it made of each: its axis turned about the throw, its new rate
+                {
+                    static const float T[][11] = {
+                        {-6.74f,1.64f,0.22f, 5.69f,-1.35f,-1.15f, -6.6f,-6.6f,-28.5f, 0,30.0f},
+                        {-6.70f,1.76f,0.20f, 5.74f,-2.67f,-0.95f, -9.6f,-5.5f,-27.9f, 45,30.0f},
+                        {-6.68f,1.75f,0.35f, 4.77f,2.85f,-2.07f, -14.9f,5.8f,-25.4f, 0,19.5f},
+                        {-6.49f,1.58f,0.13f, 4.43f,1.32f,-6.89f, -21.3f,15.9f,-13.9f, 45,30.0f},
+                        {-6.43f,1.50f,0.27f, 6.07f,1.50f,-2.98f, -11.5f,22.3f,-16.4f, 45,30.0f},
+                        {-6.61f,1.85f,0.23f, 8.50f,-2.59f,-2.16f, -7.1f,-7.7f,-28.1f, 45,30.0f},
+                        {-6.71f,1.85f,-0.10f, 7.39f,-2.18f,1.27f, 5.4f,9.3f,-23.2f, 0,28.9f},
+                        {-6.56f,1.60f,0.36f, 5.60f,2.23f,-1.17f, -11.0f,19.4f,-20.1f, 0,19.5f},
+                        {-6.45f,1.60f,0.30f, 7.57f,1.23f,-4.00f, -12.6f,17.4f,-21.0f, 0,30.0f},
+                        {-6.54f,1.83f,0.21f, 9.03f,-2.71f,-1.76f, -6.7f,-9.8f,-27.5f, 45,30.0f},
+                        {-6.47f,1.56f,0.29f, 7.68f,-1.80f,-4.10f, -8.8f,14.2f,-24.9f, 45,30.0f},
+                        {-6.51f,1.28f,-0.12f, 5.45f,4.67f,2.54f, 0.8f,-10.4f,11.1f, 0,6.4f},
+                        {-6.47f,1.73f,0.26f, 8.10f,-1.27f,-5.61f, -12.3f,13.2f,-24.0f, 0,12.7f},
+                        {-6.42f,1.49f,0.27f, 13.65f,-0.24f,-8.65f, -4.4f,25.0f,-16.0f, 30,30.0f},
+                        {-6.47f,1.23f,-0.00f, 3.63f,3.07f,1.88f, 0.4f,-4.2f,5.2f, 0,12.2f},
+                        {-6.50f,1.83f,0.17f, 7.74f,-3.17f,-1.43f, -9.2f,-9.1f,-27.1f, 0,30.0f},
+                        {-6.61f,1.72f,0.17f, 7.08f,-1.08f,-3.64f, -13.6f,2.0f,-26.7f, 15,19.5f},
+                        {-6.48f,1.30f,-0.15f, 5.04f,6.23f,-5.31f, 25.7f,-9.1f,-12.6f, 15,19.5f},
+                        {-6.47f,1.26f,-0.08f, 5.15f,3.55f,-4.20f, 26.0f,-12.9f,-7.7f, 0,12.7f},
+                        {-6.61f,1.79f,0.11f, 7.00f,-4.49f,-1.18f, -6.8f,-4.8f,-19.4f, 30,28.6f},
+                        {-6.56f,1.70f,0.13f, 6.23f,-0.75f,-4.01f, -16.3f,-4.7f,-24.7f, 0,30.0f},
+                        {-6.60f,1.77f,0.17f, 6.53f,0.05f,-2.76f, -11.3f,-8.0f,-26.6f, 0,19.5f},
+                        {-6.67f,1.80f,0.28f, 7.74f,-1.24f,0.25f, 1.2f,-12.3f,-27.3f, 45,30.0f},
+                        {-6.67f,1.89f,-0.18f, 6.95f,-1.61f,6.83f, 15.3f,6.1f,-14.3f, 0,21.8f},
+                        {-6.58f,1.63f,0.28f, 5.93f,-0.26f,-5.10f, -16.3f,12.3f,-22.0f, 15,19.5f},
+                        {-6.57f,1.81f,0.16f, 5.94f,2.93f,-5.14f, -20.3f,5.9f,-21.3f, 0,30.0f},
+                        {-6.61f,1.88f,0.11f, 7.85f,-3.18f,-3.00f, -10.6f,-8.4f,-26.8f, 0,30.0f},
+                        {-6.41f,1.60f,0.05f, 6.68f,-2.79f,-7.76f, -20.2f,8.3f,-20.6f, 45,30.0f},
+                        {-6.43f,1.69f,0.04f, 7.35f,-1.93f,-6.03f, -15.2f,7.4f,-24.8f, 0,12.7f},
+                        {-6.47f,1.51f,0.24f, 9.92f,-0.56f,-9.62f, -13.1f,20.8f,-17.1f, 0,30.0f},
+                        {-6.61f,1.94f,0.10f, 9.40f,-0.47f,-2.45f, -6.4f,-14.0f,-25.7f, 30,30.0f},
+                        {-6.53f,1.85f,0.14f, 8.05f,-1.49f,-1.36f, -4.9f,-7.1f,-28.8f, 30,19.5f},
+                        {-6.56f,1.73f,0.30f, 6.45f,1.75f,-2.86f, -12.0f,8.9f,-26.0f, 30,30.0f},
+                        {-6.69f,1.40f,0.25f, 6.39f,-3.79f,-1.47f, -4.1f,-1.6f,-9.5f, 0,10.5f},
+                        {-6.73f,1.43f,0.28f, 6.77f,-0.35f,-0.81f, -2.4f,-3.2f,-22.3f, 15,26.3f},
+                        {-6.76f,1.43f,0.23f, 6.83f,-1.59f,-0.68f, -2.9f,-4.6f,-19.7f, 0,13.3f},
+                        {-6.81f,1.29f,0.10f, 5.83f,-3.11f,-0.82f, -5.9f,-5.5f,-21.5f, 45,22.9f},
+                        {-6.82f,1.30f,0.20f, 6.35f,-1.94f,-1.00f, -4.3f,-4.5f,-28.5f, 30,29.6f},
+                        {-6.79f,1.29f,0.19f, 7.02f,-4.19f,-1.68f, -6.3f,-1.0f,-19.4f, 45,20.4f},
+                        {-6.85f,1.33f,0.17f, 7.99f,-3.06f,-1.23f, -5.6f,-5.0f,-29.1f, 15,30.0f},
+                        {-6.88f,1.29f,0.26f, 7.76f,-3.78f,-0.92f, -9.4f,-6.3f,-25.1f, 45,27.5f},
+                        {-6.89f,1.17f,0.38f, 8.70f,-2.94f,-1.53f, -3.6f,8.7f,-26.1f, 0,29.4f},
+                        {-6.75f,1.31f,0.17f, 7.18f,-4.23f,-2.96f, -9.7f,-2.5f,-17.3f, 45,20.0f},
+                        {-6.77f,1.34f,0.17f, 9.15f,-3.64f,-0.66f, -5.3f,-7.6f,-26.7f, 0,29.6f},
+                        {-6.82f,1.38f,0.20f, 9.96f,-3.16f,-0.83f, -3.9f,0.7f,-27.7f, 30,29.0f},
+                        {-6.71f,1.10f,0.12f, 7.48f,-0.83f,-6.56f, -15.4f,16.4f,-18.2f, 15,28.9f},
+                        {-6.79f,1.32f,0.16f, 9.48f,-4.48f,-0.98f, -7.8f,-10.1f,-25.9f, 30,28.9f},
+                        {-6.76f,1.26f,0.18f, 9.24f,-3.53f,-1.55f, -7.4f,-3.5f,-24.6f, 15,28.0f},
+                        {-6.73f,1.41f,0.22f, 9.80f,-4.30f,-0.53f, -5.3f,-4.2f,-20.4f, 0,29.5f},
+                    };
+                    PlayerInput in[2]; Game g = makeGame(tris, in, false);
+                    g.tun.setEffort(Tunables::EFFORT_CLASSIC); g.tun.matchVersion = Tunables::kVerAll;
+                    in[1].head.p = {6.5f, 1.70f, 0}; g.pl[1].in.head.p = in[1].head.p;
+                    int n = 0, both = 0, one = 0; float slowest = 0;
+                    bool capped = true;
+                    for (const float* r : T) {
+                        const Vec3 v{r[3], r[4], r[5]}, w{r[6], r[7], r[8]}, d = normalize(v);
+                        const auto t0 = std::chrono::steady_clock::now();
+                        const Vec3 got = g.classicCurveSpin(0, {r[0], r[1], r[2]}, d, length(v), w);
+                        slowest = std::max(slowest, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                        const Vec3 want = Quat::axisAngle(d, -deg2rad(r[9])).rotate(normalize(w));
+                        const bool turn = dot(normalize(got), want) > std::cos(deg2rad(4.f)), rate = std::fabs(length(got) - r[10]) < 0.5f;
+                        ++n; both += turn && rate; one += turn || rate;
+                        capped = capped && length(got) <= g.tun.maxSpin + 1e-3f;
+                    }
+                    std::printf("       (CLASSIC's curve help on her %d throws: %d as there in turn and rate, %d in one of them; %.2f ms at most)\n",
+                                n, both, one, slowest);
+                    CHECK(n == 49 && both >= 24 && one >= 38 && capped, "CLASSIC's curve help: most of the owner's throws in the reference get the spin they got there");
+                    {   // (AIM OFF WALLS: SHARP, 0.3.33: the same throws, for the owner's choice between the two)
+                        g.tun.aimSharp = true;
+                        int b2 = 0, o2 = 0, m2 = 0;
+                        for (const float* r : T) {
+                            const Vec3 v{r[3], r[4], r[5]}, w{r[6], r[7], r[8]}, d = normalize(v);
+                            const Vec3 got = g.classicCurveSpin(0, {r[0], r[1], r[2]}, d, length(v), w);
+                            const Vec3 want = Quat::axisAngle(d, -deg2rad(r[9])).rotate(normalize(w));
+                            const bool turn = dot(normalize(got), want) > std::cos(deg2rad(4.f)), rate = std::fabs(length(got) - r[10]) < 0.5f;
+                            b2 += turn && rate; o2 += turn || rate; ++m2;
+                        }
+                        std::printf("       (SHARP on the same %d: %d as there in turn and rate, %d in one of them)\n", m2, b2, o2);
+                        Tunables lv; lv.setEffort(Tunables::EFFORT_CLASSIC); lv.aimSharp = true;
+                        Tunables old = lv; old.matchVersion = 3032;
+                        CHECK(b2 >= 24 && lv.effortLevel() == Tunables::EFFORT_CLASSIC && lv.aimSharpNow() && !old.aimSharpNow() && !Tunables().aimSharp,
+                              "AIM OFF WALLS: SHARP: no further from the owner's throws; still the CLASSIC level; off by default and with a 0.3.32 player");
+                        g.tun.aimSharp = false;
+                    }
+                    // a ball that struck comes back to its pad still
+                    g.pl[0].ball.state = BallState::Dead; g.pl[0].ball.spin = {0, 30.f, 0}; g.pl[0].ball.timer = 0.05f;
+                    for (int i = 0; i < 20; ++i) stepCopy(g, in);
+                    CHECK(g.pl[0].ball.state == BallState::Idle && length(g.pl[0].ball.spin) == 0.f, "a ball back on its pad after a strike doesn't spin");
+                }
                 // AIM OFF WALLS (0.3.27): a bank off the side wall aimed a little wide of the other player, and a throw a little
                 // wide of them straight; AIM ASSIST (Basic, MEDIUM: 3 degrees) as today, and with AIM OFF WALLS
                 auto aimed = [&](bool on, int version, bool bank, float errDeg, float& nearest, Vec3& vel0, double* ms) {
@@ -6168,6 +7021,47 @@ int main(int argc, char** argv) {
                 }
             CHECK(guestRight, "the pickup: a guest looks ahead its host's way (15 cm out taken either way, 50 cm only the old way)");
         }
+        for (int cls = 0; cls < 2; ++cls)
+            for (int slow = 0; slow < 2; ++slow) {   // BALL LOOK-AHEAD: what the snapshots don't say of a flight (Game::knowFlights, 2026-12-26):
+                // a slow ball drawn going home as if stuck, a throw into my own foul zone drawn bouncing on to the wall
+                PlayerInput in[2]; Game host = makeGame(tris, in);
+                host.tun.setEffort(cls ? Tunables::EFFORT_CLASSIC : Tunables::EFFORT_STANDARD);
+                Game guest = host;
+                for (int q = 0; q < 2; ++q) in[q].hand[0].grip.p = in[q].hand[1].grip.p = in[q].head.p + Vec3{0, 0.5f, 0};   // (out of the way)
+                host.serve(0, slow ? Vec3{-4.f, 1.6f, 1.5f} : host.tun.start[0] + Vec3{0.3f, 1.f, 0.6f},
+                           slow ? Vec3{1.f, 0.05f, 0.f} : Vec3{0.62f, -0.6f, 0.5f}, slow ? 2.4f : 7.f, {}, false);
+                const float lead = 0.2f, dt = 1.f / 72;
+                std::vector<Vec3> path, drawn;
+                std::vector<float> ahead;
+                std::vector<bool> flies;
+                for (int i = 0; i < 100; ++i) {
+                    stepCopy(host, in);
+                    const Ball& h = host.pl[0].ball;
+                    path.push_back(h.pos);
+                    flies.push_back(h.state == BallState::Flying || h.state == BallState::Returning);
+                    Ball& b = guest.pl[0].ball;   // (as net.cpp's readState has it: the rest stays as the last frame left it)
+                    b.state = h.state; b.pos = h.pos; b.vel = h.vel; b.spin = h.spin; b.heldHand = h.heldHand; b.instigator = h.instigator;
+                    b.scale = h.scale; b.charged = h.charged; b.scored = h.scored; b.speedLimit = length(h.vel); b.bounces = h.bounces;
+                    b.fouled = h.fouled; b.homing = h.homing; b.juggling = h.juggling; b.bankAimPending = h.bankAimPending; b.bankTurn = h.bankTurn;
+                    guest.match = host.match; guest.events = host.events; guest.ahead.snapNow = host.now;
+                    for (int q = 0; q < 2; ++q) guest.pl[q].in = in[q];
+                    ahead.push_back(lead * clampf((h.pos.x - host.tun.start[1].x) / (host.tun.start[0].x - host.tun.start[1].x), 0.f, 1.f));
+                    guest.lookAhead(0, lead, dt);
+                    drawn.push_back(guest.pl[0].ball.pos);
+                }
+                float off = 0; int seen = 0;
+                for (size_t i = 1; i < path.size(); ++i) {   // where the host's own ball is that much later
+                    const float at = i + ahead[i] / dt;
+                    const size_t k = (size_t)at;
+                    if (k + 1 >= path.size() || !flies[i] || !flies[k + 1]) continue;
+                    off = std::max(off, length(drawn[i] - lerp(path[k], path[k + 1], at - k)));
+                    ++seen;
+                }
+                char m[160];
+                std::snprintf(m, sizeof m, "look-ahead: %s is drawn where the host will have it (%s, %d looks, at most %.0f cm off)",
+                              slow ? "a slow ball" : "a throw into my own foul zone", cls ? "CLASSIC" : "STANDARD", seen, off * 100);
+                CHECK(seen > 10 && off < 0.30f, m);
+            }
         {   // a ball caught in flight: as ever (the owner: "so we can slap shot")
             PlayerInput in[2]; Game g = makeGame(tris, in);
             Ball& b = g.pl[0].ball;
@@ -6710,6 +7604,38 @@ int main(int argc, char** argv) {
                   "it bounces off the wall it was heading for and flies home to its launch spot");
             CHECK(g.pl[0].score == 0 && g.pl[1].score == 0 && !hasEvent(log, EventType::HitPlayer), "nobody scores from a fouled ball");
         }
+        for (int classic = 0; classic < 2; ++classic) {   // a hit: the thrower's ball comes home up from the floor (the owner, 2026-12-23)
+            PlayerInput in[2]; Game g = makeGame(tris, in);
+            if (classic) { g.tun.returnsHoming = false; g.tun.throwPower = 4; g.tun.knuckleReturns = 4; }
+            Ball& b = g.pl[0].ball;
+            const Vec3 chest = in[1].head.p - Vec3{0, 0.35f, 0};
+            b.state = BallState::Flying; b.instigator = 0; b.rechargePending = false; b.scored = false; b.timer = 0.3f;
+            b.charged = false;
+            b.pos = chest + Vec3{-1.5f, 0.f, 0.f}; b.speedLimit = 10.f; b.vel = {10.f, 0.f, 0.f}; b.spin = {0, 12.f, 0};
+            std::vector<GameEvent> log;
+            float hit = -1, rise = -1, take = -1, home = -1, last = -9.f;
+            bool jumped = false, seenAtOnce = false;
+            for (int i = 0; i < 72 * 3 && home < 0; ++i) {
+                PlayerInput tmp[2] = {in[0], in[1]};
+                g.step(1.f / 72, tmp);
+                const float t = i / 72.f;
+                for (const GameEvent& e : g.events) {
+                    if (e.type == EventType::HitPlayer && e.player == 1 && hit < 0) hit = t;
+                    if (e.type == EventType::SpawnRise && e.player == 0) rise = t;
+                    if (e.type == EventType::Spawn && e.player == 0) home = t;
+                }
+                if (hit < 0) continue;
+                if (take < 0 && g.grabbable(b) && b.pos.y > 0.f) take = t;
+                if (rise < 0 && b.pos.y > 0.f && t > hit + 0.02f) seenAtOnce = true;
+                if (last > 0.f && b.pos.y - last > 0.08f) jumped = true;   // (a step of the rise is under 5 cm)
+                last = b.pos.y;
+            }
+            std::printf("  (hit at %.2f s: rises after %.2f, can be taken after %.2f, on its pad after %.2f)\n", hit, rise - hit, take - hit, home - hit);
+            CHECK(hit >= 0 && rise > hit && !seenAtOnce && !jumped && b.state == BallState::Idle && length(b.pos - g.idlePoint(0)) < 0.02f &&
+                      length(b.spin) == 0.f, classic ? "... and with the CLASSIC rules" :
+                  "after a hit the thrower's ball rises onto its pad from the floor, never there at once, and not turning");
+            CHECK(take - hit < 0.3f && home - hit < 1.2f && !b.charged, "... to be taken on its way up, its charge as it was");
+        }
         {   // never crossed the foul line: springs straight back to its float position
             PlayerInput in[2]; Game g = makeGame(tris, in);
             Ball& b = g.pl[0].ball;
@@ -6812,6 +7738,16 @@ int main(int argc, char** argv) {
             CHECK(c.s[0].onTarget == 1 && c.s[0].hits == 1 && c.s[0].strikes == 1 && c.s[0].returnHits == 0 && c.s[1].faced == 1,
                   "a throw that strikes and then hits is on target once");
         }
+        {   // KNUCKLE RETURNS: CLASSIC: your own ball off your own guard, juggled, then thrown on by the fist: no attack of
+            // anybody's blocked, and the hit is the throw's (the 0.3.33 review)
+            StatCounter c;
+            c.add(ev(EventType::Throw, 0, 2.f, -1));
+            for (int i = 0; i < 10; ++i) c.add(ev(EventType::KnuckleBlock, 0, 4.f, 0));
+            c.add(ev(EventType::HitPlayer, 1, 0.f, 0));
+            CHECK(c.s[0].blocks == 0 && c.s[0].faced == 0 && c.s[0].hits == 1 && c.s[0].returnHits == 0 && c.s[0].onTarget == 1 &&
+                      c.s[1].faced == 1 && valid(c.s[0]) && valid(c.s[1]),
+                  "your own ball juggled off your guard: no blocks counted, and its hit is a throw's");
+        }
         {   // your own ball hits you: the other player's point, but nobody's shot
             StatCounter c;
             c.add(ev(EventType::Throw, 0, 9.f, -1));
@@ -6879,6 +7815,8 @@ int main(int argc, char** argv) {
         }
     }
     avatarTests(tris);
+    testClassicKnuckles(tris);
+    testClassicThrow(tris);
     wristMeetsArmTests(tris);
     botTests(tris);
     matchLevelTests(tris);
@@ -7157,6 +8095,12 @@ int main(int argc, char** argv) {
               std::fabs(h0.soften - 0.15f) < 1e-6f && mid > 0.5f && mid < 0.6f && grownShare(qMost, qMost) == 1.f && qMost < 1.5f &&
               grownShare(none.strikeScale(none.tun.maxStrikes), none.strikeScale(none.tun.maxStrikes)) == 0.f,
               "a ball's shape: as recorded with an echo at the start, 5 semitones lower, softer (0.6) and more echo (0.6) at the largest (BALL GROWTH's largest); HEAVY 1.5 lower, 0.15 softer");
+        // BALL SOUND: CLASSIC DEEP (0.3.33): 4 semitones lower from the start, 6.5 at the largest, softer, more echo
+        const SoundShape cd0 = classicSoundShape(0.f, false), cd1 = classicSoundShape(1.f, false);
+        CHECK(cd0.semitones == -4.f && std::fabs(cd0.soften - 0.25f) < 1e-6f && std::fabs(cd0.echo - 0.25f) < 1e-6f &&
+                  cd1.semitones == -6.5f && std::fabs(cd1.soften - 0.55f) < 1e-6f && std::fabs(cd1.echo - 0.475f) < 1e-6f &&
+                  !voiceShape(cd0).plain && voiceShape(cd0).rate < 0.8f,
+              "BALL SOUND: CLASSIC DEEP: 4 semitones lower from the start, 6.5 at the largest, softer and with more echo");
     }
     {   // NEW BOT (0.3.23; the owner, 2026-11-20: "hosts may not want it to change so we need a push to change button"):
         // the bot's stance comes from botLook: the same every match until a new one; beginners an open one
@@ -8080,6 +9024,8 @@ int main(int argc, char** argv) {
     testCodeRain();
     testGauntletFx(tris);
     testBuzzFeel(tris);
+    testHeldTrail();
+    testArmsAndShield();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

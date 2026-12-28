@@ -1,6 +1,6 @@
 @echo off
 rem The avatars' lighter triangle lists for players far away (tools\make_lods.cpp): builds the tool, then writes
-rem app\assets_open\<model>.lod beside every avatar part (av_*.mdl) and gauntlet (gauntlet_*.mdl). Run it again after a
+rem app\assets_open\<model>.lod beside every avatar part (av_*.mdl) and gauntlet (gauntlet_*.mdl) and the hand in them (hand_live_*.mdl). Run it again after a
 rem part changes. Optional: make_lods.bat --ratio 0.25 --error 0.004
 setlocal
 set ROOT=%~dp0..
@@ -20,6 +20,10 @@ for %%f in (av_top_23*.lod av_top_24*.lod av_bottom_7*.lod) do copy /y "%ROOT%\b
 rem the TENNIS SKIRT's again, as tools\build_tennis_skirt.py makes them: its cloth mapped, so no fold that turns the
 rem knit over, and its seam and edges kept (0.3.29)
 "%ROOT%\build\tools\make_lods.exe" %* --preserve-uv av_bottom_5_m.mdl av_bottom_5_f.mdl av_sbottom_17_5_m.mdl av_sbottom_17_5_f.mdl
+rem the fireball's two shapes, for the echoes behind one (0.3.33): their veins mapped
+"%ROOT%\build\tools\make_lods.exe" --ratio 0.25 --error 0.012 --preserve-uv projectile.mdl projectile_shell.mdl
+rem the gauntlets on the live hand, and that hand: their thin glowing lines kept (0.3.33)
+"%ROOT%\build\tools\make_lods.exe" %* --whole 440 --error 0.001 gauntlet_*_live_*.mdl hand_live_*.mdl
 :done
 set RC=%ERRORLEVEL%
 popd

@@ -43,6 +43,7 @@
 #include <mutex>
 #include <thread>
 #include <cstdlib>
+#include <filesystem>
 #include <exception>   // (std::set_terminate: an uncaught exception logged)
 #include <csignal>     // (SIGABRT logged)
 #include "gl.h"
@@ -56,7 +57,16 @@ bool xrLoaderInit();   // pc/xr_loader.cpp
 
 #include "auto_rotation.h"
 #include "avatar.h"
+#if defined(PA_ASTER_QUEST_PORT)
+#include "aster_mirror_phase.h"
+#endif
+#ifdef PA_ASTER_QUEST_PORT
+#include "aster_quest.h"
+#include "aster_quest_proton.h"
+#endif
+#include "held_trail.h"
 #include "game.h"
+#include "saved_rules.h"   // MY SAVES' numbers
 #include "controls.h"   // BUTTONS: what each controller button does
 #include "reach_log.h"
 #include "motion_log.h"
@@ -69,6 +79,7 @@ bool xrLoaderInit();   // pc/xr_loader.cpp
 #include "clip.h"
 #include "png_write.h"
 #include "icons.h"   // the menu's small pictures (REPLAYS, MY REPLAYS)
+#include "ctl_kinds.h"
 #include "gltf_model.h"   // a controller's model (.glb), THE CONTROLLER IN YOUR HAND
 #include "live_hand.h"    // THE LIVE HAND: your own hands as the headset poses them round its controllers
 #include <condition_variable>
@@ -76,6 +87,10 @@ bool xrLoaderInit();   // pc/xr_loader.cpp
 #include "effort.h"   // EFFORT (0.3.29): the player's own effort, on this headset only
 #include "body_map.h" // ... its body map: the figure the effort is shown on
 #include "units.h"    // UNITS (0.3.29): metric or US standard, for what's shown
+#ifdef _WIN32
+#include "pc/steamvr_info.h"     // the headset's model and the colour key, from SteamVR's settings
+#include "pc/pc_hands.h"         // BARE HANDS on a PC: bare or not, the pinch, the menu's gesture
+#endif
 #include "passthrough_look.h"   // PASSTHROUGH's modes (PT_*), PORTAL's size, PEEK's choice
 #include "code_rain.h"   // CODE RAIN: the avatars' ends falling as glyphs
 #include "buzz_classic.h"   // BUZZ: CLASSIC's pulses (0.3.32)
@@ -87,6 +102,7 @@ bool xrLoaderInit();   // pc/xr_loader.cpp
 #include "pc/discord_rpc.h"   // Discord status (PC only)
 #include "pc/webcam.h"        // the selfie overlay's webcam (PC only)
 #include "pc/updater.h"       // UPDATE NOW (PC only)
+#include "pc/ctl_model_ext.h" // the controllers' models from SteamVR (PC only)
 #endif
 #if __has_include("servers_default.h")
 #include "servers_default.h"   // generated at build time (tools/write_servers_header.py)
@@ -265,6 +281,41 @@ struct ClipJob {
 // OVER THE SHOULDER's eased action, camera and aim (critically damped springs: dcSpring), the replay screen's and an AUTO
 // clip's own
 struct ShoulderSprings { Vec3 act, actV, camP, camV, aim, aimV; };
+// THE SPIN'S AXIS ON PC (0.3.33; the owner on Steam, 2026-12-26: hard spins that flew straight). A controller's turning is
+// given by OpenXR in the space it was asked for in; SteamVR's came in another: 19 throws bent 0.08 m over 10 m by its
+// axis and 2.15 m by the hand's own poses (Quest, 331 throws: 1.94 and 1.92). So on PC the axis is the poses', over the
+// last 30 ms or so, and the size is still the runtime's. Quest and PICO use their own reading, as before
+struct PoseTurn {
+    Quat q[8];
+    double t[8] = {};
+    int n = 0, head = 0;
+    void clear() { n = 0; }
+    Vec3 turn(const Quat& now, double at) {   // rad/s in the space the poses are in; nothing until there is 30 ms of them
+        Vec3 w{};
+        if (n && (at <= t[(head + 7) & 7] || at - t[(head + 7) & 7] > 0.1)) n = 0;
+        for (int i = 1; i <= n; ++i) {
+            const int k = (head + 8 - i) & 7;
+            const double dt = at - t[k];
+            if (dt < 0.028) continue;
+            if (dt > 0.1) break;
+            Quat d = now * q[k].conj();
+            if (d.w < 0) d = {-d.x, -d.y, -d.z, -d.w};
+            const float s = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+            if (s > 1e-5f) w = Vec3{d.x, d.y, d.z} * (2.f * std::atan2(s, d.w) / s / (float)dt);
+            break;
+        }
+        q[head] = now; t[head] = at;
+        head = (head + 1) & 7; n = std::min(8, n + 1);
+        return w;
+    }
+    // the runtime's size on the poses' axis (none given: the poses' own); hardly turning: the reading as it is
+    static Vec3 spin(const Vec3& given, bool valid, const Vec3& poses) {
+        const float g = valid ? length(given) : 0.f, w = length(poses);
+        if (w < 0.5f) return given;
+        return poses * ((g > 0.25f * w ? g : w) / w);
+    }
+};
+
 struct App {
     // ARENA GLASS (owner, 2026-11-14: players hard to see through the walls from the stream's cameras): the court's glass,
     // its glowing lines and the strike-zone rings this strong in the PC spectator's picture (1 NORMAL); nothing else changes
@@ -281,7 +332,7 @@ struct App {
     bool shotGlass = false;
     bool dcCut = false;   // THE CUTAWAY: the PC window's main view is from a preset camera (drawWorld: cagePlanes)
     bool shotGloves = false;   // (pictures, --handsout: blue drawn as in the headset, the gauntlets only)
-    int shotQueue = -1;   // --scene queue: the waiting spot whose kiosk and queue screen a picture shows (-1: none)
+    int shotQueue = -1;   // --scene queue: the waiting spot whose kiosk a picture shows (-1: none)
     std::string dataPath;          // per-player files: settings, avatar, name, cameras, log
     int lanTriggerPoll = 0;
     bool resumed = false;
@@ -337,6 +388,8 @@ struct App {
     bool dcAuto = true, dcHelp = false, dcHubPinned = false, dcFull = false;   // dcHelp: the help bar in the picture
     int dcCmd = 0;                  // a button pressed in the Spectator Controls window (handled next frame)
     double dcHintUntil = 0;         // "F1: CONTROLS" in the picture for a few seconds after start
+    double dcNoVrUntil = 0;         // "NO HEADSET FOUND" in the picture (opened to play, not with --spectate): until a
+                                    // command is given, 30 s at most (a player could take this window for the game)
     double dcAutoAt = 0, dcWatchAt = 0;
     // AUTO ROTATION (owner, 2026-11-12): the presets and my cameras AUTO plays, ticked, in order (app/src/auto_rotation.h;
     // autocams.cfg once the streamer has changed it), the row it played last, its list in the controls window
@@ -442,6 +495,18 @@ struct App {
     PFN_xrStopEnvironmentDepthProviderMETA xrStopDepth_ = nullptr;
     PFN_xrAcquireEnvironmentDepthImageMETA xrAcquireDepth_ = nullptr;
     PFN_xrPassthroughLayerSetStyleFB xrPassthroughLayerSetStyleFB_ = nullptr;
+#ifdef _WIN32
+    // PASSTHROUGH with no XR_FB_passthrough (SteamVR): the runtime shows the room itself behind the game's picture, where
+    // that is see-through (the environment blend mode ALPHA_BLEND, when the headset offers it: initSession). No layer to
+    // start or style: the room's brightness is done in the picture (dimRoom); grey and edges can't be
+    bool ptBlend = false;
+    // ... or, over Steam Link, SteamVR shows the room wherever the picture is its key colour, once the player has set that
+    // up for this game (pc/steamvr_info.h, its file looked at every 3 s: watchSteamVR; the page tells how: PT_SETUP)
+    bool steamVR = false, ptKeyOffer = false;
+    int ptKey = 0, ptKeyMade = -1;
+    GLuint ptKeyTex = 0;
+    double steamLookAt = 0;
+#endif
     bool mrView = false;            // draw for passthrough this frame (also the --selftest --passthrough picture)
     XrPassthroughFB ptHandle = XR_NULL_HANDLE;
     XrPassthroughLayerFB ptLayer = XR_NULL_HANDLE;
@@ -452,6 +517,12 @@ struct App {
     PFN_xrPassthroughLayerResumeFB xrPassthroughLayerResumeFB_ = nullptr;
     PFN_xrPassthroughLayerPauseFB xrPassthroughLayerPauseFB_ = nullptr;
     PFN_xrRequestDisplayRefreshRateFB xrRequestDisplayRefreshRateFB = nullptr;
+#if defined(__ANDROID__) && defined(XR_META_performance_metrics)
+    bool hasPerfMetrics = false;   // (dev mode: the graphics chip's own time a frame, for the perf line; gpuTimes)
+    PFN_xrQueryPerformanceMetricsCounterMETA xrQueryPerfCounter = nullptr;
+    XrPath gpuTimePath = XR_NULL_PATH, gpuUsePath = XR_NULL_PATH;
+    XrSession perfSession = XR_NULL_HANDLE;   // (the session it was turned on in)
+#endif
     // FOVEATION (GRAPHICS): the headset's fixed foveated rendering (XR_FB_foveation, its configuration and swapchain
     // update): the edges of each eye's view drawn at a lower resolution, where the lenses blur them anyway
     bool hasFoveation = false;
@@ -469,6 +540,8 @@ struct App {
     XrAction gripPose = XR_NULL_HANDLE, trigger = XR_NULL_HANDLE, squeeze = XR_NULL_HANDLE, buttonA = XR_NULL_HANDLE,
              buttonB = XR_NULL_HANDLE, buttonY = XR_NULL_HANDLE, buttonX = XR_NULL_HANDLE, thumbClick = XR_NULL_HANDLE, menu = XR_NULL_HANDLE, haptic = XR_NULL_HANDLE;
     bool prevY = false, prevMenu = false;
+    double menuDownAt = 0;   // (MENU's button, a PC's Touch: held since; 0 not)
+    bool menuTap = false;    // (... let go this frame, too soon for the menu)
     bool onlinePref = true;         // the community server by default (owner); ONLINE: OFF = home Wi-Fi only
     // RECORD MY MATCHES (record.h; MENU > MY STATS; settings.cfg record): off unless turned on. Developer mode only
     // (0.3.28; the owner, 2026-11-30: players can't use the files, so "hide the record button"): its button shows and it
@@ -606,7 +679,17 @@ struct App {
     // PREFIX_right.glb, a stand-in); in a headset, the headset's own model (headsetControllers: XR_FB_render_model,
     // Quest)
     Model ctlModel[2];
+    // EVERYONE'S OWN CONTROLLER (ctl_kinds.h): the kind in your own hands, and each kind's models, read on a thread when
+    // somebody first holds one (state: 0 not asked for, 1 being read, 2 read, 3 in, 4 none to be had) and uploaded a step
+    // a frame (ctlArtTick)
+    struct CtlArt { Model model[2]; GltfPrepared made[2]; std::atomic<int> state{0}; std::thread reader; };
+    CtlArt ctlArt[ctlkind::kCount];
+    uint8_t myCtl = 0;
+    std::string ctlProfile, ctlSystem, ctlSteamHeadset;   // (what it is told by: ctlkind::detect)
     bool hasRenderModel = false;   // (XR_FB_render_model enabled)
+    bool hasSteamModels = false;   // (PC: SteamVR's way of it, XR_EXT_render_model, where that one is missing: pc/ctl_model_ext.h)
+    bool ctlSteam[2] = {false, false};   // (that hand's model is SteamVR's Touch Plus, known by its shape)
+    XrPath ctlSteamFor[2] = {XR_NULL_PATH, XR_NULL_PATH};   // (the kind of controller it came for: another one drops it)
     int ctlAsks = 0;               // (how many times the headset has been asked for them; at most 40)
     double ctlNextAsk = 0;
     XrSession ctlPathsSession = XR_NULL_HANDLE; // (the session the headset's model paths were listed in: XR_FB_render_model
@@ -632,6 +715,13 @@ struct App {
     // MOJO posed hers on its Touch Plus (astrobleem's hand_from_log.py on her LIVEHAND line), in the stand-in's frame
     Model ctlPosedHand;
     Model ctlShield;   // THE KNUCKLE SHIELD: the CONTROLLER's knuckle glass, curved round the front of the fist (made at run time)
+#ifdef PA_ASTER_QUEST_PORT
+    asterQuest::Models asterQuestModels;
+    asterQuest::proton::Optics asterQuestOptics;
+    asterQuest::Motion asterQuestWings[kMaxPlayers][2];
+#endif
+    gauntletfx::GuardFade guardGone[2];   // (your own guards, faded out while that hand holds the ball)
+    bool shotWings = false;   // (a still picture, --shieldup: the wings raised, and that fade over, not on their way)
     Model plateShield;   // and the plate and grapple gauntlets' (their fists: made at run time too)
     const char* ctlKey = "generic";   // (its key in his tables and the LIVEHAND log line: hand_from_log.py)
     // THE LIVE HAND (astrobleem's): your own hands round the controllers as the headset itself poses them
@@ -646,6 +736,21 @@ struct App {
     PFN_xrLocateHandJointsEXT xrLocateHandJointsEXT_ = nullptr;
     Pose liveJoint[2][livehand::kJoints];   // (each joint in the controller's grip frame)
     bool liveOk[2] = {false, false};
+#ifdef _WIN32
+    // ON A PC (ownHandOnPc): a finger on the trigger, the thumb on any button, the stick or the rest; how far each is
+    // lifted, eased; how often each was lifted, for the throw log
+    XrAction triggerTouch = XR_NULL_HANDLE, thumbTouch = XR_NULL_HANDLE;
+    float indexLift[2] = {0, 0}, thumbLift[2] = {0, 0}, pullMost[2] = {0, 0};
+    int indexLifts[2] = {0, 0}, thumbLifts[2] = {0, 0};
+    bool indexOn[2] = {true, true}, thumbOn[2] = {true, true};
+    XrTime handAt[2] = {0, 0}, handLogAt[2] = {0, 0};
+    // BARE HANDS on a PC (pc/pc_hands.h, pcHands): which each hand is, by where its joints come from
+    pchands::Which pcHand[2];
+    bool pcCtlGone[2] = {false, false};   // (... no controller and no hand seen for it: put down, though still named one)
+    pchands::MenuHold pcMenuHold;
+    bool hasHandIx = false;   // (XR_EXT_hand_interaction asked for: a bare hand's own profile, where the runtime gives it)
+    int pcHandLogs = 0;
+#endif
     uint32_t liveFrame = 0, liveDrawn[2] = {~0u, ~0u};   // (posed once a frame, at its first draw)
     bool liveTried[2] = {false, false};
     livehand::Skin liveSkin[2];
@@ -697,7 +802,10 @@ struct App {
         Vec3 palm{};   // a bare hand's turning as the cameras give it (w: what the game was given); a controller's own
         float rv = -1; bool held = false;   // a bare hand's speed as the headset gives it (-1 none); its place not tracked
         float tips = -1, pinch = -1, trigger = 0; bool seen = false, bare = false; const char* why = "";
+        Vec3 raw{};    // PC: the turning as the runtime gave it, in whatever frame it means (PoseTurn)
     };
+    PoseTurn poseTurn[2];   // PC: which way each hand is turning, from its own poses
+    Vec3 rawTurn[2];
     std::vector<TraceSample> trace[2];   // (128 frames each, made when the log is first on: App lives on the stack)
     int traceHead[2] = {0, 0}, traceN[2] = {0, 0};
     double traceRelAt[2] = {-1, -1};   // a throw's release, its frames written once 0.15 s on (writeThrowTrace)
@@ -777,8 +885,13 @@ struct App {
     // its joints (a: the wrist, the thumb, the index and the back of the hand; b: the other three fingers: 9 bones a
     // draw at most), drawn on a glove (that hand in the glove's colour) round the headset's controller
     Model liveArmour[avatar::kGauntletStyles][2][2];
+#if defined(PA_ASTER_QUEST_PORT)
+    Model asterQuestOwnCuff[2], asterQuestOwnLiner[2];
+#endif
     struct GloveSlot { Model model; std::vector<Material> skin; Pose joints[livehand::kJoints]; uint32_t used = 0; };
     GloveSlot gloves[2][12];   // (each side's last few poses, posed on the CPU: every hand is drawn per eye and pass)
+    struct StrapSlot { Model model; std::vector<uint8_t> verts; uint32_t used = 0; };
+    StrapSlot straps[12];   // (THE WRIST STRAP, the same way)
     uint32_t gloveTick = 0;
     GrappleRig grapple[avatar::kGauntletStyles];
     Model grappleBeam, grappleFlare;
@@ -866,9 +979,14 @@ struct App {
     Quat ballQ[kMaxPlayers];       // (each ball's drawn turn: SPIN VISIBLE)
     Vec3 heldVis[kMaxPlayers];     // (a held ball where it is drawn: WEIGHT HEAVY)
     bool heldVisOn[kMaxPlayers] = {};
+    HeldTrail heldTrail[kMaxPlayers];   // (CLASSIC's held ball trails the hand: held_trail.h)
     // (CLASSIC'S CRADLE: each player's held ball's middle between the prongs, in its hand's gauntlet frame (gm's), and
     // when the prongs were last drawn on it; a released ball's offset from its flight as it left the cradle, and when)
     Vec3 cradleGm[kMaxPlayers][2] = {};
+    // (THE FINGERS ROUND THE BALL: a gauntlet's hand holding it, how far its fingers are opened and its joints as drawn)
+    float holdOpen[kMaxPlayers][2]{};
+    double holdOpenAt[kMaxPlayers][2]{}, holdSeen[kMaxPlayers][2]{};
+    Vec3 holdJoint[kMaxPlayers][2][livehand::kJoints]{};
     Vec3 classicMountGm[kMaxPlayers][2] = {};   // (CLASSIC's SHIELD: its mount's top in gm's frame as drawn, and when)
     double classicMountSeen[kMaxPlayers][2] = {};
     double cradleSeen[kMaxPlayers][2] = {};
@@ -1068,6 +1186,9 @@ struct App {
     int miniHover = -1;
     bool prevMiniTrig = true;
     uint32_t viewKey = 0;
+    uint32_t placeKey = 0;         // PLACE CHECK: the match's state and the place last seen, since when, and checked yet
+    double placeSince = 0;
+    bool placeDone = true;
     // avatars (open art set): part models by name, suit pattern masks, the local look and the bot's look
     std::map<std::string, Model> avModels;
     // hair that moves (av_hair_*.swing, tools/build_open_assets.py): per model its spring chains in head space (bone 0 =
@@ -1089,6 +1210,13 @@ struct App {
     // THE REACH: each drawn avatar's rig across frames (the torso's lean, the shoulders, ARM SIZING), by the same key as
     // its hair (drawAvatarBody's swingKey, else its team): stepped by its first draw of a frame, read by the rest
     std::map<int, avatar::RigState> rigStates;
+    // each body's solved rig, kept for the frame: its two eyes, two passes and floor reflection solve the same (rigOf)
+    struct SolvedRig { avatar::Rig rig; PlayerInput in; double at = -1.0; float armScale = 0; };
+    std::map<int, SolvedRig> solvedRigs;
+#if defined(PA_ASTER_QUEST_PORT)
+    avatar::MirrorArmVisualState asterMirrorArms;
+    aster_mirror_phase::Roll asterMirrorVisualRoll;
+#endif
     // hair under headgear (av_gear_* / av_visor_*.tuck): per body the maps, and a texture per body, gear and face shield
     struct Tuck { bool ok = false; int w = 0, h = 0; float c[3] = {0, 0, 0}; std::vector<uint8_t> v; };
     static constexpr int kGearMaps = 13;   // (headgear 1-12: RONIN KABUTO, 9, and the SOMBRERO, 10, from 0.3.22; SCARAB, 11, and the HOPLITE HELM, 12, 0.3.28)
@@ -1236,6 +1364,10 @@ struct App {
     // ballsize=): a ball's own sounds lower, softer and with more echo as it grows and with WEIGHT: HEAVY, a swell when it
     // grows. Each player's own; off until the owner decides
     bool ballSoundSize = false;
+    // BALL SOUND: CLASSIC DEEP (0.3.33, sound_shape.h classicSoundShape; settings.cfg ballclassic=): the third choice on
+    // that button, deeper still from the start (ballSoundSize is on too, but not its swell or its lowered flight hum: the
+    // owner heard something like "deep" in the background with them, 2026-12-22). Off until the owner decides
+    bool ballSoundClassic = false;
     // MUSIC (0.3.24; the owner, 2026-11-21: "by default the background music is on for the main menu and off any other
     // time. Allow a toggle to turn off at menu and to turn on during game"; "also allow volume up and down"): SETTINGS'
     // MUSIC row (settings.cfg musicmenu=, musicgame=, musicvol=)
@@ -1321,7 +1453,7 @@ struct App {
     unsigned selfieTex = 0;
     uint32_t selfieSeen = 0;
     int optHealth = 5, optBalls = 1, optOctPlayers = 4;   // FIREBALL BLITZ: HEALTH, BALLS (4 = RAPID FIRE), PLAYERS (practice)
-    int optStrikeSpeed = 0;        // STRIKE SPEED (0.3.19): 0 REGULATION, 1 FAST, 2 FASTER, 3 RETURNS ONLY (0.3.32)
+    int optStrikeSpeed = 0;        // STRIKE SPEED (0.3.19): 0 REGULATION, 1 FAST, 2 FASTER, 3 RETURNS ONLY (0.3.32), 4 THROWS AND RETURNS (0.3.33)
     int optFoulShift = 0;          // FOUL LINE (0.3.20): -2 .. +2 steps of 0.5 m, + LONGER (toward the centre)
     // ROOMS AND THEIR OPTIONS (0.3.21): SHIELDS ALWAYS ON (MAIDEN), AIM ASSIST (-1 the rules'), STRIKE ZONE, BALL GROWTH
     bool optMaiden = false;
@@ -1339,6 +1471,7 @@ struct App {
     int optThrowPower = 1, optKnuckleReturns = 1;
     int optGutter = 1;             // THE GUTTER (0.3.27): 0 OFF, 1 12 CM (the standard), 2 25 CM, 3 40 CM
     bool optWallsClassic = false, optCurveAssist = true;   // WALLS: CLASSIC, CURVE ASSIST (0.3.27)
+    bool optAimSharp = false;                               // ... SHARP (0.3.33)
     bool optAimOffWalls = false;                            // AIM OFF WALLS (0.3.27)
     // SIMPLE SETUP (0.3.26): a room's page opens SIMPLE (its presets) until CUSTOM SETTINGS is chosen (remembered:
     // settings.cfg customsetup=); MY SAVES, three slots of your own settings for each room (roomsave=), empty: none;
@@ -1492,6 +1625,10 @@ struct App {
         int hover = -1;              // the SUMMON BALL button pointed at (0), or not
         bool prevBtnTrig = true, prevBtnPoke = false;
     } toy;
+    // THE FUSHIGI BALLS of the others waiting (0.3.33), by who has them: ROOM comes 15 times a second, so each is drawn
+    // on its way from the place before to the newest; its light rises and falls as your own does
+    struct OthersToy { Vec3 from, to; double at = 0, last = 0; float life = 0; };
+    std::map<uint32_t, OthersToy> othersToys;
     // spectator camera (watching a match): fly with the sticks, warp points (shared by every arena: they all have
     // the same layout), an auto camera cycling them, and cross-fades between views
     struct WarpCam {               // a director camera: head pose in arena space + how the auto camera uses it
@@ -1510,6 +1647,7 @@ struct App {
     float fadeT = 0;               // > 0 while the captured view fades out over the new one
     GLuint capTex[2] = {}, capFbo[2] = {};
     bool fadeDark = false;         // the move pending is a blink through dark (startBlink), not a cross-fade
+    float fadeFloor = 0;           // (a blink: the floor you stand on there; your own height is the headset's)
     float darkOut = 0, darkIn = 0; // the blink: darkening before the move, lightening after it
     double placedAt = 0;           // when the game first placed the player (nowSeconds): THE START HOLDS STILL
     bool startHeld = false;        // ... the headset's start-up re-centre held (only the first: startUpRecentre)
@@ -1547,6 +1685,7 @@ struct App {
     App& operator=(const App&) = delete;
     ~App() {   // (HANDS APART's thread and the body map's write into this App)
         if (shapeThread.joinable()) shapeThread.join();
+        for (CtlArt& c : ctlArt) if (c.reader.joinable()) c.reader.join();
         if (effortBodyThread.joinable()) effortBodyThread.join();
     }
 };
@@ -1809,7 +1948,7 @@ static XrPath path(App& a, const char* s) { XrPath p; xrStringToPath(a.instance,
 // while it is on (Meta: off at each session's start; it costs the headset something, so only while chosen: ON, or AUTO
 // while one controller is down)
 static void applyMixed(App& a) {
-#if defined(__ANDROID__) && defined(XR_META_simultaneous_hands_and_controllers)
+#ifdef XR_META_simultaneous_hands_and_controllers
     const bool want = a.hasMixed && (a.bareMixed == 1 || (a.bareMixed == 2 && a.mixedNeed)) && a.session != XR_NULL_HANDLE;
     if (want == a.mixedOn || !a.hasMixed || a.session == XR_NULL_HANDLE) return;
     XrResult r;
@@ -1844,6 +1983,9 @@ static void applyFastHands(App& a) {
 }
 // a hand on its controller, as the headset says (not bare, not empty)
 static bool onController(const App& a, int h) {
+#ifdef _WIN32
+    if (a.pcHand[h].bare) return false;   // (SteamVR passes a bare hand as a Touch controller: pcHands)
+#endif
     return a.handProfile[h] != XR_NULL_PATH && a.handProfile[h] != a.simplePath && a.handProfile[h] != a.handIxPath;
 }
 // HAND + CONTROLLER: AUTO (the owner, 2026-12-05, on MOJO: "if your controller dies it can't just pick up that hand"):
@@ -1862,22 +2004,28 @@ static bool onController(const App& a, int h) {
 // its switch landing as the second was picked up (the headset then calls a controller just taken a bare hand)
 constexpr double kAutoOn = 4.0, kAutoOff = 5.0;
 static void autoMixed(App& a, double now) {
+    auto on = [&](int h) {
+#ifdef _WIN32
+        if (a.pcCtlGone[h]) return false;
+#endif
+        return onController(a, h);
+    };
     if (a.bareMixed != 2 || !a.hasMixed) { a.mixedNeed = false; a.mixedSince = a.oneSince = -1; return; }
     if (a.state != XR_SESSION_STATE_FOCUSED) { a.ctlAt[0] = a.ctlAt[1] = now; a.mixedSince = a.oneSince = -1; return; }
     if (a.mixedFrom < 0) a.mixedFrom = now;
     int held = 0;
     for (int h = 0; h < 2; ++h) {
-        if (onController(a, h)) a.ctlAt[h] = now;
-        held += onController(a, h) || a.ctlKeep[h].keeping;   // (one kept on its controller holds it: keepController)
+        if (on(h)) a.ctlAt[h] = now;
+        held += on(h) || a.ctlKeep[h].keeping;   // (one kept on its controller holds it: keepController)
     }
     if (a.mixedNeed) {
         if (held > 0) { a.mixedSince = -1; return; }
         if (a.mixedSince < 0) a.mixedSince = now;
         if (now - a.mixedSince < kAutoOff) return;
     } else {
-        if (onController(a, 0) == onController(a, 1)) { a.oneSince = -1; return; }
+        if (on(0) == on(1)) { a.oneSince = -1; return; }
         if (a.oneSince < 0) a.oneSince = now;
-        const int gone = onController(a, 0) ? 1 : 0;
+        const int gone = on(0) ? 1 : 0;
         if (now - std::max({a.ctlAt[gone], a.mixedFrom, a.oneSince}) < kAutoOn) return;
     }
     a.mixedNeed = !a.mixedNeed;
@@ -1911,10 +2059,23 @@ static bool initInstance(App& a) {
     for (auto& e : exts) {
         if (!strcmp(e.extensionName, XR_EXT_LOCAL_FLOOR_EXTENSION_NAME)) { a.hasLocalFloor = true; enable.push_back(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME); }
         if (!strcmp(e.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) { a.hasRefreshRate = true; enable.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME); }
+#if defined(__ANDROID__) && defined(XR_META_performance_metrics)
+        if (!strcmp(e.extensionName, XR_META_PERFORMANCE_METRICS_EXTENSION_NAME)) { a.hasPerfMetrics = true; enable.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME); }
+#endif
         if (!strcmp(e.extensionName, XR_FB_PASSTHROUGH_EXTENSION_NAME)) { a.hasPassthrough = true; enable.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME); }
         if (!strcmp(e.extensionName, XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME)) { a.hasDepth = true; enable.push_back(XR_META_ENVIRONMENT_DEPTH_EXTENSION_NAME); }
         if (!strcmp(e.extensionName, XR_FB_RENDER_MODEL_EXTENSION_NAME)) { a.hasRenderModel = true; enable.push_back(XR_FB_RENDER_MODEL_EXTENSION_NAME); }
     }
+#ifdef _WIN32
+    if (!a.hasRenderModel) {   // (THE CONTROLLER IN YOUR HAND on SteamVR: all three, or none)
+        int got = 0;
+        for (const char* x : ctlext::kExtensions)
+            for (auto& e : exts) if (!strcmp(e.extensionName, x)) { ++got; break; }
+        a.hasSteamModels = got == 3;
+        if (a.hasSteamModels) enable.insert(enable.end(), std::begin(ctlext::kExtensions), std::end(ctlext::kExtensions));
+        LOGI("controller models: SteamVR's %s", a.hasSteamModels ? "asked for" : "not offered");
+    }
+#endif
 #ifdef XR_EXT_hand_tracking_data_source
     {   // THE LIVE HAND: hand tracking only with the controller data source (without it the joints would be the
         // cameras' view of a hand that is holding a controller, or nothing)
@@ -1962,6 +2123,30 @@ static bool initInstance(App& a) {
 #endif
     }
 #endif
+#if defined(_WIN32) && defined(XR_EXT_hand_tracking_data_source)
+    if (a.hasHandTracking) {   // BARE HANDS on a PC: a bare hand's own profile and the system's gesture, where offered
+        std::string handX;     // (the log: every hand and see-through extension this runtime offers, by name)
+        bool aimX = false;
+        for (auto& e : exts) {
+            aimX |= !strcmp(e.extensionName, XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+            a.hasHandIx |= !strcmp(e.extensionName, XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
+            if (strstr(e.extensionName, "hand") || strstr(e.extensionName, "passthrough")) { handX += ' '; handX += e.extensionName; }
+        }
+        LOGI("hand extensions:%s", handX.c_str());
+        if (aimX) { a.hasHandAim = true; enable.push_back(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME); }
+        if (a.hasHandIx) enable.push_back(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
+#ifdef XR_META_simultaneous_hands_and_controllers
+        for (auto& e : exts)   // (HAND + CONTROLLER and FAST: Meta's own PC software, over Link; not in SteamVR 2.19.7)
+            if (a.hasHandIx && !strcmp(e.extensionName, XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME)) {
+                a.hasMixed = true;
+                enable.push_back(XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME);
+            } else if (!strcmp(e.extensionName, kHandFreqExt)) {
+                a.hasFastHint = true;
+                enable.push_back(kHandFreqExt);
+            }
+#endif
+    }
+#endif
 #ifdef __ANDROID__
     {   // FOVEATION (GRAPHICS): all three, or none (on a PC the graphics card has the room; not asked for there)
         int got = 0;
@@ -1994,6 +2179,9 @@ static bool initInstance(App& a) {
     xrGetInstanceProperties(a.instance, &ip);
     LOGI("OpenXR runtime: %s %u.%u.%u (local_floor=%d refresh=%d)", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion),
          XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion), a.hasLocalFloor, a.hasRefreshRate);
+#ifdef _WIN32
+    a.steamVR = std::strstr(ip.runtimeName, "SteamVR") != nullptr;
+#endif
     XrSystemGetInfo sg{XR_TYPE_SYSTEM_GET_INFO};
     sg.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     XrResult sr = xrGetSystem(a.instance, &sg, &a.system);
@@ -2001,6 +2189,11 @@ static bool initInstance(App& a) {
     XR_CHECK(sr);
     if (a.hasRefreshRate)
         xrGetInstanceProcAddr(a.instance, "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction*)&a.xrRequestDisplayRefreshRateFB);
+    {   // (EVERYONE'S OWN CONTROLLER: the headset's name, over Link the only word on which Touch it is)
+        XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+        if (XR_SUCCEEDED(xrGetSystemProperties(a.instance, a.system, &sp))) a.ctlSystem = sp.systemName;
+        LOGI("headset: %s", a.ctlSystem.c_str());
+    }
     if (a.hasHandTracking) {   // (THE LIVE HAND: the headset says whether it can, and the three functions)
         XrSystemHandTrackingPropertiesEXT htp{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
         XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
@@ -2015,7 +2208,7 @@ static bool initInstance(App& a) {
         // code review, 2026-12-05)
         if (!a.hasHandTracking) a.hasHandAim = a.hasFastHint = false;
     }
-#if defined(__ANDROID__) && defined(XR_META_simultaneous_hands_and_controllers)
+#ifdef XR_META_simultaneous_hands_and_controllers
     if (a.hasMixed) {   // (HAND + CONTROLLER: the headset says whether it can, and its two calls)
         XrSystemSimultaneousHandsAndControllersPropertiesMETA mp{XR_TYPE_SYSTEM_SIMULTANEOUS_HANDS_AND_CONTROLLERS_PROPERTIES_META};
         XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
@@ -2062,6 +2255,10 @@ static bool initActions(App& a) {
     if (!mk(a.aimPose, XR_ACTION_TYPE_POSE_INPUT, "aim_pose", true)) return false;
     if (!mk(a.trigger, XR_ACTION_TYPE_FLOAT_INPUT, "trigger", true)) return false;
     if (!mk(a.squeeze, XR_ACTION_TYPE_FLOAT_INPUT, "squeeze", true)) return false;
+#ifdef _WIN32
+    if (!mk(a.triggerTouch, XR_ACTION_TYPE_BOOLEAN_INPUT, "trigger_touch", true)) return false;
+    if (!mk(a.thumbTouch, XR_ACTION_TYPE_BOOLEAN_INPUT, "thumb_touch", true)) return false;
+#endif
     if (!mk(a.buttonA, XR_ACTION_TYPE_BOOLEAN_INPUT, "button_a", true)) return false;   // (per hand: right A, left X)
     if (!mk(a.buttonB, XR_ACTION_TYPE_BOOLEAN_INPUT, "button_b", false)) return false;
     if (!mk(a.buttonY, XR_ACTION_TYPE_BOOLEAN_INPUT, "button_y", false)) return false;
@@ -2088,6 +2285,13 @@ static bool initActions(App& a) {
         {a.pushToTalk, path(a, "/user/hand/left/input/squeeze/value")}, {a.pushToTalk, path(a, "/user/hand/right/input/squeeze/value")},
         {a.haptic, path(a, "/user/hand/left/output/haptic")},        {a.haptic, path(a, "/user/hand/right/output/haptic")},
     };
+#ifdef _WIN32
+    b.push_back({a.triggerTouch, path(a, "/user/hand/left/input/trigger/touch")});
+    b.push_back({a.triggerTouch, path(a, "/user/hand/right/input/trigger/touch")});
+    for (const char* c : {"left/input/thumbstick", "left/input/x", "left/input/y", "left/input/thumbrest",
+                          "right/input/thumbstick", "right/input/a", "right/input/b", "right/input/thumbrest"})
+        b.push_back({a.thumbTouch, path(a, (std::string("/user/hand/") + c + "/touch").c_str())});
+#endif
     XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
     sb.interactionProfile = path(a, "/interaction_profiles/oculus/touch_controller");
     sb.suggestedBindings = b.data();
@@ -2131,7 +2335,11 @@ static bool initActions(App& a) {
     suggest("/interaction_profiles/khr/simple_controller", with({
         {a.trigger, P(L, "select/click")}, {a.trigger, P(R, "select/click")}, {a.menu, P(L, "menu/click")}, {a.buttonB, P(R, "menu/click")}}));
     a.simplePath = path(a, "/interaction_profiles/khr/simple_controller");   // (BARE HANDS: on Quest, a bare hand)
-    if (a.hasMixed) {   // (HAND + CONTROLLER: the bare hand beside a controller, its pinch the trigger)
+    bool handIx = a.hasMixed;
+#ifdef _WIN32
+    handIx |= a.hasHandIx;
+#endif
+    if (handIx) {   // (HAND + CONTROLLER: the bare hand beside a controller, its pinch the trigger; a PC's bare hand)
         suggest("/interaction_profiles/ext/hand_interaction_ext", {
             {a.gripPose, P(L, "grip/pose")}, {a.gripPose, P(R, "grip/pose")}, {a.aimPose, P(L, "aim/pose")}, {a.aimPose, P(R, "aim/pose")},
             {a.trigger, P(L, "pinch_ext/value")}, {a.trigger, P(R, "pinch_ext/value")}});
@@ -2154,6 +2362,16 @@ static std::string jobButtons(const App& a, int job, bool clicks) {   // "B / RI
     }
     return s;
 }
+// the button that opens the menu, for signs: where it isn't the menu button (a PC's Touch, controls::menuJob); on a PC's
+// other controllers "MENU BUTTON" is close enough (Index: the left B)
+static std::string menuName(const App& a, const char* other) {
+#ifdef _WIN32
+    if (a.pcHand[0].bare) return "LEFT PALM TO YOU, THUMB TO MIDDLE FINGER";   // (pchands::menuPose)
+#endif
+    const int s = controls::firstSlot(btnMap(a), controls::J_MENU, a.ctlKind);
+    if (s < 0 && a.ctlKind == controls::K_INDEX) return "LEFT B";   // (its menu button is SteamVR's; every sign says so)
+    return s < 0 ? std::string(other) : std::string("HOLD ") + controls::slotName(a.ctlKind, s);
+}
 static std::string readyName(const App& a) {   // PRESS A: READY's button (A as standard)
     const int s = controls::firstSlot(btnMap(a), controls::J_READY, a.ctlKind);
     return s < 0 ? std::string("A") : std::string(controls::slotName(a.ctlKind, s));
@@ -2171,8 +2389,9 @@ static std::string talkHint(const App& a) {   // HOLD LEFT GRIP TO TALK, HOLD TH
 }
 
 // ------------------------------------------------------------------ passthrough (XR_FB_passthrough)
-// Created paused once the session exists; updatePassthrough() starts it while PASSTHROUGH is on and pauses it
-// otherwise (the cameras cost power). Any failure turns the option off for this run (N/A on the settings page).
+// Created the first time it's wanted (0.3.33; until then as the session began: Meta's CPU and GPU levels page says a
+// Quest 3 app with passthrough enabled doesn't get CPU level 4, and THE SQUARE's matches are short of CPU);
+// updatePassthrough() starts it while PASSTHROUGH is on and pauses it otherwise (the cameras cost power). Any failure turns the option off for this run (N/A on the settings page).
 // (the modes: passthrough_look.h; PORTAL the owner's, 2026-12-14, after OUTLINE so saved numbers keep their meaning)
 static const char* kPtModeName[PT_COUNT] = {"OFF", "ARENA", "WINDOW", "OUTLINE", "PORTAL"};
 static const char* kPtModeHelp[PT_COUNT] = {"THE FULL STADIUM", "THE COURT IN YOUR ROOM: THE STADIUM IS GONE",
@@ -2183,6 +2402,111 @@ static const float kPtModeFloor[PT_COUNT] = {0.8f, 0.8f, 1.0f, 0.0f, 0.8f};   //
 template <class F> static bool xrFn(App& a, const char* name, F& f) {
     return XR_SUCCEEDED(xrGetInstanceProcAddr(a.instance, name, (PFN_xrVoidFunction*)&f)) && f;
 }
+// the room is the runtime's own to show, by the blend mode (SteamVR): nothing here to make, start or style
+static bool ptByBlend(const App& a) {
+#ifdef _WIN32
+    return a.ptBlend || a.ptKey > 0;
+#else
+    (void)a;
+    return false;
+#endif
+}
+#ifdef _WIN32
+static void findBlend(App& a) {   // (initSession)
+    PFN_xrEnumerateEnvironmentBlendModes list = nullptr;
+    XrEnvironmentBlendMode m[8] = {};
+    uint32_t n = 0;
+    if (!xrFn(a, "xrEnumerateEnvironmentBlendModes", list) ||
+        XR_FAILED(list(a.instance, a.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 8, &n, m))) n = 0;
+    bool alpha = false;
+    std::string s;
+    for (uint32_t k = 0; k < n && k < 8; ++k) {
+        alpha |= m[k] == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
+        s += m[k] == XR_ENVIRONMENT_BLEND_MODE_OPAQUE ? " opaque" : m[k] == XR_ENVIRONMENT_BLEND_MODE_ADDITIVE ? " additive"
+           : m[k] == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND ? " alpha" : " other";
+    }
+    a.ptBlend = alpha && !a.hasPassthrough;
+    a.ptKeyOffer = a.steamVR && !a.hasPassthrough && !a.ptBlend;
+    LOGI("passthrough: %s; blend modes:%s", a.hasPassthrough ? "Meta's" : a.ptBlend ? "by the blend mode" : "none here", s.c_str());
+    if (a.ptBlend) a.hasPassthrough = true;
+}
+#endif
+#ifdef _WIN32
+static std::string wholeFile(const std::filesystem::path& p) {
+    std::string s;
+    if (FILE* f = _wfopen(p.c_str(), L"rb")) {
+        char b[8192];
+        for (size_t n; s.size() < (4u << 20) && (n = fread(b, 1, sizeof b, f)) > 0;) s.append(b, n);
+        fclose(f);
+    }
+    return s;
+}
+static void myCtlNow(App& a);
+// SteamVR's own settings file, looked at every 3 s, read when it has changed: which controllers these are, and the key
+// colour the player chose for this game
+static void watchSteamVR(App& a) {
+    if (!a.steamVR || nowSeconds() < a.steamLookAt) return;
+    a.steamLookAt = nowSeconds() + 3.0;
+    static std::filesystem::path file;
+    static std::filesystem::file_time_type was;
+    static bool looked = false;
+    std::error_code ec;
+    if (!looked) {
+        looked = true;
+        if (const wchar_t* l = _wgetenv(L"LOCALAPPDATA")) {
+            const std::string dir = steaminfo::configDir(wholeFile(std::filesystem::path(l) / "openvr" / "openvrpaths.vrpath"));
+            if (!dir.empty()) file = std::filesystem::u8path(dir) / "steamvr.vrsettings";
+        }
+        if (file.empty()) LOGW("SteamVR's settings: not found");
+    }
+    if (file.empty()) return;
+    const auto at = std::filesystem::last_write_time(file, ec);
+    if (ec || at == was) return;
+    const std::string s = wholeFile(file);
+    if (s.empty() || s.find('}') == std::string::npos) return;   // (being written: next time)
+    was = at;
+    // (this copy's own section: the one from Steam by its app, any other, GitHub's, by its file's name, as SteamVR names a
+    // game it doesn't know from a store. Steam sets SteamAppId for what it starts; else whichever of the two there is)
+    static const char* const kApp = "steam.app.5980790", * const kFile = "system.generated.projectarena.exe";
+    const char* id = std::getenv("SteamAppId");
+    const bool fromSteam = id && !std::strcmp(id, "5980790");
+    const char* mine = fromSteam ? kApp : kFile, * other = fromSteam ? kFile : kApp;
+    const steaminfo::Info r = steaminfo::read(s, steaminfo::field(s, mine).empty() ? other : mine);
+    if (!r.link) a.ptKeyOffer = false;   // (only Steam Link has it: with a headset on a cable, PASSTHROUGH is N/A)
+    const int key = a.ptKeyOffer ? r.key : 0;
+    static std::string said;
+    const std::string say = "headset " + r.model + " by " + r.driver + ", key colour " + steaminfo::keyName(r.key) + (a.ptKeyOffer ? "" : " (not needed)");
+    if (say != said) LOGI("SteamVR's settings: %s", say.c_str());
+    said = say;
+    controls::g_touchNames = r.pad;
+    a.ctlSteamHeadset = r.model;
+    myCtlNow(a);
+    if (key != a.ptKey) {
+        a.ptKey = key;
+        a.hasPassthrough = key > 0;
+        if (!key) a.ptRunning = false;
+    }
+}
+// after an eye is drawn: what stands behind its picture where the runtime shows the room. The colour key: that colour
+// where nothing is drawn, less of it behind glass (SteamVR's threshold makes the in-between part see-through); the blend
+// mode: black, as much as ROOM BRIGHTNESS takes away
+static void roomBehind(App& a) {
+    const int key = a.ptBlend ? 0 : a.ptKey;
+    const float share = a.ptBlend ? 1.f - clampf(a.ptRoom, 0.f, 1.f) : 1.f;
+    if (share <= 0.f) return;
+    if (a.ptKeyMade != key) {
+        unsigned char px[4];
+        steaminfo::keyRgb(key, px);
+        if (!a.ptKeyTex) glGenTextures(1, &a.ptKeyTex);
+        glBindTexture(GL_TEXTURE_2D, a.ptKeyTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        a.ptKeyMade = key;
+    }
+    a.gfx.drawScreenTexture(a.ptKeyTex, share, true);
+}
+#endif
 static void initPassthrough(App& a) {
     if (!a.hasPassthrough) return;
     PFN_xrDestroyPassthroughFB destroy = nullptr;
@@ -2313,7 +2637,14 @@ static void updateDepth(App& a, XrTime t) {
 static void updatePassthrough(App& a) {
     // PEEK (hold Y) in any mode, OFF included: the room runs while Y is held and until the game has faded back in
     const bool peek = a.ptPeekOn && !a.spectating && (a.peekHeld || a.ptReveal > 0.f);
-    const bool want = (a.ptMode != PT_OFF || peek) && a.ptLayer != XR_NULL_HANDLE && !a.ptFailed;
+    const bool wish = a.ptMode != PT_OFF || peek;
+    if (ptByBlend(a)) {
+        if (wish != a.ptRunning) LOGI("passthrough: %s%s", wish ? "running" : "paused", a.ptMode == PT_OFF ? " (peek)" : "");
+        a.ptRunning = wish;
+        return;
+    }
+    if (wish && a.hasPassthrough && a.ptLayer == XR_NULL_HANDLE && !a.ptFailed && a.session != XR_NULL_HANDLE) initPassthrough(a);
+    const bool want = wish && a.ptLayer != XR_NULL_HANDLE && !a.ptFailed;
     if (want && a.ptRunning && a.ptStyleDirty && a.xrPassthroughLayerSetStyleFB_) {   // ROOM brightness, grey, edges
         a.ptStyleDirty = false;
         XrPassthroughBrightnessContrastSaturationFB bcs{XR_TYPE_PASSTHROUGH_BRIGHTNESS_CONTRAST_SATURATION_FB};
@@ -2391,7 +2722,9 @@ static bool initSession(App& a) {
             st.poseInReferenceSpace.orientation.w = 1;
             if (XR_FAILED(xrCreateReferenceSpace(a.session, &st, &a.stageSpace))) a.stageSpace = XR_NULL_HANDLE;
         }
-    initPassthrough(a);
+#ifdef _WIN32
+    findBlend(a);
+#endif
     LOGI("environment depth: %s", a.hasDepth ? "supported (asked for when WINDOW is chosen)" : "not on this headset");
 
     for (int h = 0; h < 2; ++h) {
@@ -2417,7 +2750,6 @@ static bool initSession(App& a) {
         if (XR_FAILED(r)) a.handTracker[h] = XR_NULL_HANDLE;
         LOGI("live hand (%s): %s (%d)", h ? "right" : "left", a.handTracker[h] != XR_NULL_HANDLE ? "tracker made" : "no tracker", (int)r);
     }
-#ifdef __ANDROID__   // (BARE HANDS: Quest only; on a PC no hand stands in for a controller)
     for (int h = 0; h < 2 && a.hasHandTracking; ++h) {   // BARE HANDS: a tracker per hand, the cameras' own view of it
         XrHandTrackingDataSourceEXT src = XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT;
         XrHandTrackingDataSourceInfoEXT dsi{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT};
@@ -2431,7 +2763,6 @@ static bool initSession(App& a) {
         if (XR_FAILED(r)) a.bareTracker[h] = XR_NULL_HANDLE;
         LOGI("bare hand (%s): %s (%d)", h ? "right" : "left", a.bareTracker[h] != XR_NULL_HANDLE ? "tracker made" : "no tracker", (int)r);
     }
-#endif
 #endif
     a.mixedOn = false;   // (HAND + CONTROLLER: off at each session's start; on again if chosen as it starts running)
     XrSessionActionSetsAttachInfo at{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
@@ -2504,6 +2835,7 @@ static std::vector<CollisionTri> loadCollision() {
 static Mat4 ueLocalToGrip(Vec3 locCm, Vec3 pyrDeg, Vec3 scale) { return avatar::ueLocalToGrip(locCm, pyrDeg, scale); }
 
 static Mat4 g_lancerLocal, g_shieldLocal, g_knuckleLocal, g_plateLocal;
+static uint8_t g_ctlShot = 0;   // --ctlown NAME: every hand holds this kind (ctl_kinds.h), for pictures
 static std::string g_ctlGlb;   // --ctlglb PREFIX: a controller's models for pictures (PREFIX_left.glb, PREFIX_right.glb)
 static float g_ctlPose[2] = {-1.f, -1.f};   // --ctlpose TRIGGER GRIP (0..1): every CONTROLLER glove's, for pictures
 
@@ -2839,6 +3171,12 @@ static void makeShield(App& a, Model& out, const ShieldShape& s, const char* nam
         tri(q0, q1, q2);
         tri(q0, q2, q3);
     }
+#ifdef PA_ASTER_QUEST_PORT
+    if (&out==&a.ctlShield)
+        asterQuest::clearance::fillMesh(a.asterQuestOptics.glass,ix.data(),ix.size(),vs.size(),[&](uint32_t i) {
+            return Vec3{vs[i].p[0],vs[i].p[1],vs[i].p[2]};
+        });
+#endif
     std::vector<Material> mats = {a.knuckle.mats[0]};
     mats[0].flags &= ~MAT_TWOSIDED;   // (a closed plate: its inside is its own)
     const std::vector<Section> secs = {Section{0, (uint32_t)ix.size(), 0}};
@@ -2855,15 +3193,38 @@ constexpr float kPlateShieldInner = 0.0425f;
 // fingers' front 7.25 cm along the CONTROLLER shield's d, so that shield drawn 1.05 cm back, 7 mm clear of them
 constexpr float kLancerShieldBack = 0.0105f;
 static const Vec3 kCtlShieldD{0.226f, -0.884f, -0.410f};
+static const ShieldShape kCtlShieldShape{kCtlShieldD, {-0.170f, 0.378f, -0.910f}, 0.083f + 0.007f, 0.000f, 0.008f, 0.046f, 0.044f, 0.075f, 0.050f};
+// how far p (the right hand's grip frame, the left's mirrored) is behind the inside of that glass, or of its curve
+// carried on past its edges; below 0: through it
+static float insideCtlShield(const Vec3& p) {
+    const ShieldShape& s = kCtlShieldShape;
+    const Vec3 d = normalize(s.d), a1 = normalize(s.a1), a2 = cross(d, a1);
+    const float du = clampf(dot(p, a1) - s.u0, -s.U, s.U), dv = clampf(dot(p, a2) - s.v0, -s.V, s.V);
+    return s.inner - (s.Ru - std::sqrt(s.Ru * s.Ru - du * du)) - (s.Rv - std::sqrt(s.Rv * s.Rv - dv * dv)) - dot(p, d);
+}
+// THE GUARD'S PLACE, every gauntlet's round a controller: as far out from the hand as GRAPPLER's own was made (asterQuest's
+// guardAt), so a finger pointing reaches it, not past it (the owner, 2026-12-27, of both builds: "the grappler is the only
+// hand I am seeing with the guard correct and the finger to reach the glass"). Drawn only: what it stops is as it was
+static const Vec3 kGuardOut{-0.015f, -0.030f, -0.015f};
 static void makeKnuckleShields(App& a) {
     if (!a.knuckle.valid() || a.knuckle.mats.empty()) return;
-    makeShield(a, a.ctlShield, {kCtlShieldD, {-0.170f, 0.378f, -0.910f}, 0.083f + 0.007f, 0.000f, 0.008f, 0.046f, 0.044f, 0.075f, 0.050f},
-               "knuckle shield");
+    makeShield(a, a.ctlShield, kCtlShieldShape, "knuckle shield");
     makeShield(a, a.plateShield, {{0, 0, -1}, {0, 1, 0}, kPlateShieldInner, -0.006f, 0.000f, 0.046f, 0.042f, 0.085f, 0.065f},
                "plate knuckle shield");
 }
 // SHIELD SIZE: the plate grown in its own width and height (shield space: x and z), as it plays
-static Mat4 shieldSizeM(const Game& g) { const float s = g.tun.shieldScale(); return Mat4::fromPose({Quat{}, {0, 0, 0}}, {s, 1.f, s}); }
+// (CLASSIC, 0.3.33: the plate as big as the original's own, whatever ours measures: g_plateSize, its width and height in
+// that space, taken from the model as it loads)
+static Vec3 g_plateSize{};
+static Mat4 shieldSizeM(const Game& g) {
+    const float s = g.tun.shieldScale();
+    float x = s, z = s;
+    if (g.tun.classicThrowNow() && g_plateSize.x > 0.05f && g_plateSize.z > 0.05f) {
+        x *= g.tun.classicShieldSeen.x / g_plateSize.x;
+        z *= g.tun.classicShieldSeen.z / g_plateSize.z;
+    }
+    return Mat4::fromPose({Quat{}, {0, 0, 0}}, {x, 1.f, z});
+}
 constexpr float kStrikeRingModel = 0.75f;   // strikezone.mdl: a disc of this radius (m), drawn scaled to the strike's own
 
 // <model>.swing: 'centre x y z', then per chain 'chain k c follow limit' and its rest points 'x y z' (head space)
@@ -3025,6 +3386,9 @@ static void loadSwish(App& a, const char* model) {
 
 static bool liveSkinReady(App& a, int h);
 static void setRoundWrist(App& a, int h);
+#if defined(PA_ASTER_QUEST_PORT)
+static void loadAsterQuestOwnCuffs(App& a);
+#endif
 static bool initContent(App& a) {
     const double loadStart = nowSeconds();   // (the log says how long loading took: compressed assets, 2026-10-18)
     if (!a.gfx.init()) return false;
@@ -3051,6 +3415,9 @@ static bool initContent(App& a) {
             fclose(f);
         }
         std::string err;
+#ifdef _WIN32
+        a.ctlSteam[h] = !glb.empty() && ctlext::asTouchPlus(glb, h);   // (one saved from SteamVR)
+#endif
         if (glb.empty() ||
             !gltfToModel(a.gfx, glb.data(), glb.size(), a.ctlModel[h], h ? "controller right" : "controller left", &err, &a.ctlRig[h]))
             LOGW("controller model %s: not loaded (%s)", path.c_str(), glb.empty() ? "no file" : err.c_str());
@@ -3062,6 +3429,10 @@ static bool initContent(App& a) {
     }
     a.gfx.loadModel("knuckleguard", a.knuckle);
     makeKnuckleShields(a);
+#ifdef PA_ASTER_QUEST_PORT
+    if (!a.asterQuestModels.load(a.gfx)) LOGW("Shieldcaster: incomplete Near/Far arts; using stock gauntlets");
+    else a.asterQuestOptics.load();
+#endif
     for (int k = 0; k < 3; ++k) { char gn[16]; snprintf(gn, sizeof gn, "gauntlet_%d", k); a.gfx.loadModel(gn, a.gauntlets[k]); }
     for (int k = 0; k < avatar::kGauntletStyles; ++k) {   // optional (the open asset set has them)
         if (!avatar::plateGauntlet(k)) continue;
@@ -3090,6 +3461,9 @@ static bool initContent(App& a) {
         if (any) liveSkinReady(a, h);
         setRoundWrist(a, h);
     }
+#if defined(PA_ASTER_QUEST_PORT)
+    loadAsterQuestOwnCuffs(a);
+#endif
     a.gfx.loadModel("grapple_beam", a.grappleBeam);
     a.gfx.loadModel("grapple_flare", a.grappleFlare);
     a.gfx.loadModel("guitar", a.guitar);
@@ -3121,9 +3495,12 @@ static bool initContent(App& a) {
             for (int k = 0; k < avatar::fieldCount(avatar::F_SUIT); ++k) {   // (a top with a skirt: its sway, .swish)
                 snprintf(n, sizeof n, "av_top_%d_%c", k, bk); part(n); loadSwish(a, n);
             }
+            snprintf(n, sizeof n, "av_bottom_jungle_%c", bk); part(n);   // (the jungle outfits' UTILITY SHORTS)
+            snprintf(n, sizeof n, "av_bottom_junglec_%c", bk); part(n);   // (their country version: build_jungle_kits.py)
             snprintf(n, sizeof n, "av_top_%de_%c", avatar::kSuitDress, bk); part(n); loadSwing(a, n);   // (its earrings)
             snprintf(n, sizeof n, "av_top_%ds_%c", avatar::kSuitTuxedo, bk); part(n);   // (the TUXEDO without its coat skirt)
-            for (int s : {avatar::kSuitQipao, avatar::kSuitPoodle, avatar::kSuitHoplite, avatar::kSuitHopliteCloak}) {   // (their country versions: build_country_kits.py, import_hoplite.py)
+            for (int s : {avatar::kSuitQipao, avatar::kSuitPoodle, avatar::kSuitHoplite, avatar::kSuitHopliteCloak,
+                          avatar::kSuitJungleField, avatar::kSuitJungleCrop}) {   // (their country versions: build_country_kits.py, build_jungle_kits.py, import_hoplite.py)
                 snprintf(n, sizeof n, "av_top_%dc_%c", s, bk); part(n); loadSwish(a, n);
             }
             for (int s : {14, 15, avatar::kSuitTuxedo})   // VECTOR and NIGHTFORGE: their own LOWER BODY 1-4; the TUXEDO: 1-6
@@ -3186,6 +3563,14 @@ static bool initContent(App& a) {
     g_shieldLocal = ueLocalToGrip({20, 0, 10}, {0, 0, 180}, {10, 10, 10});
     g_knuckleLocal = ueLocalToGrip({1.5f, 0, 0}, {0, 0, 0}, {1, 1, 1});   // KnuckleGuardTransform (10.5) + TempMesh (-9)
     g_plateLocal = ueLocalToGrip({0, 0, 0}, {0, 0, 180}, {10, 10, 10});   // Shield_01 plate centred, normal = grip Y
+    {
+        const Vec3 d = a.shield.bmax - a.shield.bmin;
+        const float* m = g_plateLocal.m;
+        g_plateSize = {std::fabs(m[0]) * d.x + std::fabs(m[4]) * d.y + std::fabs(m[8]) * d.z,
+                       std::fabs(m[1]) * d.x + std::fabs(m[5]) * d.y + std::fabs(m[9]) * d.z,
+                       std::fabs(m[2]) * d.x + std::fabs(m[6]) * d.y + std::fabs(m[10]) * d.z};
+        LOGI("shield plate: %.3f x %.3f m, %.3f deep", g_plateSize.x, g_plateSize.z, g_plateSize.y);
+    }
     if (!a.shapesStarted) {   // HANDS APART: the gauntlets' shapes, from their models read again (the
         // renderer keeps no copy), built on a thread (about a quarter of the loading on a PC); the hands are drawn as
         // tracked until they're ready
@@ -3252,10 +3637,11 @@ static void newBot(App& a, bool told);
 static void closeBuilder(App& a);
 static void updateBuilder(App& a, PlayerInput& in);
 static void drawToyBallAt(App& a, int pass, const Mat4& pre, bool mirrored);   // (THE FUSHIGI BALL)
+static void drawOthersToy(App& a, const RoomInfo::Member& m, int pass);        // (... another waiting player's, 0.3.33)
 
 // ------------------------------------------------------------------ bug reports
 static const char* kBugCats[6] = {"GAMEPLAY", "MULTIPLAYER", "AVATAR / OUTFIT", "MENUS / TEXT", "GRAPHICS", "OTHER"};
-static const char* kAppVersion = "0.3.32";   // (0.3.20: the Meta competition build)
+static const char* kAppVersion = "0.3.33";   // (0.3.20: the Meta competition build)
 // A scrolling texture's offset, kept in [0, 1) (the textures repeat, so it looks the same). The headset's fragment
 // shader works at medium precision (16-bit floats): an offset that grows with the time played lost its fractions after
 // some minutes, and the ball's and fireballs' plasma broke into big square blocks (a tester's report, 2026-11-02).
@@ -3411,6 +3797,8 @@ enum { PROF_NONE, PROF_REFLECT, PROF_ACCENTS, PROF_FLOOR, PROF_ENV, PROF_ARENA, 
                                     //  with the stadium's reflection worked out, not looked up; only those, three times)
        PROF_AVLIGHT,                // (AVATAR LIGHT: the players drawn with its program, 0.3.28's lighting, no blinking)
        PROF_CODERAIN,               // (CODE RAIN: the avatars' dissolve and falling glyphs left out; in the standard run, last)
+       PROF_BLOOM, PROF_BLOOMLOAD,  // (a file saying "bloom": without BLOOM, and with its targets read back in as to 0.3.32,
+                                    //  with the floor reflections; only those, three times)
        PROF_COUNT };
 static const char* const kProfName[PROF_COUNT] = {"", "floor reflections", "team accents", "floor", "stadium", "arena glass",
                                                    "glow layers", "crowd", "jumbotron", "players", "balls", "effects",
@@ -3423,11 +3811,21 @@ static const char* const kProfName[PROF_COUNT] = {"", "floor reflections", "team
                                                    "foveation off",
                                                    "lean: the full shader", "lean: one lean program",
                                                    "lean: the program for no gloss", "lean: the reflection looked up",
-                                                   "players in 0.3.28's lighting", "code rain"};
+                                                   "players in 0.3.28's lighting", "code rain", "bloom", "bloom as to 0.3.32 (its targets read back in)"};
 // (2026-12-12: the program for no gloss and the look-up answered on MOJO; now the full shader and 383's one program, the
 // PICO 4's two known points, and AVATAR LIGHT, three times)
 static const int kProfLeanOrder[] = {PROF_LEANFULL, PROF_LEANONE, PROF_AVLIGHT, PROF_LEANFULL, PROF_LEANONE, PROF_AVLIGHT,
                                      PROF_LEANFULL, PROF_LEANONE, PROF_AVLIGHT};
+static const int kProfBloomOrder[] = {PROF_BLOOM, PROF_BLOOMLOAD, PROF_REFLECT, PROF_BLOOM, PROF_BLOOMLOAD, PROF_REFLECT,
+                                      PROF_BLOOM, PROF_BLOOMLOAD, PROF_REFLECT};
+// (a file saying "match", 2026-12-26: each part of a match, there and back, timed by the graphics chip's own time a frame:
+// at a steady 90 the frame rate says nothing. It waits for a match in play, and starts a step again after a round's end)
+static const int kProfMatchParts[] = {PROF_REFLECT, PROF_FLOOR, PROF_ENV, PROF_ARENA, PROF_GLOWS, PROF_CROWD, PROF_JUMBO, PROF_PLAYERS,
+                                      PROF_BALLS, PROF_FX, PROF_ACCENTS, PROF_BLOOM};
+static const int kProfMatchN = (int)(sizeof kProfMatchParts / sizeof kProfMatchParts[0]);
+struct ProfTimes { double gpu = 0, use = 0, cpu = 0; int nGpu = 0, nUse = 0, nCpu = 0; };
+static ProfTimes g_prof;   // (the step's own, from its second second; gpuTimes and the perf line's work fill it)
+static bool g_profCount = false;
 // (in front of where you look now, a little low: it stays there, so it is read without chasing your head)
 static void profNoteHere(App& a, const char* s) {
     a.profNote = s;
@@ -3462,11 +3860,13 @@ static void gpuProfile(App& a, double t) {
     const char* const* kName = kProfName;
     static double checkAt = 0, stepAt = 0, doneAt = 0;
     static int step = -1, frames = 0;
-    static bool builderOnly = false, leanRun = false, leanWas = false, gtest = false;   // (gtest: PICO's GRAPHICS TEST)
+    static bool builderOnly = false, leanRun = false, leanWas = false, gtest = false, bloomRun = false, matchRun = false;   // (gtest: PICO's GRAPHICS TEST)
     auto partAt = [&](int idx) -> int {   // the part measured at place `idx` of the run (PROF_COUNT: past the last)
 #ifdef PA_PICO
         if (gtest) return idx < kTestParts ? kTestOrder[idx] : (int)PROF_COUNT;
 #endif
+        if (matchRun) return idx < kProfMatchN ? kProfMatchParts[idx] : idx < 2 * kProfMatchN ? kProfMatchParts[2 * kProfMatchN - 1 - idx] : (int)PROF_COUNT;
+        if (bloomRun) return idx < (int)(sizeof kProfBloomOrder / sizeof kProfBloomOrder[0]) ? kProfBloomOrder[idx] : (int)PROF_COUNT;
         const int nParts = leanRun ? (int)(sizeof kProfLeanOrder / sizeof kProfLeanOrder[0]) : PROF_PLAYERSFAR;   // (not "lean": as before, then CODE RAIN)
         return idx >= nParts ? (int)PROF_COUNT : leanRun ? kProfLeanOrder[idx] : idx == PROF_PLAYERSFAR - 1 ? (int)PROF_CODERAIN : idx + 1;
     };
@@ -3497,9 +3897,12 @@ static void gpuProfile(App& a, double t) {
     }
 #endif
     if (doneAt > 0 && t - doneAt > 12.0) { a.profNote.clear(); doneAt = 0; }   // (DONE shown 12 s)
+    static double savedGpu[kProfMatchN], savedCpu[kProfMatchN], allGpu = 0, allCpu = 0;
+    static ProfTimes before;
+    g_profCount = false;
     if (step < 0) {
         bool picoRun = false;
-        leanRun = false;
+        leanRun = bloomRun = matchRun = false;
 #ifdef PA_PICO
         if (a.picoProfWant) {
             if (a.menuOpen || a.settingsOpen || a.builderOpen) return;   // (measured with the menus closed)
@@ -3522,6 +3925,14 @@ static void gpuProfile(App& a, double t) {
             fclose(fp);
             builderOnly = got >= 7 && std::strncmp(want, "builder", 7) == 0;
             leanRun = got >= 4 && std::strncmp(want, "lean", 4) == 0;
+            bloomRun = got >= 5 && std::strncmp(want, "bloom", 5) == 0;
+            // (kept until a match is in play, no menu up: at the title it would time the lobby)
+            matchRun = got >= 5 && std::strncmp(want, "match", 5) == 0;
+            if ((bloomRun || matchRun) && (a.lobby || a.game.match != MatchState::InProgress || a.menuOpen || a.settingsOpen || a.rulesOpen || a.builderOpen)) {
+                bloomRun = matchRun = false;
+                return;
+            }
+            if (bloomRun || matchRun) a.gfxGuard = 0;   // (nothing stepped down already by the guard; it waits while this runs)
             if (builderOnly && !a.builderOpen) return;   // (kept until the builder opens)
             // (the builder's kept until its profile is done: opened a moment at the title and closed again, it had been
             // used up before the builder was opened in the match, 2026-12-02)
@@ -3548,6 +3959,10 @@ static void gpuProfile(App& a, double t) {
         frames = 0;
         doneAt = 0;
         a.profiling = true;
+        g_prof = before = ProfTimes();
+        for (double& v : savedGpu) v = 0;
+        for (double& v : savedCpu) v = 0;
+        allGpu = allCpu = 0;
         profNoteHere(a, gtest ? "GRAPHICS TEST: KEEP PLAYING" : "GPU PROFILE: HOLD STILL");
         a.audio.play("oa_RoundStart", 0.7f);
         if (leanRun || gtest) {   // (all drawn: the lean programs, one for each kind of surface; the player's own setting back after)
@@ -3555,7 +3970,7 @@ static void gpuProfile(App& a, double t) {
             a.gfx.setLeanEnvironment(true);
             a.gfx.setLeanSplit(true);
         }
-        LOGI("gpuprof: start%s, all drawn", builderOnly ? " (the avatar builder open)" : gtest ? " (GRAPHICS TEST)" : leanRun ? " (lean)" : "");
+        LOGI("gpuprof: start%s, all drawn", builderOnly ? " (the avatar builder open)" : gtest ? " (GRAPHICS TEST)" : leanRun ? " (lean)" : matchRun ? " (match)" : bloomRun ? " (bloom)" : "");
     }
     if (builderOnly && !a.builderOpen) {
         a.profSkip = 0;
@@ -3566,8 +3981,13 @@ static void gpuProfile(App& a, double t) {
         LOGI("gpuprof: stopped (the avatar builder closed; again from the start when it opens)");
         return;
     }
-    // (each part: everything drawn, then without it; the GRAPHICS TEST 3 s and 5 s, else 4 s and 6 s)
-    const double allFor = gtest ? 3.0 : 4.0, withoutFor = gtest ? 5.0 : 6.0;
+    // (each part: everything drawn, then without it; the GRAPHICS TEST 3 s and 5 s, a match's 2.5 s each, else 4 s and 6 s)
+    const double allFor = matchRun ? 2.5 : gtest ? 3.0 : 4.0, withoutFor = matchRun ? 2.5 : gtest ? 5.0 : 6.0;
+    if (matchRun && (a.game.match != MatchState::InProgress || a.menuOpen)) {   // (between rounds: this step again after)
+        stepAt = t; frames = 0; g_prof = ProfTimes(); a.profSkip = 0;
+        profNoteHere(a, a.menuOpen ? "GPU PROFILE: CLOSE THE MENU" : "GPU PROFILE: GOES ON WITH THE NEXT ROUND");
+        return;
+    }
     {   // the seconds left, and (GRAPHICS TEST) which part of how many
         int after = 0, done = 0, total = 0;
         for (int idx = 0; partAt(idx) < PROF_COUNT; ++idx) {
@@ -3583,11 +4003,22 @@ static void gpuProfile(App& a, double t) {
             std::snprintf(buf, sizeof buf, "GPU PROFILE: HOLD STILL - %d S LEFT", std::max(1, (int)std::ceil(left)));
         a.profNote = buf;
     }
+    if (matchRun && t - stepAt < 0.1) { a.profNoteAt = {a.viewHead.q, a.viewHead.p + a.viewHead.q.rotate({0, -0.45f, -1.4f})}; }
+    g_profCount = t - stepAt >= 1.0;
     if (t - stepAt >= 1.0) ++frames;   // (the step's own frames, from its second second: the part's change settled)
     const bool without = (step & 1) != 0;   // (even steps: everything; odd: part partAt(step / 2) left out)
     if (t - stepAt >= (without ? withoutFor : allFor)) {
         const float fps = (float)(frames / std::max(0.5, t - stepAt - 1.0));
-        LOGI("gpuprof:   %.1f fps", fps);
+        const double gMs = g_prof.gpu / std::max(1, g_prof.nGpu), cMs = 1000.0 * g_prof.cpu / std::max(1, g_prof.nCpu);
+        LOGI("gpuprof:   %.1f fps, the graphics chip %.2f ms, %.0f%% used, CPU %.2f ms", fps, gMs, g_prof.use / std::max(1, g_prof.nUse), cMs);
+        if (matchRun) {
+            const int at = step / 2, k = at < kProfMatchN ? at : 2 * kProfMatchN - 1 - at;
+            const double bG = before.gpu / std::max(1, before.nGpu), bC = 1000.0 * before.cpu / std::max(1, before.nCpu);
+            if (without) { savedGpu[k] += 0.5 * (bG - gMs); savedCpu[k] += 0.5 * (bC - cMs); }
+            else { allGpu += gMs / (2 * kProfMatchN); allCpu += cMs / (2 * kProfMatchN); before = g_prof; }
+        }
+        g_prof = ProfTimes();
+        g_profCount = false;
 #ifdef PA_PICO
         if (step / 2 < kRunMax) (without ? fpsWithout : fpsAll)[step / 2] = fps;
 #endif
@@ -3608,6 +4039,11 @@ static void gpuProfile(App& a, double t) {
                 }
             a.audio.play("oa_MatchEndWin", 0.8f);
             LOGI("gpuprof: done");
+            if (matchRun) {   // (each part's own, both times together)
+                LOGI("gpuprof match: all drawn, the graphics chip %.2f ms, CPU %.2f ms, %dx%d; without each part, less by:", allGpu, allCpu, a.swaps[0].w, a.swaps[0].h);
+                for (int k = 0; k < kProfMatchN; ++k)
+                    LOGI("gpuprof match:   %-18s chip %5.2f ms, CPU %5.2f ms", kName[kProfMatchParts[k]], savedGpu[k], savedCpu[k]);
+            }
 #ifdef PA_PICO
             {   // the numbers in one line, in the run's order: each part, the frames a second with everything drawn > without it
                 char head[160];
@@ -4175,6 +4611,7 @@ static void haptic(App& a, int hand, float amp, float seconds, bool hum = false)
     xrApplyHapticFeedback(a.session, &hi, (XrHapticBaseHeader*)&v);
 }
 
+
 static bool getBool(App& a, XrAction act, XrPath sub = XR_NULL_PATH) {
     XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
     gi.action = act; gi.subactionPath = sub;
@@ -4230,8 +4667,9 @@ static bool trainSide(const App& a) {
            (a.trainer.phase == Phase::Card || a.trainer.phase == Phase::Done);
 }
 
-// holding area outside the tank (waiting players): four spots along the -Z side, facing the glass
-static Vec3 holdingSpot(int spot) { return {-4.5f + 3.0f * (spot & 3), 0, -4.2f}; }
+// holding area outside the tank (waiting players): four spots along the -Z side, facing the glass (4-7: between them, when
+// more than four wait: a full room after its match)
+static Vec3 holdingSpot(int spot) { return {-4.5f + 3.0f * (spot & 3) + (spot & 4 ? 1.5f : 0.f), 0, -4.2f}; }
 static Quat yawToward(const Vec3& f) { return Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z)); }   // -Z along f
 static bool cornersRoom(const App& a) { return a.game.arenaKind == ARENA_FOURCORNERS || a.game.arenaKind == ARENA_CORNERS; }
 // FIREBALL BLITZ: its waiting spots in a row outside the glass behind the wall between places 0 and 2 (its floor is level
@@ -4319,6 +4757,20 @@ static PlayerInput waitSent(const App& a, const PlayerInput& in) {
     move(out.head);
     for (int h = 0; h < 2; ++h) { move(out.hand[h].grip); out.hand[h].angVel = turn.rotate(out.hand[h].angVel); }
     return out;
+}
+
+// THE FUSHIGI BALL as the room sees it (0.3.33): out while you wait, moved with you to your spot as waitSent moves you
+static void sendToy(App& a, const PlayerInput& mine) {
+    RoomInfo::Toy t;
+    if (a.toy.on && a.toy.place == 2 && a.net.localWaiting() && mine.headTracked) {
+        const PlayerInput sent = waitSent(a, mine);
+        const Quat turn = sent.head.q * mine.head.q.conj();
+        t.on = true;
+        t.held = (int8_t)a.toy.held;
+        t.pos = sent.head.p + turn.rotate(a.toy.pos - mine.head.p);
+        t.q = turn * a.toy.q;
+    }
+    a.net.setToy(t);
 }
 
 // each player's colour: two players their end's (a country's with NATIONS); FOUR CORNERS free-for-all four colours,
@@ -4473,14 +4925,22 @@ static void startWarp(App& a, const Pose& target) {
 // moved, it lightens. Not the cross-fade above: its old picture is held on the screen, so for half a second the room
 // turned with your head (a player in the dugout, 2026-11-14: "the room moved with his head")
 static const float kBlinkOut = 0.12f, kBlinkIn = 0.30f;
-static void startBlink(App& a, const Pose& target) {
+static void startBlink(App& a, const Pose& target, float floorY) {
     a.fadeTarget = target;
+    a.fadeFloor = floorY;
     a.fadeDark = true;
     a.fadeCapture = false;
     a.fadePending = false;
     a.fadeT = 0;
     a.darkOut = kBlinkOut;
     a.darkIn = 0;
+}
+// the move itself. A blink puts the floor where it is there, whatever the target's height: until 0.3.33 the head's height
+// in the arena was added to the new place's, so each CHANGE VIEW stood you a platform higher (the owner, 2026-12-26: ten
+// presses, over the stands)
+static void placeFade(App& a, const Pose& headTrack) {
+    placeHead(a, headTrack, a.fadeTarget);
+    if (a.fadeDark) a.trackToWorld.p.y = a.fadeFloor + a.floorFix;
 }
 
 static const float kHoldSecs[4] = {2, 4, 8, 15};
@@ -4601,9 +5061,12 @@ static void spectatorCamera(App& a, const Pose& headTrack, const PlayerInput& in
         a.turnLatch = false;
     }
     const controls::Map bm = btnMap(a);   // (BUTTONS: a button that talks doesn't work the camera; AUTO is on the board too)
-    const bool X = getBool(a, a.buttonX) && bm.job[controls::S_X] != controls::J_TALK;
-    const bool A = getBool(a, a.buttonA, a.handPath[1]) && !X && bm.job[controls::S_A] != controls::J_TALK;
-    const bool Y = getBool(a, a.buttonY) && bm.job[controls::S_Y] != controls::J_TALK;
+    const auto cam = [&](int s, bool down) {   // (one that opens the menu held, on a PC: a short press, as it is let go)
+        return bm.job[s] == controls::J_MENU ? a.menuTap : down && bm.job[s] != controls::J_TALK;
+    };
+    const bool X = cam(controls::S_X, getBool(a, a.buttonX));
+    const bool A = cam(controls::S_A, getBool(a, a.buttonA, a.handPath[1])) && !X;
+    const bool Y = cam(controls::S_Y, getBool(a, a.buttonY));
     if (A && !a.prevA2 && !X && !a.dirOpen) {
         addCamHere(a, in);
         haptic(a, 1, 0.4f, 0.04f);
@@ -4633,8 +5096,69 @@ static void recenter(App& a, const Pose& headTrack, int local) {
     a.trackToWorld.p = pos - toX.rotate(headXZ);
     a.trackToWorld.p.y += a.floorFix;   // (the floor guard, if the headset has lost its floor)
     a.recentered = true;
+    if (a.fadeDark && (a.darkOut > 0 || a.fadePending)) {   // (a blink still on its way was aimed at where you were to be before)
+        a.darkOut = 0;
+        a.fadePending = a.fadeDark = false;
+        a.darkIn = kBlinkIn;
+    }
     if (a.placedAt == 0) a.placedAt = nowSeconds();
     LOGI("recentered: yaw %.1f deg", rad2deg(yaw));
+}
+
+// FIREBALL BLITZ's moves, each a blink: knocked out, to the dugout (and between its views); the next match, back to your
+// place; the room closed in, to your new place, where you stood in yours. Never the last from anywhere but your place: until
+// 0.3.33 a match that began after a knockout in a smaller ring did both at once, and the second, measured from the view
+// you were watching from, left you beside the court (the owner on Steam, 2026-12-26)
+static void blitzPlace(App& a, int L) {
+    const Game& g = a.game;
+    bool moving = a.fadeDark && (a.darkOut > 0 || a.fadePending);   // (a blink under way: you aren't in your place yet)
+    const bool out = g.octagon() && !a.spectating && !a.viewing && !a.net.localWaiting() && !g.alive(L) &&
+                     ((g.startMask >> L) & 1) && g.match != MatchState::WaitingForPlayers;
+    auto toPlace = [&] {
+        Vec3 pos, fwd;
+        viewTarget(a, L, pos, fwd);
+        startBlink(a, {yawToward(fwd), pos}, pos.y);
+    };
+    if (out != a.wasOut || (out && a.outView != a.outViewWas)) {   // (THE DUGOUT'S VIEWS: a view chosen, there too)
+        a.wasOut = out;
+        a.outViewWas = a.outView;
+        toPlace();
+        moving = true;
+    }
+    if (!g.octagon()) { a.ringSeen = 0; return; }
+    if (g.ringMask != a.ringSeen) {
+        const Vec3 o = a.ringStartSeen[L], n = g.tun.start[L];
+        if (a.ringSeen && !a.spectating && !a.viewing && !a.net.localWaiting() && ((g.ringMask >> L) & 1) && length(n - o) > 0.05f) {
+            auto yaw = [](const Vec3& v) { return std::atan2(v.x, v.z); };
+            const Quat turn = Quat::axisAngle({0, 1, 0}, yaw(Vec3{-n.x, 0, -n.z}) - yaw(Vec3{-o.x, 0, -o.z}));
+            const Pose h = a.viewHead;
+            if (moving) toPlace();
+            else startBlink(a, {turn * h.q, n + turn.rotate(h.p - o)}, n.y);
+        }
+        a.ringSeen = g.ringMask;
+    }
+    for (int p = 0; p < kMaxPlayers; ++p) a.ringStartSeen[p] = g.tun.start[p];
+}
+
+// PLACE CHECK (0.3.33; the owner, 2026-12-26: "other players may not know to recenter themselves"): a second after each
+// new part of a match (or a move to another place) begins, a player far from their own place, or at another floor's
+// height, is put there, and the log says so. Once each time, and only from 4 m: nobody who has walked about their room
+// is moved, and nobody in the middle of a round
+static bool farFromPlace(const App& a, const Pose& headTrack, int local) {
+    Vec3 pos, fwd;
+    viewTarget(a, local, pos, fwd);
+    const Vec3 h = a.trackToWorld.transform(headTrack.p);
+    const float dx = h.x - pos.x, dz = h.z - pos.z;
+    return dx * dx + dz * dz > 16.f || std::fabs(a.trackToWorld.p.y - a.floorFix - pos.y) > 0.75f;
+}
+static bool placeCheck(App& a, const Pose& headTrack, int local, double now) {
+    const uint32_t key = a.viewKey * 8u + (uint32_t)a.game.match;
+    if (key != a.placeKey) { a.placeKey = key; a.placeSince = now; a.placeDone = false; }
+    if (a.placeDone || now - a.placeSince < 1.0) return false;
+    if (a.darkOut > 0 || a.fadePending || a.fadeCapture || !a.recentered) return false;   // (a move under way: after it)
+    a.placeDone = true;
+    if (a.spectating || a.trainer.active() || !farFromPlace(a, headTrack, local)) return false;
+    return true;
 }
 
 static int g_lastLocal = 0;
@@ -4732,6 +5256,117 @@ static void applySpaceChanges(App& a, XrTime t) {
 // Grab, hold, let go: handTracked and handLost, the competition build's (the owner's tests, 2026-11-15). The host plays
 // the hands rules for a player on bare hands (stepFrame: Tunables::recatchDelay, handsReach)
 static Pose refJoint(int side, int j);
+static void handJoints(const App& a, int h, bool live, float trigger, float squeeze, bool grapple, Pose J[], float open);
+// the headset's controller model in hand h, one the hand is known to fit (the Touch Plus, as the CONTROLLER's posed hand):
+// drawn in the round gauntlets' hand
+static bool controllerFits(const App& a, int h) { return a.ctlModel[h & 1].valid() && a.ctlPosedHand.valid(); }
+// the kind of the headset's own model where the hand fits it (controllerFits): the Touch Plus. (The PICO build: its own)
+static uint8_t headsetCtlKind(const App&) { return ctlkind::QUEST3; }
+// EVERYONE'S OWN CONTROLLER: the kind in your own hands, worked out again whenever something it is told by changes
+static void myCtlNow(App& a) {
+    std::string names = a.ctlSystem + " " + a.ctlSteamHeadset;
+#ifdef __ANDROID__
+    char model[92] = "";
+    __system_property_get("ro.product.model", model);
+    names = std::string(model) + " " + names;
+#endif
+    uint8_t k = ctlkind::detect(names, a.ctlProfile);
+    if (controllerFits(a, 0) || controllerFits(a, 1)) k = headsetCtlKind(a);   // (the runtime's own model says)
+    // (developer mode, a file ctl_none in the game's folder: as another headset; its word: which kind's, else none known)
+    if (a.devMode && dataDir(a) && fileExists(std::string(dataDir(a)) + "/ctl_none")) {
+        char w[32] = "";
+        if (FILE* f = fopen((std::string(dataDir(a)) + "/ctl_none").c_str(), "rb")) { if (fscanf(f, "%31s", w) != 1) w[0] = 0; fclose(f); }
+        k = ctlkind::byName(w) ? ctlkind::byName(w) : (uint8_t)ctlkind::OTHER;
+    }
+    if (k == a.myCtl) return;
+    a.myCtl = k;
+    LOGI("your controller: %s", k == ctlkind::OTHER ? "one we have no model of" : ctlkind::kKinds[k].name);
+}
+static void ctlArtAsk(App& a, int k) {
+    App::CtlArt& c = a.ctlArt[k];
+    if (c.state.load(std::memory_order_acquire) != 0) return;
+    c.state = 1;
+    c.reader = std::thread([&c, k]() {
+        bool ok = true;
+        for (int h = 0; h < 2 && ok; ++h) {
+            std::vector<uint8_t> glb;
+            ok = assetRead(std::string("controllers/") + ctlkind::kKinds[k].name + (h ? "_right.glb" : "_left.glb"), glb) &&
+                 gltfPrepare(glb.data(), glb.size(), c.made[h], ctlkind::kKinds[k].name);
+                if (ok && assetRead(std::string("controllers/") + ctlkind::kKinds[k].name + (h ? "_right.lod" : "_left.lod"), glb))
+                    gltfReadFar(c.made[h], glb.data(), glb.size());   // (FAR AWAY)
+        }
+        c.state.store(ok ? 2 : 4, std::memory_order_release);
+    });   // (joined by ~App)
+}
+// --ctldump DIR: every controller's model as the game reads it, a .mdl without materials, for tools/ctl_lods.py
+static int ctlDump(const char* dir) {
+    int bad = 0;
+    for (int k = 1; k < ctlkind::kCount; ++k)
+        for (int h = 0; h < 2; ++h) {
+            const std::string name = std::string(ctlkind::kKinds[k].name) + (h ? "_right" : "_left");
+            std::vector<uint8_t> glb;
+            GltfPrepared p;
+            FILE* f = nullptr;
+            if (!assetRead("controllers/" + name + ".glb", glb) || !gltfPrepare(glb.data(), glb.size(), p, name.c_str()) || p.skinned ||
+                !(f = std::fopen((std::string(dir) + "/" + name + ".mdl").c_str(), "wb"))) { ++bad; continue; }
+            const uint32_t hdr[5] = {2, p.vertexCount, (uint32_t)p.indices.size(), (uint32_t)p.sections.size(), 0};
+            std::fwrite("SMDL", 1, 4, f);
+            std::fwrite(hdr, 4, 5, f);
+            std::fwrite(p.vertices.data(), 1, p.vertices.size(), f);
+            std::fwrite(p.indices.data(), 4, p.indices.size(), f);
+            std::fwrite(p.sections.data(), sizeof(Section), p.sections.size(), f);
+            std::fclose(f);
+        }
+    return bad ? 1 : 0;
+}
+// once a frame, outside the drawing: one step of one kind that has been read, uploaded
+static void ctlArtTick(App& a) {
+    for (int k = 1; k < ctlkind::kCount; ++k) {
+        App::CtlArt& c = a.ctlArt[k];
+        const int st = c.state.load(std::memory_order_acquire);
+        if (st == 4 && c.reader.joinable()) { c.reader.join(); LOGW("controller %s: no model", ctlkind::kKinds[k].name); }
+        if (st != 2) continue;
+        const int h = c.model[0].valid() ? 1 : 0;
+        const double t0 = nowSeconds();
+        const int up = gltfUploadStep(a.gfx, c.made[h], c.model[h], ctlkind::kKinds[k].name);
+        LOGI("controller %s: a step of the %s hand's in %.1f ms", ctlkind::kKinds[k].name, h ? "right" : "left", 1000 * (nowSeconds() - t0));
+        if (up == 0) return;
+        c.made[h] = GltfPrepared{};
+        if (up < 0) c.state = 4;
+        else if (h) c.state = 3;
+        return;
+    }
+}
+// what a hand holds as it is drawn: bare, or the kind of controller (ctl_kinds.h). From a HandInput, or from whether it
+// is bare alone (its controller not known: the viewer's own kind)
+struct InHand {
+    bool bare = false;
+    uint8_t ctl = 0;
+    InHand(bool b = false) : bare(b) {}
+    InHand(const HandInput& h) : bare(h.bare), ctl(h.ctl) {}
+    operator bool() const { return bare; }
+};
+// ...and the controller drawn in it: your own as the headset gives it where the hand fits that (the Touch Plus, its
+// buttons moving), anyone's of that kind too; else the game's own model of the kind. m null: none (a bare hand, a
+// controller we have no model of, or one still being read)
+struct CtlShown { const Model* m = nullptr; const GltfRig* rig = nullptr; int kind = 0; };
+static CtlShown ctlShown(App& a, int h, const InHand& in, bool own) {
+    if (in.bare) return {};
+    h &= 1;
+    int k = g_ctlShot ? g_ctlShot : own ? a.myCtl : in.ctl;
+    if (!k && !own) k = a.myCtl && a.myCtl != ctlkind::OTHER ? a.myCtl : (uint8_t)ctlkind::QUEST3;
+    if (controllerFits(a, h) && !g_ctlShot && (own || k == headsetCtlKind(a))) return {&a.ctlModel[h], &a.ctlRig[h], 0};
+    if (k <= 0 || k >= ctlkind::kCount) return {};
+    ctlArtAsk(a, k);
+    App::CtlArt& c = a.ctlArt[k];
+    if (c.state.load(std::memory_order_acquire) != 3) return {nullptr, nullptr, k};
+    return {&c.model[h], nullptr, k};
+}
+static void fingersInsideGuard(const App& a, int h, Pose J[]);
+static void poseIndex(int h, float curl, Pose J[]);
+#ifdef _WIN32
+static void ownHandOnPc(App& a, int h, XrTime t);
+#endif
 static constexpr float kGrabTips = 0.80f, kOpenTips = 0.90f;   // (closed on the ball at 0.80, open again past 0.90)
 // RELEASE: SWING (handTracked): a fast forward swing lets go once its forward speed falls under kSwingSlows of its
 // fastest (FINGERS: the hand's speed under 0.45 of it), or once the fingers open past kSwingOpenTips and kSwingOpenRise
@@ -5127,6 +5762,41 @@ static bool keepController(App& a, int h, HandInput& hi, double now) {
     return true;
 }
 
+#ifdef _WIN32
+// BARE HANDS ON A PC: each hand bare or on its controller, by where the runtime takes its joints from; before the buttons
+// are read (a bare hand passed as a Touch controller has a Y and a grip of its own: its little finger's pinch, its fist)
+static void pcHands(App& a, XrTime t) {
+#ifdef XR_EXT_hand_tracking_data_source
+    for (int h = 0; h < 2; ++h) {
+        auto from = [&](XrHandTrackerEXT tracker, XrHandTrackingDataSourceEXT want) {
+            if (tracker == XR_NULL_HANDLE) return false;
+            XrHandJointLocationEXT jl[livehand::kJoints];
+            XrHandTrackingDataSourceStateEXT st{XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT};
+            XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+            locs.next = &st;
+            locs.jointCount = livehand::kJoints;
+            locs.jointLocations = jl;
+            XrHandJointsLocateInfoEXT li{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+            li.baseSpace = a.appSpace;
+            li.time = t;
+            return XR_SUCCEEDED(a.xrLocateHandJointsEXT_(tracker, &li, &locs)) && locs.isActive && st.isActive && st.dataSource == want;
+        };
+        // (Meta's software names a bare hand's own profile, HAND + CONTROLLER's too; SteamVR never does)
+        const bool named = !a.steamVR && a.handIxPath != XR_NULL_PATH && a.handProfile[h] == a.handIxPath;
+        const bool held = !named && from(a.handTracker[h], XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT);
+        const bool cams = named || from(a.bareTracker[h], XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT);
+        // (over Link one controller put down stays named beside a held one, 2026-12-27: gone for HAND + CONTROLLER's AUTO)
+        a.pcCtlGone[h] = !a.steamVR && !held && !cams;
+        if (!a.pcHand[h].step(held, cams, nowSeconds())) continue;
+        a.inputSwitchAt = nowSeconds();   // (steadyControllers)
+        if (a.pcHandLogs++ < 40) LOGI("hands: the %s hand is %s", h ? "right" : "left", a.pcHand[h].bare ? "bare" : "on its controller");
+    }
+#else
+    (void)a; (void)t;
+#endif
+}
+#endif
+
 static void readBareHands(App& a, XrTime t, PlayerInput& in) {
     const double now = nowSeconds();
     autoMixed(a, now);   // (HAND + CONTROLLER: AUTO)
@@ -5149,8 +5819,13 @@ static void readBareHands(App& a, XrTime t, PlayerInput& in) {
     TalkPose talkNow;
     for (int h = 0; h < 2; ++h) {
         App::HandTrack& s = a.ht[h];
-        const bool offered = a.bareTracker[h] != XR_NULL_HANDLE && a.handProfile[h] != XR_NULL_PATH &&
-                             (a.handProfile[h] == a.simplePath || a.handProfile[h] == a.handIxPath) &&
+#ifdef _WIN32
+        const bool bareHere = a.pcHand[h].bare;   // (pcHands: never by the profile, any controller may come as a simple one)
+#else
+        const bool bareHere = a.handProfile[h] != XR_NULL_PATH &&
+                              (a.handProfile[h] == a.simplePath || a.handProfile[h] == a.handIxPath);
+#endif
+        const bool offered = a.bareTracker[h] != XR_NULL_HANDLE && bareHere &&
                              !keepController(a, h, in.hand[h], now);   // (KEEP THE CONTROLLER: one in use stays)
         if (!offered) {
             if (a.bare[h]) s = App::HandTrack{};
@@ -5159,14 +5834,25 @@ static void readBareHands(App& a, XrTime t, PlayerInput& in) {
             continue;
         }
         a.bare[h] = a.anyBare = true;
-        const float pinch = in.hand[h].tracked ? in.hand[h].trigger : 0.f;   // (the headset's pinch: the select)
-        a.handPinch[h] = pinch;
+        float pinch = in.hand[h].tracked ? in.hand[h].trigger : 0.f;   // (the headset's pinch: the select)
         Pose G;
         float tips = 1;
         Vec3 w{};
         bool wOk = false, gesture = false;
         const bool seen = locateBare(a, t, h, G, tips, w, wOk, gesture);
         if (seen && gesture) a.handMenu = true;
+#ifdef _WIN32
+        if (seen) {   // (the pinch from the fingers where the runtime gives none; the menu's gesture; where it points)
+            pinch = std::max(pinch, pchands::pinch(a.liveJoint[h]));
+            Pose W[livehand::kJoints];
+            for (int j = 0; j < livehand::kJoints; ++j) W[j] = G * a.liveJoint[h][j];
+            if (!a.aimValid[h]) { a.aim[h] = pchands::aimRay(W, in.head, h); a.aimValid[h] = true; }
+            if (h == 0 && a.pcMenuHold.step(!s.grip && pchands::menuPose(W, in.head.p), now)) a.handMenu = true;
+        } else if (h == 0) {
+            a.pcMenuHold.step(false, now);
+        }
+#endif
+        a.handPinch[h] = pinch;
         HandInput hi{};
         if (seen) {
             hi.tracked = true;
@@ -5351,6 +6037,7 @@ static void traceHands(App& a, const PlayerInput& in) {
         s.p = hi.grip.p;
         s.q = hi.grip.q;
         s.w = hi.angVel;
+        s.raw = a.rawTurn[h];
         s.palm = a.bare[h] ? a.ht[h].palmW : hi.angVel;
         s.rv = a.bare[h] && a.ht[h].palmVOk ? length(a.ht[h].palmV) : -1.f;
         s.held = a.bare[h] && a.ht[h].posHeld;
@@ -5457,7 +6144,18 @@ static void logThrow(App& a, const GameEvent& e) {
         int start = -1;
         for (int k = r; k + 1 < n && R.t - at(k).t < 0.5; ++k)
             if (at(k).trigger < 0.9f && at(k + 1).trigger >= 0.9f) { start = ms(k); break; }
-        snprintf(more, sizeof more, " trigPeak=%.2f trigStartAgo=%d", at(pk).trigger, start);
+        int len = snprintf(more, sizeof more, " trigPeak=%.2f trigStartAgo=%d", at(pk).trigger, start);
+#ifndef __ANDROID__
+        // (as the runtime gave it at its fastest, and the hand's own turn then, in the court's axes and in the grip's:
+        // which of the two it is like says whose axes the runtime means)
+        int f = r;
+        for (int k = r; k < n && R.t - at(k).t < a.game.tun.spinWindow; ++k) if (length2(at(k).raw) > length2(at(f).raw)) f = k;
+        const Vec3 w = traceTurn(a, h, f), rw = a.trackToWorld.q.rotate(at(f).raw), g = at(f).q.conj().rotate(w);
+        snprintf(more + len, sizeof more - len, " raw=%.1f,%.1f,%.1f rawWorld=%.1f,%.1f,%.1f poses=%.1f,%.1f,%.1f posesGrip=%.1f,%.1f,%.1f",
+                 at(f).raw.x, at(f).raw.y, at(f).raw.z, rw.x, rw.y, rw.z, w.x, w.y, w.z, g.x, g.y, g.z);
+#else
+        (void)len;
+#endif
     }
     LOGI("throw log: %s %s %s ball=%.1f game=%.2f peak=%.2f peakAgo=%d rel=%.2f frames=%d seen=%d spin=%.1f spinIn=%.1f "
          "turnIn=%.1f steady=%.1f bend=%s bendTurn=%s aim=%s%s", R.bare ? "bare" : "controller", h ? "right" : "left",
@@ -5573,6 +6271,12 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         d[S_Y] = getBool(a, a.buttonY);
         d[S_LSTICK] = getBool(a, a.thumbClick, a.handPath[0]);
         d[S_RSTICK] = getBool(a, a.thumbClick, a.handPath[1]);
+#ifdef _WIN32
+        pcHands(a, t);
+        for (int k = 0; k < S_COUNT; ++k)   // (a bare hand passed as a controller: its fist and little finger press nothing)
+            if (a.pcHand[slotHand(k)].bare) d[k] = false;
+        for (int h = 0; h < 2; ++h) if (a.pcHand[h].bare) a.gripVal[h] = 0.f;
+#endif
     }
     const controls::Map bm = btnMap(a);
     bool rc = controls::held(bm, controls::J_RECENTER, a.ctlKind, a.btnDown);   // (B and the right stick's click as standard)
@@ -5580,9 +6284,7 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         const bool nc = controls::held(bm, controls::J_NAMES, a.ctlKind, a.btnDown);
         if (nc && !a.prevNamesClick) {
             a.showNames = !a.showNames;
-            if (a.net.localWaiting())   // (waiting in a room: the queue screen comes and goes with them)
-                a.net.noticeLocal(a.showNames ? "NAMES AND QUEUE SCREEN ON" : "NAMES AND QUEUE SCREEN OFF");
-            else if (a.builderOpen) a.net.noticeLocal(a.showNames ? "BALL CARD ON" : "BALL CARD OFF");   // (THE FUSHIGI BALL)
+            if (a.builderOpen) a.net.noticeLocal(a.showNames ? "BALL CARD ON" : "BALL CARD OFF");   // (THE FUSHIGI BALL)
             else a.net.noticeLocal(a.showNames ? "PLAYERS' NAMES ON" : "PLAYERS' NAMES OFF");
         }
         a.prevNamesClick = nc;
@@ -5656,7 +6358,7 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
     }
     if (a.fadePending && headOk) {   // the previous frame was captured: move now, fade the old view out
         a.fadePending = false;
-        placeHead(a, headTrack, a.fadeTarget);
+        placeFade(a, headTrack);
         if (a.fadeDark) { a.fadeDark = false; a.darkIn = kBlinkIn; }
         else a.fadeT = 0.5f;
     }
@@ -5669,11 +6371,24 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         recenter(a, headTrack, local);
         a.replaceBuilder = true;   // (the builder, if open, placed again in front of you below)
     }
+    if (headOk && placeCheck(a, headTrack, local, nowSeconds())) {
+        const Vec3 h = a.trackToWorld.transform(headTrack.p);
+        LOGW("place check: at (%.2f %.2f %.2f), away from the player's own place: put back there", h.x, h.y, h.z);
+        recenter(a, headTrack, local);
+        a.replaceBuilder = true;
+    }
     if (headOk) {
         a.headHist.push_back({t, a.trackToWorld * headTrack});
         if (a.headHist.size() > 45) a.headHist.pop_front();   // (half a second at 90 Hz)
     }
     const bool y = controls::held(bm, controls::J_PEEK, a.ctlKind, a.btnDown);   // (Y as standard)
+    if (y && !a.prevY && a.ptPeekOn && (!a.hasPassthrough || a.ptFailed) && !a.spectating && !a.menuOpen) {
+        bool setup = false;
+#ifdef _WIN32
+        setup = a.ptKeyOffer;
+#endif
+        a.net.noticeLocal(setup ? "TO PEEK, SET UP SETTINGS > PASSTHROUGH FIRST" : "PEEK: YOUR ROOM CAN'T BE SHOWN HERE");
+    }
     a.prevY = y;
     a.peekHeld = y && !a.spectating;   // PASSTHROUGH > PEEK: the room while PEEK's button is held
     // adb trigger for testing without controllers: touch <externalDataPath>/lan_toggle
@@ -5761,8 +6476,19 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
                                                                   a.tuneUp + 0.01f * a.ctlUp, -(a.tuneFwd + 0.01f * a.ctlFwd)})};
         }
         a.liveOk[h] = false;
+#ifdef _WIN32
+        // (SteamVR's Touch Plus in the hand: its joints are SteamVR's own idea of a hand on one, the fingers off the
+        // controller and into the knuckle guard and the caster kept shut against the shield, the owner, 2026-12-26. Her
+        // own hand on it in their place, as MOJO posed it: ownHandOnPc)
+        if (a.ctlSteam[h] && !a.pcHand[h].bare) {
+            a.liveOk[h] = in.hand[h].tracked;
+            ownHandOnPc(a, h, t);
+        } else
+#endif
 #ifdef XR_EXT_hand_tracking_data_source
-        if (in.hand[h].tracked && a.handTracker[h] != XR_NULL_HANDLE) {   // THE LIVE HAND: the joints, in the grip frame
+        // (only round a controller the hand is fitted to: with another, Quest 2's or an Index's, the hand is drawn from the
+        // trigger and grip, as the others see it; 0.3.33, when those headsets came to draw it)
+        if (in.hand[h].tracked && a.handTracker[h] != XR_NULL_HANDLE && controllerFits(a, h)) {   // THE LIVE HAND: the joints, in the grip frame
             XrHandJointLocationEXT jl[livehand::kJoints];
             XrHandJointLocationsEXT locs{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
             locs.jointCount = livehand::kJoints;
@@ -5803,15 +6529,30 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
             }
         }
 #endif
+#ifdef _WIN32
+        if (a.liveOk[h] && !a.ctlSteam[h] && !a.hasMotionRange) ownHandOnPc(a, h, t);   // (Meta's own PC runtime)
+#endif
+        if (a.liveOk[h]) fingersInsideGuard(a, h, a.liveJoint[h]);   // (after the log above, which keeps the headset's own)
         if (a.liveOk[h] != a.liveWas[h] && a.liveChanges[h] < 8) {   // (the log: when it comes and goes, the first few)
             ++a.liveChanges[h];
             LOGI("live hand (%s): %s", h ? "right" : "left", a.liveOk[h] ? "the headset's" : "off (the posed hand)");
         }
         a.liveWas[h] = a.liveOk[h];
+        in.hand[h].ctl = in.hand[h].tracked ? a.myCtl : 0;   // (EVERYONE'S OWN CONTROLLER: sent; a bare hand's is left out)
         // (the forearm meets the live hand's wrist: 2 cm on from it along the forearm, its +Z)
         avatar::setLiveWrist(h, a.liveOk[h], ctlToHand(a, h, a.liveJoint[h][1].transform({0, 0, 0.02f})), in.hand[h].grip);
+#ifdef __ANDROID__
         if (vel.velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT)
             in.hand[h].angVel = a.trackToWorld.q.rotate({vel.angularVelocity.x, vel.angularVelocity.y, vel.angularVelocity.z});
+#else
+        {   // (THE SPIN'S AXIS ON PC: PoseTurn)
+            const bool given = (vel.velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT) != 0;
+            a.rawTurn[h] = given ? Vec3{vel.angularVelocity.x, vel.angularVelocity.y, vel.angularVelocity.z} : Vec3{};
+            if (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)
+                in.hand[h].angVel = a.trackToWorld.q.rotate(PoseTurn::spin(a.rawTurn[h], given, a.poseTurn[h].turn(fromXr(loc.pose).q, t * 1e-9)));
+            else { a.poseTurn[h].clear(); in.hand[h].angVel = a.trackToWorld.q.rotate(a.rawTurn[h]); }
+        }
+#endif
         in.hand[h].trigger = getFloat(a, a.trigger, a.handPath[h]);
         in.hand[h].squeeze = getFloat(a, a.squeeze, a.handPath[h]);
     }
@@ -5855,6 +6596,14 @@ static PlayerInput readInput(App& a, XrTime t, int local) {
         }
     }
     bool menu = getBool(a, a.menu) || a.handMenu;   // (BARE HANDS: the left palm's pinch, either way the headset gives it)
+    {   // MENU held, a PC's Touch (controls.h): opens and closes it, once a hold
+        const double now = nowSeconds();
+        const bool down = controls::held(btnMap(a), controls::J_MENU, a.ctlKind, a.btnDown);
+        a.menuTap = !down && a.menuDownAt > 0 && now - a.menuDownAt < controls::kMenuHold;
+        if (!down) a.menuDownAt = 0;
+        else if (a.menuDownAt <= 0) a.menuDownAt = now;
+        menu |= down && now - a.menuDownAt >= controls::kMenuHold;
+    }
     if (menu && !a.prevMenu && !a.ownFail) {
         if (a.builderOpen) closeBuilder(a);
         else if (a.tuneOpen) closeTuning(a);
@@ -5933,7 +6682,8 @@ enum class MenuAct { None, MainMenu, Nav, Quit, Bug, BugCat, BugNote, BugSend, B
                      MutedPage, Unmute, MutedPrev, MutedNext, MusicDown, MusicUp, MusicMenu, MusicGame, SoundsDown, SoundsUp,
                      StatsTab, EffortSpan, EffortErase, Units, CodeRain, BareHands, BareMixed, HandsPage, FastHands, BareRelease,
                      SimpleEffort, ApplyNow, BuzzBySize, BallSoundSize,
-                     SendSettings, SendTo, SendBack, SendPage, SendPageBack, OfferSave, OfferNo };
+                     SendSettings, SendTo, SendBack, SendPage, SendPageBack, OfferSave, OfferNo,
+                     };
 // HOW TO PLAY > CREDITS: one page, film-credit style (small grey headings, the names under them)
 enum { CR_HEAD, CR_NAME, CR_SMALL };
 struct CreditRow { int kind; const char* text; };
@@ -6029,7 +6779,8 @@ static void applyDefaults(App& a, int page) {
         a.optWallsLively = t.wallsLively; a.optWallGrip = t.wallGrip; a.optBankAssist = t.bankAssist;
         a.optThrowPower = t.throwPower; a.optKnuckleReturns = t.knuckleReturns;   // (0.3.25)
         a.optGutter = t.gutter;   // (THE GUTTER, 0.3.27)
-        a.optWallsClassic = t.wallsClassic; a.optCurveAssist = t.curveAssist; a.optAimOffWalls = t.aimOffWalls;   // (CLASSIC, CURVE ASSIST, 0.3.27)
+        a.optWallsClassic = t.wallsClassic; a.optCurveAssist = t.curveAssist; a.optAimOffWalls = t.aimOffWalls; a.optAimSharp = t.aimSharp;   // (CLASSIC, CURVE ASSIST, 0.3.27)
+        a.optReturnsHoming = t.returnsHoming;   // (CLASSIC's straight returns, which have no button: the 0.3.33 review)
         break;
     }
     case DEF_MYOPTS: {   // (CUSTOM TRAINING's MY OPTIONS: the options a lesson takes, as the rules have them; in force at once)
@@ -6038,7 +6789,8 @@ static void applyDefaults(App& a, int page) {
         a.optStrikeSpeed = t.strikeSpeed; a.optGrowth = t.ballGrowth;
         a.optWallsLively = t.wallsLively; a.optWallGrip = t.wallGrip; a.optBankAssist = t.bankAssist;
         a.optThrowPower = t.throwPower; a.optKnuckleReturns = t.knuckleReturns;
-        a.optWallsClassic = t.wallsClassic; a.optCurveAssist = t.curveAssist; a.optAimOffWalls = t.aimOffWalls;   // (0.3.27)
+        a.optWallsClassic = t.wallsClassic; a.optCurveAssist = t.curveAssist; a.optAimOffWalls = t.aimOffWalls; a.optAimSharp = t.aimSharp;   // (0.3.27)
+        a.optReturnsHoming = t.returnsHoming;   // (as BOUNCES & POWER's)
         break;
     }
     case DEF_GRAPHICS:
@@ -6055,6 +6807,7 @@ static void applyDefaults(App& a, int page) {
         a.net.setPrivateTalk(false);
         a.ballSound = true;   // (BALL SOUND)
         a.ballSoundSize = false;   // (BALL SOUND BY SIZE)
+        a.ballSoundClassic = false;   // (BALL SOUND: CLASSIC DEEP)
         break;
     case DEF_PASSTHROUGH:
         a.ptMode = 0; a.ptFloor = 0.8f; a.ptGlass = 1.f; a.ptRoom = 1.f; a.ptMono = false; a.ptEdges = false;
@@ -6083,7 +6836,7 @@ static void applyDefaults(App& a, int page) {
         a.optBotMeet = true;        // (FIST BUMP FIRST: on, the owner, 2026-12-15: "should reset with the all defaults")
         a.optBotPlay = t.botPlay;   // (BOT STYLE: BRAWLER, and NEW BOT: EVERY MATCH, as a fresh install: the owner, 2026-12-15:
         a.botEveryMatch = true;     //  "no defaults set for new bot and neither does bot style")
-        a.optWallsClassic = t.wallsClassic; a.optCurveAssist = t.curveAssist; a.optAimOffWalls = t.aimOffWalls;   // (CLASSIC, CURVE ASSIST, 0.3.27)
+        a.optWallsClassic = t.wallsClassic; a.optCurveAssist = t.curveAssist; a.optAimOffWalls = t.aimOffWalls; a.optAimSharp = t.aimSharp;   // (CLASSIC, CURVE ASSIST, 0.3.27)
         if (a.optExperimental && a.optExpRoom == ROOM_BLITZ) { a.optShields = false; a.optKnuckle = 1; }
         break;
     }
@@ -6091,8 +6844,9 @@ static void applyDefaults(App& a, int page) {
 }
 
 static const char* strikeLabel(const Tunables& t) {
-    static const char* k[4] = {"STRIKES: REGULATION", "STRIKES: FAST", "STRIKES: FASTER", "STRIKES: RETURNS ONLY"};   // (0.3.32: the fourth)
-    return k[std::max(0, std::min(3, t.strikeSpeed))];
+    static const char* k[5] = {"STRIKES: REGULATION", "STRIKES: FAST", "STRIKES: FASTER", "STRIKES: RETURNS ONLY",   // (0.3.32: the fourth)
+                               "STRIKES: THROWS AND RETURNS"};   // (0.3.33, CLASSIC)
+    return k[std::max(0, std::min(4, t.strikeSpeed))];
 }
 
 // FOUL LINE: REGULATION, LONGER 1 / 2 (toward the centre: a longer way to throw), SHORTER 1 / 2
@@ -6103,7 +6857,12 @@ static std::string foulLabel(const Tunables& t) {
 
 // our own rules: while spectating the game is the watched match's, ours kept aside (0.3.26: the rules pages start from
 // ours, the owner's test: from spectating, practice and hosting started from the match being watched)
-static const Tunables& ownRulesNow(const App& a) { return a.spectating ? a.savedGame.tun : a.game.tun; }
+static const Tunables& ownRulesNow(const App& a) {
+    return a.spectating ? a.savedGame.tun : a.game.tun;
+}
+static Tunables& ownRulesRef(App& a) {
+    return a.game.tun;
+}
 // out of spectating at once, our own game back and not on to the lobby (the owner, 2026-11-24: START PRACTICE from
 // spectating did nothing; and a room to host from there)
 static void leaveSpectating(App& a) {
@@ -6127,7 +6886,7 @@ static void optionsFrom(App& a, const Tunables& t) {
     a.optWallsLively = t.wallsLively; a.optWallGrip = t.wallGrip; a.optBankAssist = t.bankAssist;
     a.optThrowPower = t.throwPower; a.optKnuckleReturns = t.knuckleReturns;
     a.optGutter = t.gutter;   // (THE GUTTER, 0.3.27)
-    a.optWallsClassic = t.wallsClassic; a.optCurveAssist = t.curveAssist; a.optAimOffWalls = t.aimOffWalls;   // (CLASSIC, CURVE ASSIST, 0.3.27)
+    a.optWallsClassic = t.wallsClassic; a.optCurveAssist = t.curveAssist; a.optAimOffWalls = t.aimOffWalls; a.optAimSharp = t.aimSharp;   // (CLASSIC, CURVE ASSIST, 0.3.27)
     a.optBotLevel = t.botLevel; a.optBotAdapt = t.botAdapt; a.optBotMeet = t.botMeet;
 }
 // ROOMS AND THEIR OPTIONS (the owner's design, 2026-11-17): a room is chosen by its shape, then set up with its own
@@ -6150,7 +6909,7 @@ static int padBestOf(const App& a) {
 static float botRowY(const Tunables& t) { return 0.165f - optionPitch(t) * (float)optionRows(t) - 0.005f; }
 static const char* kAimName[4] = {"OFF", "LOW", "MEDIUM", "HIGH"};
 // THE EFFORT CARD's levels (0.3.30), Tunables::EFFORT_* in order, and the rules as none of them
-static const char* kEffortName[4] = {"LESSER", "STANDARD", "HARDER", "YOUR OWN"};
+static const char* kEffortName[5] = {"LESSER", "STANDARD", "HARDER", "YOUR OWN", "CLASSIC"};   // (CLASSIC, 2026-12-21)
 // the room and its match as the boards and lists name them (the owner, 2026-11-17: no BASIC and ADVANCED on screen;
 // the SQUARE's two ways to play are its match: a TIMED MATCH, or BEST OF 3 rounds, first to 4)
 static std::string roomName(const Tunables& t) {
@@ -6158,7 +6917,7 @@ static std::string roomName(const Tunables& t) {
     if (r > 1) return kRoomTitle[r];
     return std::string(kRoomTitle[r]) + (t.advanced ? " - BEST OF " + std::to_string(2 * t.roundsToWinNow() - 1) : std::string(" - TIMED MATCH"));
 }
-static const char* kZoneName[3] = {"SMALL", "REGULATION", "LARGE"};
+static const char* kZoneName[4] = {"SMALL", "REGULATION", "LARGE", "CLASSIC"};
 static const char* kGrowthName[5] = {"NONE", "QUARTER", "HALF", "REGULATION", "CLASSIC"};   // (CLASSIC, 0.3.32)
 static const char* kShieldSizeName[5] = {"REGULATION", "+25%", "+50%", "+75%", "DOUBLE"};
 // EXPERIMENTAL's rooms (0.3.12): DIAMOND (two players) and FOUR CORNERS (four: the CORNERS room as the owner asked,
@@ -6174,22 +6933,23 @@ static void optionsInto(const App& a, Tunables& t) {
     t.oneTurns = a.optOneTurns && a.rulesForHost;
     if (!a.rulesForHost && !a.net.inRoom()) t.theOne = 0;   // (practice 3 v 1: you are THE ONE; hosting, the room decides)
     t.basicMatchTime = a.optMatchTime; t.advancedRoundTime = a.optRoundTime;
-    t.strikeSpeed = std::max(0, std::min(3, a.optStrikeSpeed));   // (3 RETURNS ONLY, 0.3.32)
+    t.strikeSpeed = std::max(0, std::min(4, a.optStrikeSpeed));   // (3 RETURNS ONLY, 0.3.32; 4 THROWS AND RETURNS, 0.3.33)
     t.foulShift = std::max(-2, std::min(2, a.optFoulShift));
     t.maiden = a.optMaiden && a.optShields;
     t.aimAssist = std::max(-1, std::min(3, a.optAim));
-    t.strikeZone = std::max(0, std::min(2, a.optZone));
+    t.strikeZone = std::max(0, std::min(3, a.optZone));
     t.ballGrowth = std::max(0, std::min(4, a.optGrowth));   // (4 CLASSIC, 0.3.32)
-    t.returnsHoming = true;   // (no host's choice from 2026-12-19: the head, always; an older game in the match: its chest, returnsHomingNow)
+    t.returnsHoming = a.optReturnsHoming;   // (no host's choice of its own from 2026-12-19: the head, but STRAIGHT with THE EFFORT CARD's CLASSIC, 2026-12-21; an older game in the match: its chest, returnsHomingNow)
     t.advancedRoundsToWin = std::max(1, std::min(5, a.optRounds));
     t.botPlay = a.optBotPlay & 1;
     t.shieldSize = std::max(0, std::min(4, a.optShieldSize));
     t.ballFeel = a.optBallFeel & BALL_FEEL_ALL;
     t.wallsLively = a.optWallsLively; t.wallGrip = a.optWallGrip; t.bankAssist = std::max(0, std::min(3, a.optBankAssist));
-    t.throwPower = std::max(0, std::min(3, a.optThrowPower)); t.knuckleReturns = std::max(0, std::min(3, a.optKnuckleReturns));   // (0.3.26: FULL EFFORT; 0.3.27 FIRM, MAX EFFORT)
+    t.throwPower = std::max(0, std::min(4, a.optThrowPower)); t.knuckleReturns = std::max(0, std::min(4, a.optKnuckleReturns));   // (0.3.26: FULL EFFORT; 0.3.27 FIRM, MAX EFFORT; 0.3.33 CLASSIC)
     t.gutter = std::max(0, std::min(3, a.optGutter));   // (THE GUTTER, 0.3.27)
     t.wallsClassic = a.optWallsClassic; t.curveAssist = a.optCurveAssist;   // (CLASSIC, CURVE ASSIST, 0.3.27)
     t.aimOffWalls = a.optAimOffWalls;   // (AIM OFF WALLS, 0.3.27)
+    t.aimSharp = a.optAimSharp && a.optAimOffWalls;   // (SHARP, 0.3.33: its third step)
     t.botLevel = a.optBotLevel; t.botAdapt = a.optBotAdapt; t.botMeet = a.optBotMeet;
 }
 static std::string timeLabel(float secs, bool rounds) {
@@ -6199,8 +6959,11 @@ static std::string timeLabel(float secs, bool rounds) {
     return b;
 }
 // THROW POWER and KNUCKLE RETURNS, each step's name (0.3.25 the second; 0.3.26 FULL EFFORT; 0.3.27 FIRM and MAX EFFORT, 3)
-static const char* throwPowerName(int v) { static const char* k[4] = {"REGULATION", "NATURAL", "FULL EFFORT", "FIRM"}; return k[std::max(0, std::min(3, v))]; }
-static const char* knuckleReturnsName(int v) { static const char* k[4] = {"REGULATION", "PUNCH", "FULL EFFORT", "MAX EFFORT"}; return k[std::max(0, std::min(3, v))]; }
+static const char* throwPowerName(int v) {   // (4 CLASSIC, 0.3.33)
+    static const char* k[5] = {"REGULATION", "NATURAL", "FULL EFFORT", "FIRM", "CLASSIC"};
+    return k[std::max(0, std::min(4, v))];
+}
+static const char* knuckleReturnsName(int v) { static const char* k[5] = {"REGULATION", "PUNCH", "FULL EFFORT", "MAX EFFORT", "CLASSIC"}; return k[std::max(0, std::min(4, v))]; }
 static std::string gutterName(int v, bool us) {   // (THE GUTTER, 0.3.27: OFF, 12, 25, 40 CM; UNITS, 0.3.29: or 5, 10, 16 IN)
     static const double k[4] = {0, 0.12, 0.25, 0.40};
     v = std::max(0, std::min(3, v));
@@ -6227,8 +6990,9 @@ static std::string rulesLine(const Tunables& t, bool us = false) {   // (us: UNI
     Tunables ref = t;
     ref.setEffort(lv == Tunables::EFFORT_CUSTOM ? Tunables::EFFORT_STANDARD : lv);
     if (lv == Tunables::EFFORT_LESSER || lv == Tunables::EFFORT_HARDER) s += std::string(" - ") + kEffortName[lv] + " EFFORT";
+    if (lv == Tunables::EFFORT_CLASSIC) s += " - CLASSIC RULES";
     if (t.perStrike() != ref.perStrike())   // (RETURNS ONLY, 0.3.32: no more on a throw, more on a return)
-        s += t.strikeSpeedNow() == 3 ? " - STRIKES ON RETURNS ONLY" : t.strikeSpeed == 2 ? " - FASTER STRIKES" : t.strikeSpeed == 1 ? " - FAST STRIKES" : " - REGULATION STRIKES";
+        s += t.strikeSpeedNow() == 4 ? " - STRIKES ON THROWS AND RETURNS" : t.strikeSpeedNow() == 3 ? " - STRIKES ON RETURNS ONLY" : t.strikeSpeed == 2 ? " - FASTER STRIKES" : t.strikeSpeed == 1 ? " - FAST STRIKES" : " - REGULATION STRIKES";
     if (t.foulMove() != 0.f) s += " - " + foulLabel(t).substr(0, 9) + foulLabel(t).substr(10);   // (" - FOUL LINE LONGER 2")
     if (t.maidenNow()) s += " - MAIDEN";   // (ROOMS AND THEIR OPTIONS)
     if (t.aimAssistNow() != ref.aimAssistNow()) s += std::string(" - AIM ASSIST ") + kAimName[t.aimAssistNow()];
@@ -6241,16 +7005,18 @@ static std::string rulesLine(const Tunables& t, bool us = false) {   // (us: UNI
     if (t.wallsClassicNow() != ref.wallsClassicNow()) s += t.wallsClassicNow() ? " - CLASSIC WALLS" : " - NO CLASSIC WALLS";   // (0.3.27)
     if (t.curveAssistNow() != ref.curveAssistNow()) s += t.curveAssistNow() ? " - CURVE ASSIST" : " - NO CURVE ASSIST";
     if (t.aimOffWallsNow() != ref.aimOffWallsNow()) s += t.aimOffWallsNow() ? " - AIM OFF WALLS" : " - NO AIM OFF WALLS";
+    if (t.aimSharpNow()) s += " - SHARP AIM";   // (0.3.33)
     if (!t.wallsClassicNow() && t.wallGripNow() != ref.wallGripNow()) s += t.wallGripNow() ? " - WALL GRIP" : " - NO WALL GRIP";
     if (t.bankAssistNow() != ref.bankAssistNow()) s += std::string(" - BANK ASSIST ") + kAimName[t.bankAssistNow()];
     const int thr = t.firmThrowNow() ? 3 : t.fullThrowNow() ? 2 : t.naturalThrowNow() ? 1 : 0;
     const int thrRef = ref.firmThrowNow() ? 3 : ref.fullThrowNow() ? 2 : ref.naturalThrowNow() ? 1 : 0;
     static const char* kThrowsL[4] = {" - REGULATION THROWS", " - NATURAL THROWS", " - FULL EFFORT THROWS", " - FIRM THROWS"};
     if (thr != thrRef) s += kThrowsL[thr];   // (NATURAL 0.3.25, FULL EFFORT 0.3.26, FIRM 0.3.27)
-    const int pun = t.maxPunchNow() ? 3 : t.fullPunchNow() ? 2 : t.punchReturnsNow() ? 1 : 0;
-    const int punRef = ref.maxPunchNow() ? 3 : ref.fullPunchNow() ? 2 : ref.punchReturnsNow() ? 1 : 0;
-    static const char* kPunchL[4] = {" - REGULATION PUNCHES", " - PUNCH RETURNS", " - FULL EFFORT PUNCHES", " - MAX EFFORT PUNCHES"};
-    if (pun != punRef && t.knuckleGuards()) s += kPunchL[pun];
+    const int pun = t.classicDeflectNow() ? 4 : t.maxPunchNow() ? 3 : t.fullPunchNow() ? 2 : t.punchReturnsNow() ? 1 : 0;
+    const int punRef = ref.classicDeflectNow() ? 4 : ref.maxPunchNow() ? 3 : ref.fullPunchNow() ? 2 : ref.punchReturnsNow() ? 1 : 0;
+    static const char* kPunchL[5] = {" - REGULATION PUNCHES", " - PUNCH RETURNS", " - FULL EFFORT PUNCHES", " - MAX EFFORT PUNCHES",
+                                     " - CLASSIC KNUCKLES AND SHIELDS"};
+    if (pun != punRef && (t.knuckleGuards() || pun == 4 || punRef == 4)) s += kPunchL[pun];
     if (t.gutterNow() != t.gutterStd())   // (THE GUTTER, 0.3.27: 12 CM the standard, so only another size or none)
         s += t.gutterNow() ? std::string(" - GUTTER ") + gutterName(t.gutterNow(), us) : std::string(" - NO GUTTER");
     return s;
@@ -6270,21 +7036,21 @@ static std::string myOptionsLine(const Tunables& own) {
     if (t.shieldSizeNow() != 0) add(std::string("SHIELDS ") + kShieldSizeName[t.shieldSizeNow()]);
     if (t.maiden) add("MAIDEN");
     if (t.strikeZoneNow() != 1) add(std::string(kZoneName[t.strikeZoneNow()]) + " STRIKE ZONE");
-    if (t.strikeSpeedNow() != 0) add(t.strikeSpeedNow() == 3 ? "STRIKES ON RETURNS ONLY" : t.strikeSpeedNow() == 2 ? "FASTER STRIKES" : "FAST STRIKES");
+    if (t.strikeSpeedNow() != 0) add(t.strikeSpeedNow() == 4 ? "STRIKES ON THROWS AND RETURNS" : t.strikeSpeedNow() == 3 ? "STRIKES ON RETURNS ONLY" : t.strikeSpeedNow() == 2 ? "FASTER STRIKES" : "FAST STRIKES");
     if (t.ballGrowthNow() != r.ballGrowthNow()) add(std::string("BALL GROWTH ") + kGrowthName[t.ballGrowthNow()]);
     if (!t.wallsLivelyNow() && !t.wallsClassicNow()) add("LESSER WALLS");   // (LIVELY the standard, 0.3.30)
     if (t.wallsClassicNow()) add("CLASSIC WALLS");   // (0.3.27)
     if (t.curveAssistNow() != r.curveAssistNow()) add(t.curveAssistNow() ? "CURVE ASSIST" : "NO CURVE ASSIST");
-    if (t.aimOffWallsNow()) add("AIM OFF WALLS");
+    if (t.aimOffWallsNow()) add(t.aimSharpNow() ? "AIM OFF WALLS SHARP" : "AIM OFF WALLS");
     if (!t.wallsClassicNow() && t.wallGripNow() != r.wallGripNow()) add(t.wallGripNow() ? "WALL GRIP" : "NO WALL GRIP");
     if (t.bankAssistNow() != r.bankAssistNow()) add(std::string("BANK ASSIST ") + kAimName[t.bankAssistNow()]);
     const int thr = t.firmThrowNow() ? 3 : t.fullThrowNow() ? 2 : t.naturalThrowNow() ? 1 : 0;
     const int thrR = r.firmThrowNow() ? 3 : r.fullThrowNow() ? 2 : r.naturalThrowNow() ? 1 : 0;
     static const char* kThrowsM[4] = {"REGULATION THROWS", "NATURAL THROWS", "FULL EFFORT THROWS", "FIRM THROWS"};   // (0.3.25-0.3.27)
     if (thr != thrR) add(kThrowsM[thr]);
-    const int pun = t.maxPunchNow() ? 3 : t.fullPunchNow() ? 2 : t.punchReturnsNow() ? 1 : 0;
-    const int punR = r.maxPunchNow() ? 3 : r.fullPunchNow() ? 2 : r.punchReturnsNow() ? 1 : 0;
-    static const char* kPunchM[4] = {"REGULATION PUNCHES", "PUNCH RETURNS", "FULL EFFORT PUNCHES", "MAX EFFORT PUNCHES"};
+    const int pun = t.classicDeflectNow() ? 4 : t.maxPunchNow() ? 3 : t.fullPunchNow() ? 2 : t.punchReturnsNow() ? 1 : 0;
+    const int punR = r.classicDeflectNow() ? 4 : r.maxPunchNow() ? 3 : r.fullPunchNow() ? 2 : r.punchReturnsNow() ? 1 : 0;
+    static const char* kPunchM[5] = {"REGULATION PUNCHES", "PUNCH RETURNS", "FULL EFFORT PUNCHES", "MAX EFFORT PUNCHES", "CLASSIC KNUCKLES AND SHIELDS"};
     if (pun != punR) add(kPunchM[pun]);
     return s.empty() ? std::string("AS THE RULES SAY") : s;
 }
@@ -6389,17 +7155,18 @@ static const char* effortWhat(int lv) {
     case Tunables::EFFORT_LESSER: return "THE WALLS TAKE MORE OF THE BALL'S SPEED - THE STANDARD UP TO 0.3.29";
     case Tunables::EFFORT_STANDARD: return "LIVELY WALLS WITH GRIP - BANK AND CURVE ASSIST - NATURAL THROWS - LESS AIM ASSIST";   // (0.3.31)
     case Tunables::EFFORT_HARDER: return "FIRM THROWS - MAX EFFORT PUNCHES - CLASSIC WALLS - FAST STRIKES - LESS AIM ASSIST";
+    case Tunables::EFFORT_CLASSIC: return "THE ORIGINAL RULES - CLASSIC WALLS AND BALL - STRIKES SPEED UP RETURNS - STRAIGHT RETURNS";   // (2026-12-21)
     default: return "YOUR OWN, SET ON CUSTOM SETTINGS";
     }
 }
 // BOUNCES & POWER's page as one of the levels has it (its own options only), or CUSTOM
 static const char* bouncesLevelName(const Tunables& t) {
-    for (int lv : {Tunables::EFFORT_STANDARD, Tunables::EFFORT_LESSER, Tunables::EFFORT_HARDER}) {
+    for (int lv : {Tunables::EFFORT_STANDARD, Tunables::EFFORT_LESSER, Tunables::EFFORT_HARDER, Tunables::EFFORT_CLASSIC}) {
         Tunables r = t;
         r.setEffort(lv);
         if (r.wallsLively == t.wallsLively && r.wallGrip == t.wallGrip && r.bankAssist == t.bankAssist && r.wallsClassic == t.wallsClassic &&
             r.curveAssist == t.curveAssist && r.aimOffWalls == t.aimOffWalls && r.throwPower == t.throwPower &&
-            (r.knuckleReturns == t.knuckleReturns || !t.knuckleGuards()) && r.gutter == t.gutter)
+            (r.knuckleReturns == t.knuckleReturns || !t.knuckleGuards()) && r.gutter == t.gutter && r.returnsHoming == t.returnsHoming)
             return kEffortName[lv];
     }
     return "CUSTOM";
@@ -6425,47 +7192,7 @@ static std::string customExtras(const Tunables& t, bool us = false) {
     if ((t.ballFeel & BALL_FEEL_ALL) != (sr.ballFeel & BALL_FEEL_ALL)) out += (out.empty() ? "" : " - ") + std::string("BALL FEEL");
     return out;
 }
-// MY SAVES: a slot holds the room's options as numbers, in this order (older games skip the line)
-static constexpr size_t kSaveFields = 23;
-// (a slot's own bot settings from 0.3.32, at kSaveBot on, three of them, MY SAVES' alone: never a room's rules. A slot
-// saved before THE CLASSIC BALL ends with them (30 numbers), so the rules added after it go after them, from
-// kSaveClassic on, and are read only when there (an older slot: the standard ones). saveOfRules leaves the bot's three
-// at kSaveNoBot, none: a room's rules, a replay's or a sent slot carry no bot settings, and MY SAVES puts them in)
-static constexpr size_t kSaveBot = 27, kSaveClassic = 30;
-static constexpr int kSaveNoBot = -1;
-static std::vector<int> saveOfRules(const Tunables& t) {
-    // (STRIKES: RETURNS ONLY and BALL GROWTH: CLASSIC, 0.3.32, are their own numbers after the bot's, and their old
-    // places hold REGULATION, so an older game reading the slot plays the regulation rule, not FASTER)
-    const bool returnsOnly = t.strikeSpeed >= 3, classicGrowth = t.ballGrowth >= 4;
-    return {t.advanced, t.shields, t.knuckleMode, (int)std::lround(t.basicMatchTime), (int)std::lround(t.advancedRoundTime), t.health,
-            t.fireBalls, t.teamMode, t.oneTurns, returnsOnly ? 0 : t.strikeSpeed, t.foulShift, t.maiden, t.aimAssist, t.strikeZone,
-            classicGrowth ? 3 : t.ballGrowth,
-            t.advancedRoundsToWin, t.shieldSize, t.ballFeel & BALL_FEEL_ALL, t.wallsLively, t.wallGrip, t.bankAssist, t.throwPower,
-            t.knuckleReturns, t.gutter, t.wallsClassic, t.curveAssist, t.aimOffWalls,   // (0.3.27: THE GUTTER the 24th, CLASSIC,
-                                                                                       // CURVE ASSIST, AIM OFF WALLS; older slots have 23)
-            kSaveNoBot, kSaveNoBot, kSaveNoBot,                                        // (the bot's: MY SAVES' own, kSaveBot)
-            classicGrowth, returnsOnly, t.returnsHoming ? 0 : 1};   // (third: STRAIGHT returns, 2026-12-17: homing the rule; a 0 from before is homing)                              // (THE CLASSIC BALL, 0.3.32: kSaveClassic)
-}
-static Tunables rulesOfSave(const Tunables& room, const std::vector<int>& v) {
-    Tunables t = room;
-    if (v.size() < kSaveFields) return t;
-    t.advanced = v[0] != 0; t.shields = v[1] != 0; t.knuckleMode = std::max(-1, std::min(1, v[2]));
-    t.basicMatchTime = (float)std::max(0, std::min(3600, v[3])); t.advancedRoundTime = (float)std::max(0, std::min(3600, v[4]));
-    t.health = std::max(1, std::min(10, v[5])); t.fireBalls = std::max(1, std::min(4, v[6])); t.teamMode = std::max(0, std::min(2, v[7]));
-    t.oneTurns = v[8] != 0; t.strikeSpeed = std::max(0, std::min(2, v[9])); t.foulShift = std::max(-2, std::min(2, v[10]));
-    t.maiden = v[11] != 0; t.aimAssist = std::max(-1, std::min(3, v[12])); t.strikeZone = std::max(0, std::min(2, v[13]));
-    t.ballGrowth = std::max(0, std::min(3, v[14])); t.advancedRoundsToWin = std::max(1, std::min(5, v[15]));
-    t.shieldSize = std::max(0, std::min(4, v[16])); t.ballFeel = v[17] & BALL_FEEL_ALL; t.wallsLively = v[18] != 0; t.wallGrip = v[19] != 0;
-    t.bankAssist = std::max(0, std::min(3, v[20])); t.throwPower = std::max(0, std::min(3, v[21])); t.knuckleReturns = std::max(0, std::min(3, v[22]));
-    t.gutter = v.size() > 23 ? std::max(0, std::min(3, v[23])) : Tunables().gutter;   // (THE GUTTER, 0.3.27; older slots: the standard)
-    t.wallsClassic = v.size() > 24 && v[24] != 0; t.curveAssist = v.size() > 25 && v[25] != 0;   // (CLASSIC, CURVE ASSIST)
-    t.aimOffWalls = v.size() > 26 && v[26] != 0;   // (AIM OFF WALLS)
-    // (THE CLASSIC BALL, 0.3.32, after the bot's three: a slot without them plays the regulation ones and HOMING)
-    if (v.size() > kSaveClassic && v[kSaveClassic] != 0) t.ballGrowth = 4;
-    if (v.size() > kSaveClassic + 1 && v[kSaveClassic + 1] != 0) t.strikeSpeed = 3;
-    t.returnsHoming = true;   // (a slot's STRAIGHT from before 2026-12-19 no longer chosen: the head, always; the field still written, 0)
-    return t;
-}
+// (MY SAVES' numbers, a slot's and a sent slot's, and settings.cfg's lines an older game reads: saved_rules.h)
 // ---- SEND MY SETTINGS (0.3.30; the owner, 2026-12-12: "a button that sends settings to a friend, so they can have one
 // of their saved settings slots the same as their friend without setting each individual"; asked how, she chose sending
 // to a player in the same room over a share code). MY SAVES' SEND: a slot, or the settings as they are, to someone in
@@ -6604,6 +7331,7 @@ static void applyMyOptions(App& a) {
     own.wallsLively = t.wallsLively; own.wallGrip = t.wallGrip; own.bankAssist = t.bankAssist;
     own.throwPower = t.throwPower; own.knuckleReturns = t.knuckleReturns;   // (0.3.25)
     own.wallsClassic = t.wallsClassic; own.curveAssist = t.curveAssist;   // (CLASSIC, CURVE ASSIST, 0.3.27)
+    own.aimSharp = t.aimSharp;
     own.aimOffWalls = t.aimOffWalls;   // (AIM OFF WALLS, 0.3.27)
     saveSettings(a);
 }
@@ -6798,7 +7526,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         put(std::string("THROW POWER: ") + throwPowerName(a.optThrowPower), MenuAct::FeelThrow);   // (0.3.25; 0.3.26 FULL EFFORT)
         put(std::string("KNUCKLE RETURNS: ") + knuckleReturnsName(a.optKnuckleReturns), MenuAct::FeelPunch);
         put(a.optCurveAssist ? "CURVE ASSIST: ON" : "CURVE ASSIST: OFF", MenuAct::BounceCurve);   // (0.3.27)
-        put(a.optAimOffWalls ? "AIM OFF WALLS: ON" : "AIM OFF WALLS: OFF", MenuAct::BounceAimWalls);
+        put(a.optAimOffWalls ? (a.optAimSharp ? "AIM OFF WALLS: SHARP" : "AIM OFF WALLS: ON") : "AIM OFF WALLS: OFF", MenuAct::BounceAimWalls);
         const bool std_ = myOptionsLine(myRules(a)) == "AS THE RULES SAY";
         v.push_back({std_ ? "AS THE RULES SAY" : "BACK TO STANDARD", -0.19f, -0.355f, 0.36f, 0.065f, MenuAct::Defaults, DEF_MYOPTS, !std_});
         v.push_back({"DONE", 0.19f, -0.355f, 0.36f, 0.065f, MenuAct::TrainOptsDone, 0, true});
@@ -7001,7 +7729,9 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         std::string note = a.bugNote.empty() ? std::string("ADD A NOTE (OPTIONAL)") : "NOTE: " + a.bugNote;
         if (note.size() > 40) note = note.substr(0, 37) + "...";
         v.push_back({note, 0, -0.145f, 0.82f, 0.07f, MenuAct::BugNote, 0, true});
-        v.push_back({a.bug->sending ? "SENDING..." : "SEND REPORT", 0.19f, -0.25f, 0.36f, 0.08f, MenuAct::BugSend, 0, a.bugCat >= 0 && !a.bug->sending});
+        const bool said = a.bugCat >= 0 || !a.bugNote.empty();   // (a note alone will do: the owner's, 2026-12-26, couldn't go)
+        v.push_back({a.bug->sending ? "SENDING..." : said ? "SEND REPORT" : "PICK ONE FIRST", 0.19f, -0.25f, 0.36f, 0.08f, MenuAct::BugSend, 0,
+                     said && !a.bug->sending});
         v.push_back({"CANCEL", -0.19f, -0.25f, 0.36f, 0.08f, MenuAct::BugCancel, 0, true});
         return v;
     }
@@ -7088,7 +7818,8 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         const bool gutterRoom = roomOf(t) <= 2;   // (THE GUTTER, 0.3.27: the SQUARE, DIAMOND, FOUR CORNERS)
         const bool std_ = feelStd && (!two || (a.optWallsLively == d.wallsLively && a.optWallGrip == d.wallGrip && a.optBankAssist == d.bankAssist &&
                                                   a.optWallsClassic == d.wallsClassic && a.optCurveAssist == d.curveAssist &&
-                                                  a.optAimOffWalls == d.aimOffWalls)) &&
+                                                  a.optAimOffWalls == d.aimOffWalls && a.optAimSharp == d.aimSharp &&
+                                                  a.optReturnsHoming == d.returnsHoming)) &&   // (CLASSIC's: no button of their own)
                           (!gutterRoom || a.optGutter == Tunables().gutter);
         if (two) {
             v.push_back({a.optWallsClassic ? "WALLS: CLASSIC" : a.optWallsLively ? "WALLS: LIVELY" : "WALLS: LESSER", -0.19f, 0.13f, 0.36f,
@@ -7106,7 +7837,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
             }
             v.push_back({a.optCurveAssist ? "CURVE ASSIST: ON" : "CURVE ASSIST: OFF", -0.19f, -0.125f, 0.36f, 0.072f, MenuAct::BounceCurve,
                          0, true});   // (0.3.27)
-            v.push_back({a.optAimOffWalls ? "AIM OFF WALLS: ON" : "AIM OFF WALLS: OFF", 0.19f, -0.125f, 0.36f, 0.072f,
+            v.push_back({a.optAimOffWalls ? (a.optAimSharp ? "AIM OFF WALLS: SHARP" : "AIM OFF WALLS: ON") : "AIM OFF WALLS: OFF", 0.19f, -0.125f, 0.36f, 0.072f,
                          MenuAct::BounceAimWalls, 0, true});   // (AIM OFF WALLS, 0.3.27)
         } else {
             v.push_back({throwL, -0.19f, 0.13f, 0.36f, 0.072f, MenuAct::FeelThrow, 0, true});
@@ -7166,8 +7897,10 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         if (room <= 2) {   // THE EFFORT CARD (0.3.30): three pictures, then the three levels under them
             for (size_t k = 0; k < 3 && k < so.size(); ++k)
                 v.push_back({so[k].label, -0.255f + 0.255f * (float)k, 0.118f, 0.235f, 0.15f, so[k].act, 0, so[k].enabled});
-            for (int lv = 0; lv < 3; ++lv)
-                v.push_back({kEffortName[lv], -0.255f + 0.255f * (float)lv, -0.045f, 0.235f, 0.062f, MenuAct::SimpleEffort, (uint32_t)lv, true});
+            // (four levels from 2026-12-21: LESSER, STANDARD, HARDER, CLASSIC; the pictures' width across the four)
+            static const int kCardLv[4] = {Tunables::EFFORT_LESSER, Tunables::EFFORT_STANDARD, Tunables::EFFORT_HARDER, Tunables::EFFORT_CLASSIC};
+            for (int k = 0; k < 4; ++k)
+                v.push_back({kEffortName[kCardLv[k]], -0.2775f + 0.185f * (float)k, -0.045f, 0.17f, 0.062f, MenuAct::SimpleEffort, (uint32_t)kCardLv[k], true});
             v.push_back({"ALL STANDARD", 0.355f, 0.29f, 0.15f, 0.05f, MenuAct::SimpleStandard, 0, !sameRules(t, allStandard(t))});
             v.push_back({"MY SAVES", 0.355f, 0.232f, 0.15f, 0.036f, MenuAct::SavesPage, 0, true});
             v.push_back({"OTHER ROOM", -0.355f, 0.29f, 0.15f, 0.05f, MenuAct::OptBack, 0, true});
@@ -7359,6 +8092,12 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         return v;
     }
     if (a.settingsOpen && a.ptPage) {
+#ifdef _WIN32
+        if (!a.hasPassthrough) {   // (Steam Link, the colour key not set up yet: how to, in drawMenu)
+            v.push_back({"BACK", 0, -0.375f, 0.36f, 0.06f, MenuAct::Back, 0, true});
+            return v;
+        }
+#endif
         for (int m = 0; m < PT_COUNT; ++m)   // (five: PORTAL, 2026-12-14)
             v.push_back({kPtModeName[m], -0.36f + 0.18f * m, 0.15f, 0.165f, 0.065f, MenuAct::PtMode, (uint32_t)m, true});
         // (PORTAL: where it stands in the presets' place, they pick another mode anyway; its WIDTH and HEIGHT dials
@@ -7392,9 +8131,13 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         };
         row("COURT FLOOR", a.ptFloor, y0 - 1 * dy, 0, on);
         row("GLASS WALLS", a.ptGlass, y0 - 2 * dy, 1, on && a.ptMode != PT_OUTLINE);
+        #ifdef _WIN32
+        row("ROOM BRIGHTNESS", a.ptRoom, y0 - 3 * dy, 2, a.ptKey == 0);   // (the colour key: the room as it is)
+#else
         row("ROOM BRIGHTNESS", a.ptRoom, y0 - 3 * dy, 2, true);
-        v.push_back({a.ptMono ? "ROOM: GREY" : "ROOM: COLOUR", -0.19f, y0 - 4.05f * dy, 0.36f, rh, MenuAct::PtMono, 0, true});
-        v.push_back({a.ptEdges ? "OBJECT EDGES: ON" : "OBJECT EDGES: OFF", 0.19f, y0 - 4.05f * dy, 0.36f, rh, MenuAct::PtEdges, 0, true});
+#endif
+        v.push_back({ptByBlend(a) ? "ROOM: GREY N/A" : a.ptMono ? "ROOM: GREY" : "ROOM: COLOUR", -0.19f, y0 - 4.05f * dy, 0.36f, rh, MenuAct::PtMono, 0, !ptByBlend(a)});
+        v.push_back({ptByBlend(a) ? "OBJECT EDGES: N/A" : a.ptEdges ? "OBJECT EDGES: ON" : "OBJECT EDGES: OFF", 0.19f, y0 - 4.05f * dy, 0.36f, rh, MenuAct::PtEdges, 0, !ptByBlend(a)});
         v.push_back({a.ptEdgeReveal ? "ROOM AT EDGES: ON" : "ROOM AT EDGES: OFF", -0.19f, y0 - 5.05f * dy, 0.36f, rh, MenuAct::PtReveal, 0, true});
         const int ps = controls::firstSlot(btnMap(a), controls::J_PEEK, a.ctlKind);   // (PEEK's button: BUTTONS)
         if (ps < 0)
@@ -7457,14 +8200,19 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         saveBackRow(v, a, DEF_GRAPHICS, -0.39f, 0.055f);
         return v;
     }
+#ifdef _WIN32
+    const bool kOnPc = true;
+#else
+    const bool kOnPc = false;
+#endif
     if (a.settingsOpen && a.handsPage) {   // HAND SETTINGS (0.3.29): how your bare hands play, and how they are tracked
         static const char* match[3] = {"IN A MATCH: GRAB", "IN A MATCH: PINCH", "IN A MATCH: OFF"};
         static const char* mixed[3] = {"HAND + CONTROLLER: OFF", "HAND + CONTROLLER: ON", "HAND + CONTROLLER: AUTO"};
         // (four rows 0.14 apart, each with its two lines of what it does under it: drawMenuText)
         v.push_back({match[a.bareHands % 3], 0, 0.19f, 0.56f, 0.065f, MenuAct::BareHands, 0, a.hasHandTracking});
-        v.push_back({a.hasMixed ? mixed[a.bareMixed % 3] : "HAND + CONTROLLER: NOT ON THIS HEADSET", 0, 0.05f, 0.56f, 0.065f,
+        v.push_back({a.hasMixed ? mixed[a.bareMixed % 3] : kOnPc ? "HAND + CONTROLLER: NOT OVER STEAMVR" : "HAND + CONTROLLER: NOT ON THIS HEADSET", 0, 0.05f, 0.56f, 0.065f,
                      MenuAct::BareMixed, 0, a.hasMixed});
-        v.push_back({!a.hasFastHint ? "HAND TRACKING: NOT ON THIS HEADSET" : a.fastHands ? "HAND TRACKING: FAST" : "HAND TRACKING: STANDARD",
+        v.push_back({!a.hasFastHint ? kOnPc ? "HAND TRACKING: UP TO YOUR HEADSET" : "HAND TRACKING: NOT ON THIS HEADSET" : a.fastHands ? "HAND TRACKING: FAST" : "HAND TRACKING: STANDARD",
                      0, -0.09f, 0.56f, 0.065f, MenuAct::FastHands, 0, a.hasFastHint});
         v.push_back({a.bareRelease == 1 ? "RELEASE: SWING" : "RELEASE: FINGERS", 0, -0.23f, 0.56f, 0.065f, MenuAct::BareRelease, 0,
                      a.hasHandTracking});
@@ -7531,7 +8279,7 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         // (THE BALL'S WEIGHT, HEARD, 0.3.30: BALL SOUND BY SIZE beside it, the row in two)
         v.push_back({a.ballSound ? "BALL SOUND: ON - HEAR THEM COMING" : "BALL SOUND: OFF", -0.205f, -0.08f, 0.39f, 0.08f,
                      MenuAct::BallSound, 0, true});
-        v.push_back({a.ballSoundSize ? "BALL SOUND BY SIZE: ON" : "BALL SOUND BY SIZE: OFF", 0.205f, -0.08f, 0.39f, 0.08f,
+        v.push_back({a.ballSoundClassic ? "BALL SOUND: CLASSIC DEEP" : a.ballSoundSize ? "BALL SOUND BY SIZE: ON" : "BALL SOUND BY SIZE: OFF", 0.205f, -0.08f, 0.39f, 0.08f,
                      MenuAct::BallSoundSize, 0, true});
         v.push_back({a.muteAll ? "MUTE ALL: ON" : "MUTE ALL: OFF", -0.205f, -0.18f, 0.39f, 0.08f, MenuAct::MuteAll, 0, true});
         v.push_back({"MUTED PLAYERS (" + std::to_string(a.mutes.size()) + ")", 0.205f, -0.18f, 0.39f, 0.08f, MenuAct::MutedPage, 0, true});
@@ -7554,8 +8302,12 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({b, -0.19f, 0.135f, 0.20f, 0.065f, MenuAct::None, 0, true});
         v.push_back({"-", -0.335f, 0.135f, 0.07f, 0.065f, MenuAct::VolDown, 0, a.volume > 0});
         v.push_back({"+", -0.045f, 0.135f, 0.07f, 0.065f, MenuAct::VolUp, 0, a.volume < 10});
-        v.push_back({!a.hasPassthrough || a.ptFailed ? "PASSTHROUGH: N/A" : std::string("PASSTHROUGH: ") + kPtModeName[a.ptMode % PT_COUNT],
-                     0.19f, 0.135f, 0.36f, 0.065f, MenuAct::Passthrough, 0, a.hasPassthrough && !a.ptFailed});
+        bool ptSetup = false;
+#ifdef _WIN32
+        ptSetup = a.ptKeyOffer && !a.hasPassthrough;
+#endif
+        v.push_back({ptSetup ? "PASSTHROUGH: SET UP" : !a.hasPassthrough || a.ptFailed ? "PASSTHROUGH: N/A" : std::string("PASSTHROUGH: ") + kPtModeName[a.ptMode % PT_COUNT],
+                     0.19f, 0.135f, 0.36f, 0.065f, MenuAct::Passthrough, 0, ptSetup || (a.hasPassthrough && !a.ptFailed)});
         snprintf(b, sizeof b, "SOUNDS %d%%", a.soundsVolume * 10);   // GAME SOUNDS (0.3.27): the game's sounds, apart from music and voices
         v.push_back({b, -0.19f, 0.055f, 0.20f, 0.065f, MenuAct::None, 0, true});
         v.push_back({"-", -0.335f, 0.055f, 0.07f, 0.065f, MenuAct::SoundsDown, 0, a.soundsVolume > 0});
@@ -7653,7 +8405,8 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         v.push_back({a.net.online() ? "ONLINE: ON" : "ONLINE: OFF (LAN)", rx, -0.26f, bw, 0.06f, MenuAct::Online, 0, !inGame});
     }
     std::vector<LanGame> games = a.net.games();
-    for (size_t i = 0; i < games.size() && i < (spec ? 3u : 4u); ++i) {   // spectators: JOIN THIS ARENA sits below
+    size_t rows = spec ? 3u : 4u;   // spectators: JOIN THIS ARENA sits below
+    for (size_t i = 0; i < games.size() && i < rows; ++i) {
         const LanGame& lg = games[i];
         bool mine = (m == Net::Mode::Client && lg.ip == a.net.peerIp());
         char buf[64];
@@ -8059,7 +8812,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         a.optAim = next == rules ? -1 : next;
         break;
     }
-    case MenuAct::OptZone: a.optZone = (a.optZone + 1) % 3; break;       // SMALL, REGULATION, LARGE
+    case MenuAct::OptZone: a.optZone = (a.optZone + 1) % 4; break;       // SMALL, REGULATION, LARGE, CLASSIC (0.3.33)
     case MenuAct::OptGrowth: a.optGrowth = (a.optGrowth + 1) % 5; break;   // NONE, QUARTER, HALF, REGULATION, CLASSIC (0.3.32)
     case MenuAct::OptRounds: a.optRounds = std::max(1, std::min((kMaxBestOf + 1) / 2, a.optRounds + (it.ip ? 1 : -1))); break;
     case MenuAct::RoundsPad: a.roundsPad = true; a.roundsBuf.clear(); break;   // BEST OF n typed
@@ -8074,7 +8827,7 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::PadCancel: a.roundsPad = false; a.roundsBuf.clear(); break;
     case MenuAct::OptBotPlay: a.optBotPlay = 1 - (a.optBotPlay & 1); break;   // BOT STYLE: BRAWLER, DUELLIST
     case MenuAct::OptShieldSize: a.optShieldSize = (a.optShieldSize + 1) % 5; break;   // REGULATION .. DOUBLE
-    case MenuAct::OptStrike: a.optStrikeSpeed = (a.optStrikeSpeed + 1) % 4; break;   // REGULATION, FAST, FASTER, RETURNS ONLY (0.3.32)
+    case MenuAct::OptStrike: a.optStrikeSpeed = (a.optStrikeSpeed + 1) % 5; break;   // REGULATION, FAST, FASTER, RETURNS ONLY (0.3.32), THROWS AND RETURNS (0.3.33)
     case MenuAct::OptFoul: a.optFoulShift = a.optFoulShift >= 2 ? -2 : a.optFoulShift + 1; break;   // 0, LONGER 1, 2, SHORTER 2, 1
     case MenuAct::OptRoom:   // DIAMOND, FOUR CORNERS, FIREBALL BLITZ (its own defaults: knuckle guards on, no shields)
         a.optExpRoom = (a.optExpRoom + 1) % kRooms;
@@ -8145,7 +8898,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         a.optBotAdapt = false;
         break;
     case MenuAct::OptMeet:   // FIST BUMP FIRST (practice): kept at once (the owner, 2026-12-15: it didn't save)
-        a.optBotMeet = !a.optBotMeet; a.game.tun.botMeet = a.optBotMeet; saveSettings(a); break;
+        a.optBotMeet = !a.optBotMeet; ownRulesRef(a).botMeet = a.optBotMeet; saveSettings(a); break;
     case MenuAct::NewBot: newBot(a, true); break;   // NEW BOT (0.3.23): a new outfit and stance for the bots, now
     case MenuAct::BotEveryMatch: a.botEveryMatch = !a.botEveryMatch; saveSettings(a); break;   // (... or every match)
     case MenuAct::OptBack: a.rulesStep = 0; a.roundsPad = false; a.roomBallPage = false; a.roomBouncePage = false; a.roomSavesPage = false; break;
@@ -8192,7 +8945,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         a.rulesOpen = true; a.rulesStep = 1; a.rulesEdit = true; a.cardFirst = true;
         a.roundsPad = false; a.roomBallPage = false; a.roomBouncePage = false; a.roomSavesPage = false;
         a.rulesForHost = a.net.mode() == Net::Mode::Host;
-        optionsFrom(a, a.game.tun);
+        optionsFrom(a, ownRulesRef(a));
         break;
     case MenuAct::Close: a.menuOpen = false; a.nameEdit = false; a.helpOpen = false; a.settingsOpen = false; a.titleOpen = false; a.xpOpen = false; a.rulesOpen = false; a.movePlayersOpen = false; a.updateOpen = false; break;
     case MenuAct::Spectate: a.net.spectate(); a.watchIp = 0; a.menuOpen = false; break;
@@ -8273,12 +9026,16 @@ static void menuActivate(App& a, const MenuItem& it) {
         else a.optWallsLively = true;
         break;
     case MenuAct::BounceCurve: a.optCurveAssist = !a.optCurveAssist; break;   // (CURVE ASSIST, 0.3.27)
-    case MenuAct::BounceAimWalls: a.optAimOffWalls = !a.optAimOffWalls; break;   // (AIM OFF WALLS, 0.3.27)
+    case MenuAct::BounceAimWalls:   // (OFF, ON (0.3.27), SHARP (0.3.33))
+        if (!a.optAimOffWalls) { a.optAimOffWalls = true; a.optAimSharp = false; }
+        else if (!a.optAimSharp) a.optAimSharp = true;
+        else a.optAimOffWalls = a.optAimSharp = false;
+        break;
     case MenuAct::BounceGrip: a.optWallGrip = !a.optWallGrip; break;
     case MenuAct::BounceAssist: a.optBankAssist = (std::max(0, std::min(3, a.optBankAssist)) + 1) % 4; break;   // OFF .. HIGH
     case MenuAct::FeelThrow: {   // (REGULATION, NATURAL, FIRM, FULL EFFORT: FIRM (3, 0.3.27) the step between)
-        static const int kNext[4] = {1, 3, 0, 2};
-        a.optThrowPower = kNext[std::max(0, std::min(3, a.optThrowPower))];
+        static const int kNext[5] = {1, 3, 4, 2, 0};   // (CLASSIC, 0.3.33, after FULL EFFORT)
+        a.optThrowPower = kNext[std::max(0, std::min(4, a.optThrowPower))];
         break;
     }
     case MenuAct::SimpleMatch: a.optAdvanced = !a.optAdvanced; break;   // SIMPLE SETUP: a TIMED MATCH or ROUNDS
@@ -8298,7 +9055,7 @@ static void menuActivate(App& a, const MenuItem& it) {
     case MenuAct::SimpleEffort: {   // THE EFFORT CARD (0.3.30): LESSER, STANDARD or HARDER (nothing changes until START / APPLY)
         Tunables t;
         optionsInto(a, t);
-        t.setEffort((int)std::min<uint32_t>(2, it.ip));
+        t.setEffort(it.ip == (uint32_t)Tunables::EFFORT_CLASSIC ? Tunables::EFFORT_CLASSIC : (int)std::min<uint32_t>(2, it.ip));
         optionsFrom(a, t);
         break;
     }
@@ -8329,7 +9086,7 @@ static void menuActivate(App& a, const MenuItem& it) {
             if (sv.size() >= kSaveBot + 3 && sv[kSaveBot] != kSaveNoBot) {   // (the bot's, a slot saved from 0.3.32: FIST BUMP FIRST,
                                                                               // BOT STYLE, NEW BOT; a sent slot has none)
                 a.optBotMeet = sv[kSaveBot] != 0; a.optBotPlay = sv[kSaveBot + 1] & 1; a.botEveryMatch = sv[kSaveBot + 2] != 0;
-                a.game.tun.botMeet = a.optBotMeet;
+                ownRulesRef(a).botMeet = a.optBotMeet;
             }
             a.roomSavesPage = false;
             a.net.noticeLocal(("LOADED: " + std::to_string(std::min(2u, it.ip) + 1)).c_str());
@@ -8368,7 +9125,7 @@ static void menuActivate(App& a, const MenuItem& it) {
         LOGI("settings: %s's settings not kept (NO THANKS)", a.offer.name);
         closeOffer(a);
         break;
-    case MenuAct::FeelPunch: a.optKnuckleReturns = (std::max(0, std::min(3, a.optKnuckleReturns)) + 1) % 4; break;   // (REGULATION, PUNCH, FULL EFFORT, MAX EFFORT)
+    case MenuAct::FeelPunch: a.optKnuckleReturns = (std::max(0, std::min(4, a.optKnuckleReturns)) + 1) % 5; break;   // (REGULATION, PUNCH, FULL EFFORT, MAX EFFORT, CLASSIC)
     case MenuAct::BounceGutter: a.optGutter = (std::max(0, std::min(3, a.optGutter)) + 1) % 4; break;   // (THE GUTTER: OFF, 12, 25, 40 CM)
     case MenuAct::BallBack: a.roomBallPage = false; break;
     case MenuAct::BallCore: a.optBallFeel ^= BALL_CORE; break;   // (nothing changes until START / APPLY)
@@ -8545,13 +9302,17 @@ static void menuActivate(App& a, const MenuItem& it) {
         if (a.buzzClassic) classicPulse(a, a.pointerHand, 3, 1.f, 0.f);   // (one to feel it by)
         break;
     case MenuAct::BallSoundSize:   // (THE BALL'S WEIGHT, HEARD: turned on, a bounce of the largest ball and its swell, to hear it)
-        a.ballSoundSize = !a.ballSoundSize;
+        // (OFF, BY SIZE, CLASSIC DEEP, round again; 0.3.33)
+        if (a.ballSoundClassic) { a.ballSoundClassic = false; a.ballSoundSize = false; }
+        else if (a.ballSoundSize) a.ballSoundClassic = true;
+        else a.ballSoundSize = true;
         saveSettings(a);
-        LOGI("menu: ball sound by size %s", a.ballSoundSize ? "on" : "off");
+        LOGI("menu: ball sound %s", a.ballSoundClassic ? "classic deep" : a.ballSoundSize ? "by size" : "standard");
         if (a.ballSoundSize) {
-            const SoundShape sh = ballSoundShape(1.f, (a.game.tun.ballFeel & BALL_WEIGHT) != 0);
+            const bool heavy = (a.game.tun.ballFeel & BALL_WEIGHT) != 0;
+            const SoundShape sh = a.ballSoundClassic ? classicSoundShape(1.f, heavy) : ballSoundShape(1.f, heavy);
             a.audio.cue("Bounce", kBallTravelLevel, 0.f, sh);
-            a.audio.playSwell(1.f, kBallLevel * kSwellLevel, 0.f, sh.echo);
+            if (!a.ballSoundClassic) a.audio.playSwell(1.f, kBallLevel * kSwellLevel, 0.f, sh.echo);
         }
         break;
     case MenuAct::Turn: a.turnMode = (a.turnMode + 1) % 3; saveSettings(a); break;
@@ -8776,20 +9537,23 @@ static void drawEffort(App& a) {
             for (int k = 0; k < 4; ++k) if (has[lv][k]) top[k] = std::max(top[k], val[lv][k]);
         }
         static const char* kWhat[4] = {"ACTIVE A MINUTE", "THROWS A MINUTE", "ARM WORK A THROW", "FASTEST HAND"};
-        for (int lv = 0; lv < effort::kLevels; ++lv) {
+        // (five rows from 2026-12-21, CLASSIC above CUSTOM: closer together, so the notes below stay clear)
+        static const int kRowLv[effort::kLevels] = {0, 1, 2, 4, 3};
+        for (int row = 0; row < effort::kLevels; ++row) {
+            const int lv = kRowLv[row];
             const effort::Totals& t = E.level[lv];
-            const float y = 0.135f - 0.102f * (float)lv, w = 0.17f;
+            const float y = 0.135f - 0.08f * (float)row, w = 0.17f;
             for (int c = 0; c < 5; ++c) {
                 const float x = -0.36f + 0.18f * (float)c;
-                quad(x, y, w, 0.092f, 0.002f, tile);
+                quad(x, y, w, 0.074f, 0.002f, tile);
                 if (c == 0) {   // the level, its matches and time
-                    fit(effort::levelName(lv), x, y + 0.012f, 0.032f, w - 0.02f, t.seconds >= 1.0 ? white : grey);
+                    fit(effort::levelName(lv), x, y + 0.01f, 0.028f, w - 0.02f, t.seconds >= 1.0 ? white : grey);
                     const int sec = (int)t.seconds;
                     if (sec < 1) std::snprintf(l, sizeof l, "NOT PLAYED YET");
                     else if (sec < 60) std::snprintf(l, sizeof l, "%d %s  %d S", t.matches, t.matches == 1 ? "MATCH" : "MATCHES", sec);
                     else if (sec < 36000) std::snprintf(l, sizeof l, "%d %s  %d MIN", t.matches, t.matches == 1 ? "MATCH" : "MATCHES", sec / 60);
                     else std::snprintf(l, sizeof l, "%d %s  %d H", t.matches, t.matches == 1 ? "MATCH" : "MATCHES", sec / 3600);
-                    fit(l, x, y - 0.027f, 0.0135f, w - 0.02f, grey);
+                    fit(l, x, y - 0.022f, 0.0125f, w - 0.02f, grey);
                     continue;
                 }
                 const int k = c - 1;
@@ -8798,11 +9562,11 @@ static void drawEffort(App& a) {
                 else if (k == 1) num(v, sizeof v, val[lv][k], "");
                 else if (k == 2) std::snprintf(v, sizeof v, "%.0f J", val[lv][k]);
                 else std::snprintf(v, sizeof v, "%s", units::speed((float)val[lv][k], a.usUnits).c_str());
-                fit(v, x, y + 0.018f, 0.03f, w - 0.02f, has[lv][k] ? white : grey);
-                fit(kWhat[k], x, y - 0.017f, 0.0125f, w - 0.02f, grey);
+                fit(v, x, y + 0.014f, 0.026f, w - 0.02f, has[lv][k] ? white : grey);
+                fit(kWhat[k], x, y - 0.013f, 0.0115f, w - 0.02f, grey);
                 const float bw = w - 0.03f, fr = has[lv][k] && top[k] > 0 ? (float)(val[lv][k] / top[k]) : 0.f;
-                quad(x, y - 0.035f, bw, 0.006f, 0.003f, dim);
-                if (fr > 0) quad(x - bw * 0.5f + bw * fr * 0.5f, y - 0.035f, bw * fr, 0.006f, 0.004f, cyan);
+                quad(x, y - 0.028f, bw, 0.005f, 0.003f, dim);
+                if (fr > 0) quad(x - bw * 0.5f + bw * fr * 0.5f, y - 0.028f, bw * fr, 0.005f, 0.004f, cyan);
             }
         }
         text("ALL TIME, EACH MATCH AT THE EFFORT LEVEL IT WAS PLAYED AT", 0, -0.26f, 0.0135f, grey);
@@ -9159,7 +9923,8 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::MutePlayers: return "OTHER PLAYERS: HEAR THE PEOPLE YOU PLAY, OR MUTE THEM";
     case MenuAct::BallSound: return "BALL SOUND: HEAR THE BALLS THAT CAN HIT YOU AS THEY FLY,|LOUDER AS THEY COME AT YOU";
     case MenuAct::BuzzBySize: return "BUZZ: STANDARD, OR BY BALL SIZE (A BIGGER BALL BUZZES HARDER AND LONGER),|OR CLASSIC (THE BALL HUMS AS YOU SWING IT, BLOCKS BY HOW HARD THEY HIT)";
-    case MenuAct::BallSoundSize: return "BALL SOUND BY SIZE: A BIGGER BALL SOUNDS DEEPER, SOFTER|AND ECHOES MORE, AND SWELLS AS IT GROWS";
+    case MenuAct::BallSoundSize: return a.ballSoundClassic ? "CLASSIC DEEP: EVERY BALL SOUND DEEPER FROM THE START,|AND DEEPER STILL AS IT GROWS"
+                                                       : "BALL SOUND BY SIZE: A BIGGER BALL SOUNDS DEEPER, SOFTER|AND ECHOES MORE, AND SWELLS AS IT GROWS";
     case MenuAct::MuteAll: return "MUTE ALL: HEAR NOBODY'S VOICE";
     case MenuAct::MutedPage: return "MUTED PLAYERS: THE PEOPLE YOU MUTED - UNMUTE THEM HERE";
     case MenuAct::PrivateTalk: return "ROOM TALK: HOSTING, WHETHER THE PEOPLE WATCHING|CAN HEAR YOUR ROOM'S VOICE CHAT";
@@ -9223,8 +9988,8 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::OptShieldSize: return "SHIELD SIZE: HOW BIG THE SHIELDS ARE";
     case MenuAct::OptKnuckle: return "KNUCKLES: KNUCKLE GUARDS ON YOUR FISTS, TO PUNCH BALLS AWAY";
     case MenuAct::OptAim: return "AIM ASSIST: HOW MUCH A THROW IS TURNED TOWARD ITS TARGET|LOW 1.5, MEDIUM 3, HIGH 4.5 DEGREES";
-    case MenuAct::OptZone: return "STRIKE ZONE: A BALL THAT TOUCHES IT AS IT PASSES IS A STRIKE|SMALL, REGULATION OR LARGE";
-    case MenuAct::OptStrike: return "STRIKES: HOW MUCH FASTER A BALL GETS WITH EACH STRIKE|RETURNS ONLY: NOT THE THROW, ITS RETURN TO YOU (CLASSIC)";
+    case MenuAct::OptZone: return "STRIKE ZONE: A BALL THAT TOUCHES IT AS IT PASSES IS A STRIKE|SMALL, REGULATION OR LARGE (10 CM TO SPARE) - CLASSIC: NONE TO SPARE";
+    case MenuAct::OptStrike: return "STRIKES: HOW MUCH FASTER A BALL GETS WITH EACH STRIKE|THROWS AND RETURNS: BOTH, THE ORIGINAL'S (CLASSIC)";
     case MenuAct::OptGrowth: return "BALL GROWTH: HOW MUCH BIGGER A BALL GETS WITH EACH STRIKE|CLASSIC: THE ORIGINAL'S, A LITTLE LESS EACH TIME";
     case MenuAct::OptFoul:   // (UNITS: half a metre is 20 inches)
         return std::string("FOUL LINE: MOVED IN ") + (a.usUnits ? "20-INCH" : "HALF-METRE") +
@@ -9251,7 +10016,8 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::SimpleEffort:
         return ip == 0 ? "LESSER: THE STANDARD UP TO 0.3.29 - THE WALLS|TAKE MORE OF THE BALL'S SPEED"
              : ip == 1 ? "STANDARD: LIVELY WALLS - A BANK SHOT KEEPS MORE OF ITS SPEED|THROWS, PUNCHES AND AIM ASSIST AS EVER"
-                       : "HARDER: FIRM THROWS, MAX EFFORT PUNCHES, CLASSIC WALLS WITH CURVE|ASSIST, FAST STRIKES, LESS BALL GROWTH, AIM ASSIST LOW";
+             : ip == 2 ? "HARDER: FIRM THROWS, MAX EFFORT PUNCHES, CLASSIC WALLS WITH CURVE|ASSIST, FAST STRIKES, LESS BALL GROWTH, AIM ASSIST LOW"
+                       : "CLASSIC: THE ORIGINAL GAME'S RULES - CLASSIC WALLS AND BALL GROWTH,|STRIKES SPEED UP RETURNS ONLY, RETURNS FLY STRAIGHT";
     case MenuAct::SimpleMatch: return "TIMER: MOST POINTS WHEN THE CLOCK RUNS OUT WINS|ROUNDS: FIRST TO 4 POINTS WINS A ROUND";
     case MenuAct::SimpleStandard: {   // (the room on the page: THE EFFORT CARD's rooms reset their format too)
         Tunables t;
@@ -9272,13 +10038,15 @@ static std::string menuTip(const App& a, const MenuItem& it) {
     case MenuAct::BounceWalls: return "WALLS: LIVELY (THE STANDARD) - THE SIDE WALLS TAKE LESS SPEED|CLASSIC - GLANCES KEEP SPEED, SPIN LASTS - LESSER - TO 0.3.29";
     case MenuAct::BounceGrip: return "WALL GRIP: A BALL LEAVES A WALL SPINNING (NOT WITH CLASSIC)";
     case MenuAct::BounceAssist: return "BANK ASSIST: A BANK SHOT'S LAST LEG|NUDGED TOWARD THE OTHER PLAYER";
-    case MenuAct::FeelThrow: return "THROW POWER: EACH STEP ON TAKES MORE EFFORT FOR THE SAME|SPEED - NATURAL: A LIGHT THROW GOES SLOW";
-    case MenuAct::FeelPunch: return "KNUCKLE RETURNS: HOW FAST A PUNCHED BALL GOES BACK|PUNCH: YOUR PUNCH SETS THE SPEED, NOT THE INCOMING BALL";
+    case MenuAct::FeelThrow: return "THROW POWER: EACH STEP ON TAKES MORE EFFORT FOR THE SAME|SPEED - CLASSIC: THE ORIGINAL'S, THE HAND'S OWN SPEED";
+    case MenuAct::FeelPunch:   // (CLASSIC, 0.3.33: knuckles and shields as the original's)
+        return a.optKnuckleReturns == 4 ? "KNUCKLE RETURNS: CLASSIC - KNUCKLES AND SHIELDS AS THE ORIGINAL|YOUR HAND ADDS UP TO 5 M/S - KNUCKLE YOUR OWN BALL TO CALL IT HOME"
+                                        : "KNUCKLE RETURNS: HOW FAST A PUNCHED BALL GOES BACK|PUNCH: YOUR PUNCH SETS THE SPEED, NOT THE INCOMING BALL";
     case MenuAct::BounceGutter:
         return "GUTTER: A CURVED EDGE WHERE THE FLOOR AND CEILING MEET|THE SIDE WALLS - WILD ANGLES - " +
                units::shortLength(0.12, a.usUnits) + " THE STANDARD";
     case MenuAct::BounceCurve: return "CURVE ASSIST: A CURVED THROW BENDS MORE|TOWARD THE OTHER PLAYER";
-    case MenuAct::BounceAimWalls: return "AIM OFF WALLS: AIM ASSIST HELPS A BANK SHOT LAND TOO,|NOT ONLY A STRAIGHT THROW";
+    case MenuAct::BounceAimWalls: return "AIM OFF WALLS: AIM ASSIST HELPS A BANK SHOT LAND TOO,|NOT ONLY A STRAIGHT THROW - SHARP: IT PICKS MORE EXACTLY";
     // SEND MY SETTINGS (0.3.30)
     case MenuAct::SendSettings: return "SEND: TO SOMEONE IN THIS ROOM, FOR THEIR MY SAVES|THEIR GAME ASKS THEM FIRST";
     case MenuAct::SendPage:
@@ -9299,7 +10067,7 @@ static int menuIcon(const App& a, const MenuItem& it) {
         case MenuAct::OptKnuckle: return t.knuckleGuards() ? icons::Guard : icons::NoGuard;
         case MenuAct::OptShields: return t.shields ? icons::Shield : icons::NoShield;
         case MenuAct::SimpleMatch: return t.advanced ? icons::Rounds : icons::Timer;
-        case MenuAct::SimpleEffort: return icons::Effort1 + (int)std::min<uint32_t>(2, it.ip);
+        case MenuAct::SimpleEffort: return it.ip == (uint32_t)Tunables::EFFORT_CLASSIC ? icons::EffortClassic : icons::Effort1 + (int)std::min<uint32_t>(2, it.ip);
         default: return icons::None;
         }
     }
@@ -9905,7 +10673,7 @@ static void drawMenu(App& a) {
             text("WHO? PICK THE PERSON, THEN WHY", 0, 0.215f, 0.022f, white);
         }
         text("SENT TO THE PROJECT ARENA TEAM WITH THE NAMES HERE AND THE RECENT LOG", 0, -0.50f, 0.017f, grey);
-        text("MUTE SILENCES THEIR VOICE FOR YOU UNTIL YOU QUIT THE GAME", 0, -0.53f, 0.017f, grey);
+        text("MUTE SILENCES THEIR VOICE FOR YOU UNTIL YOU UNMUTE THEM", 0, -0.53f, 0.017f, grey);
     } else if (a.titleOpen && !a.helpOpen && !a.nameEdit && !a.settingsOpen) {
         if (!a.emblemTex) a.emblemTex = a.gfx.texture("open_emblem", true);
         if (a.emblemTex) {   // the emblem floats above the panel, a soft glow behind it
@@ -10022,17 +10790,25 @@ static void drawMenu(App& a) {
         text(a.btnPage ? "BUTTONS" : a.handsPage ? "HAND SETTINGS" : a.ctlPage ? "CONTROLLERS" : a.voicePage ? (a.mutedPage ? "MUTED PLAYERS" : "VOICE CHAT") : a.ptPage ? "PASSTHROUGH" : a.gfxPage ? "GRAPHICS AND VIEW" : "SETTINGS", 0, 0.29f, 0.055f, cyan);
         if (a.btnPage) {   // BUTTONS
             const float amber[4] = {1.0f, 0.75f, 0.2f, 1};
-            text("POINT AT A BUTTON TO CHANGE ITS JOB - THE TRIGGER AND MENU STAY AS THEY ARE", 0, 0.205f, 0.018f, white);
+            const bool mj = controls::menuJob(a.ctlKind);   // (a PC's Touch: MENU is one of the jobs)
+            text(mj ? "POINT AT A BUTTON TO CHANGE ITS JOB - THE TRIGGER STAYS AS IT IS"
+                    : "POINT AT A BUTTON TO CHANGE ITS JOB - THE TRIGGER AND MENU STAY AS THEY ARE", 0, 0.205f, 0.018f, white);
             if (nowSeconds() < a.btnNoteUntil) text(a.btnNote, 0, -0.32f, 0.018f, amber);
-            else text("A GRIP: TALK, PEEK, NAMES OR NOTHING - TALK, READY AND RECENTER KEEP A BUTTON", 0, -0.32f, 0.016f, grey);
+            else text(mj ? "A GRIP: TALK, PEEK, NAMES OR NOTHING - TALK, MENU, READY AND RECENTER KEEP A BUTTON"
+                         : "A GRIP: TALK, PEEK, NAMES OR NOTHING - TALK, READY AND RECENTER KEEP A BUTTON", 0, -0.32f, 0.016f, grey);
         }
         if (a.handsPage) {   // HAND SETTINGS: what each choice does, under it
             text("GRAB: CLOSE YOUR HAND ON THE BALL, OPEN IT TO THROW", 0, 0.135f, 0.016f, grey);
             text("PINCH: PINCH THE BALL TO HOLD IT - OFF: YOUR HANDS POINT AT MENUS ONLY", 0, 0.11f, 0.016f, grey);
             text("ONE HAND BARE BESIDE THE OTHER HAND'S CONTROLLER", 0, -0.005f, 0.016f, grey);
-            text("AUTO: ON WHEN ONE CONTROLLER STOPS, AS WITH A FLAT BATTERY", 0, -0.03f, 0.016f, grey);
+            bool pc = false;
+#ifdef _WIN32
+            pc = true;   // (SteamVR has neither choice, Meta's PC software the first; the menu's own gesture, as SteamVR has the other)
+            text("MENU WITH BARE HANDS: LEFT PALM TO YOU, THUMB ON THE MIDDLE FINGERTIP, HOLD", 0, 0.245f, 0.016f, cyan);
+#endif
+            text(pc && !a.hasMixed ? "STEAMVR GETS TWO CONTROLLERS OR TWO HANDS, NOT ONE OF EACH" : "AUTO: ON WHEN ONE CONTROLLER STOPS, AS WITH A FLAT BATTERY", 0, -0.03f, 0.016f, grey);
             text("FAST: YOUR HANDS TRACKED MORE OFTEN, FOR FAST THROWS", 0, -0.145f, 0.016f, grey);
-            text("IT CAN SHAKE A LITTLE AND NEEDS GOOD LIGHT - NONE WHILE HAND + CONTROLLER IS ON", 0, -0.17f, 0.016f, grey);
+            text(pc && !a.hasFastHint ? "A GAME ON THE PC CAN'T ASK FOR IT: YOUR HEADSET CHOOSES" : "IT CAN SHAKE A LITTLE AND NEEDS GOOD LIGHT - NONE WHILE HAND + CONTROLLER IS ON", 0, -0.17f, 0.016f, grey);
             text("FINGERS: THE BALL GOES ONCE YOUR FINGERS OPEN, OR YOUR HAND STOPS", 0, -0.285f, 0.016f, grey);
             text("SWING: AS YOUR SWING PEAKS OR YOUR FINGERS START TO OPEN", 0, -0.31f, 0.016f, grey);
         }
@@ -10064,6 +10840,16 @@ static void drawMenu(App& a) {
             text(a.mutedPage ? (a.mutes.empty() ? "NOBODY IS MUTED. MUTE SOMEONE FROM REPORT PLAYER"
                                                 : "KEPT ON THIS HEADSET: MUTED WHEREVER YOU MEET THEM")
                              : "ONLY PEOPLE AT YOUR ARENA CAN HEAR YOU", 0, 0.205f, 0.024f, grey);
+#ifdef _WIN32
+        if (a.ptPage && !a.hasPassthrough) {   // (what Steam Link needs: SteamVR 2.19's own words for each)
+            static const char* const how[] = {"SEE YOUR ROOM OVER STEAM LINK:",
+                "THE QUEST'S STEAM LINK APP: VERSION 2.1 OR NEWER", "(ITS BETA, FOR NOW). THEN START THE GAME AGAIN",
+                "STILL THIS PAGE WITH 2.1? WITH THE GAME RUNNING, STEAMVR'S", "VR SETTINGS > VIDEO > PER-APPLICATION VIDEO SETTINGS >",
+                "PROJECT ARENA: KEY MODE: KEY CONTENT  -  KEY COLOR: PINK"};
+            const float y[] = {0.19f, 0.10f, 0.055f, -0.06f, -0.10f, -0.14f};
+            for (int k = 0; k < 6; ++k) text(how[k], 0, y[k], k == 0 ? 0.026f : k < 3 ? 0.022f : 0.019f, k == 0 ? cyan : k < 3 ? white : grey);
+        } else
+#endif
         if (a.ptPage) {
             std::string h = kPtModeHelp[a.ptMode % PT_COUNT];
             if (a.ptMode == PT_WINDOW)   // what hides the real things inside the court (environment depth)
@@ -10086,7 +10872,7 @@ static void drawMenu(App& a) {
         // (BUTTONS: the names' and recenter's buttons as they are; the standard: LEFT STICK CLICK, B / RIGHT STICK CLICK)
         const std::string names = jobButtons(a, controls::J_NAMES, true), rec = jobButtons(a, controls::J_RECENTER, true);
         const std::string l7 = names.empty() ? std::string("PLAYERS' NAMES: NO BUTTON (SETTINGS > CONTROLLERS)") : names + ": PLAYERS' NAMES";
-        const std::string l8 = rec + ": RECENTER   MENU: GAMES";
+        const std::string l8 = rec + ": RECENTER   " + menuName(a, "MENU") + ": GAMES";
         const char* lines[] = {
             "GRAB: REACH FOR YOUR BALL, HOLD THE TRIGGER",
             "THROW: SWING AND RELEASE - FLICK TO CURVE IT",
@@ -10115,7 +10901,10 @@ static void drawMenu(App& a) {
         if (a.net.inRoom())
             snprintf(buf, sizeof buf, "YOU: %s   -   %s   -   %s", a.net.name(), a.net.status(), roomName(a.game.tun).c_str());
         else
-            snprintf(buf, sizeof buf, "YOU: %s   -   %s", a.net.name(), inLobby(a) ? "LOBBY" : a.net.status());
+        {
+            std::string at = inLobby(a) ? "LOBBY" : a.net.status();
+            snprintf(buf, sizeof buf, "YOU: %s   -   %s", a.net.name(), at.c_str());
+        }
         text(buf, 0, 0.215f, 0.026f, white);
         if (a.net.online() && !a.net.onlineReady()) {
             const float amber[4] = {1.0f, 0.75f, 0.2f, 1};
@@ -10190,7 +10979,7 @@ static void drawMenu(App& a) {
     int games = 0;
     for (size_t i = 0; i < items.size(); ++i) {
         const MenuItem& it = items[i];
-        const bool row = (it.act == MenuAct::Join || it.act == MenuAct::JoinRoom) && it.ip;
+        bool row = (it.act == MenuAct::Join || it.act == MenuAct::JoinRoom) && it.ip;
         const bool rowText = listRow(it);
         if ((it.act == MenuAct::Join || it.act == MenuAct::JoinRoom || it.act == MenuAct::Watch) && it.ip) ++games;
         const bool picked = (it.act == MenuAct::Nav && (int)it.ip == navCurrent(a)) ||
@@ -10204,7 +10993,7 @@ static void drawMenu(App& a) {
                                 return false; }()) ||
                             (it.act == MenuAct::RoomPick && (int)it.ip == roomOf(a.game.tun)) || (it.act == MenuAct::ReportWho && it.ip == a.reportWho) ||
                             (it.act == MenuAct::ReportWhy && (int)it.ip == a.reportWhy) || (it.act == MenuAct::MoveCorner && (int)it.ip == a.moveSel) || (it.act == MenuAct::PtMode && (int)it.ip == a.ptMode) || (it.act == MenuAct::PtPortal && (int)it.ip == a.ptPortal) ||
-                            (it.act == MenuAct::BtnPreset && controls::sameMap(a.btnMap, it.ip ? controls::leftHanded() : controls::standard())) ||
+                            (it.act == MenuAct::BtnPreset && controls::sameMap(btnMap(a), controls::effective(it.ip ? controls::leftHanded() : controls::standard(), a.ctlKind))) ||
                             (it.act == MenuAct::OptBot && it.ip >= 10 &&
                              (int)it.ip - 10 <= (a.optBotAdapt ? (int)std::lround(a.game.tun.botMatch) : a.optBotLevel)) ||
                             (it.act == MenuAct::OptBot && it.ip == 2 && a.optBotAdapt) ||
@@ -10769,7 +11558,9 @@ static int soundBall(const Game& g, const GameEvent& e) {
 static float grownOf(const Game& g, float scale) { return grownShare(scale, g.tun.maxBallScaleNow()); }
 static SoundShape ballShape(const App& a, int p) {   // (BALL SOUND BY SIZE off, or not a ball's: as recorded)
     if (!a.ballSoundSize || p < 0 || p >= a.game.np) return {};
-    return ballSoundShape(grownOf(a.game, a.game.pl[p].ball.scale), (a.game.tun.ballFeel & BALL_WEIGHT) != 0);
+    const float grown = grownOf(a.game, a.game.pl[p].ball.scale);
+    const bool heavy = (a.game.tun.ballFeel & BALL_WEIGHT) != 0;
+    return a.ballSoundClassic ? classicSoundShape(grown, heavy) : ballSoundShape(grown, heavy);
 }
 // a strike that grows a ball: THE SWELL at that ball, as deep as its new size. Two players: the other player's ball, by
 // the strikes against this one (the event's count); four: the ball behind it, by its owner's strikes
@@ -10865,6 +11656,10 @@ static void handleEvents(App& a) {
                 LOGI("aim off walls: %.2f ms", a.game.aimOffWallsMs);
                 a.game.aimOffWallsMs = 0.f;
             }
+            if (a.game.curveHelpMs > 0.f) {   // (CLASSIC's curve help, 0.3.33: the same)
+                LOGI("curve help: %.2f ms", a.game.curveHelpMs);
+                a.game.curveHelpMs = 0.f;
+            }
             break;
         case EventType::ThrowFail: if (mine && e.hand >= 0) haptic(a, e.hand, 0.4f, 0.06f); break;
         case EventType::Foul: a.foulFlash = 1.2f; a.foulAt = e.pos; break;
@@ -10904,8 +11699,8 @@ static void handleEvents(App& a) {
         if (a.viewing) { const Vec3 r = a.viewHead.q.rotate({1, 0, 0}); right = normalize(Vec3{r.x, 0, r.z}); }
         else { const Vec3 f = g.facing(L); right = {-f.z, 0, f.x}; }
         const Vec3 ear = a.viewing ? a.viewHead.p : g.pl[L].in.head.p;
-        a.audio.onEvent(e, ear, ours, right, !playing, ballShape(a, soundBall(g, e)));   // (THE BALL'S WEIGHT, HEARD)
-        if (e.type == EventType::Strike && a.ballSoundSize) growthSwell(a, e, ear, right, !playing);
+        a.audio.onEvent(e, ear, ours, right, !playing, a.ballSoundClassic && e.type == EventType::Strike ? SoundShape{} : ballShape(a, soundBall(g, e)));   // (CLASSIC DEEP: the strike's chime as recorded, the owner on MOJO, 2026-12-22: "the stray sounds were the sounds from getting a strike")   // (THE BALL'S WEIGHT, HEARD)
+        if (e.type == EventType::Strike && a.ballSoundSize && !a.ballSoundClassic) growthSwell(a, e, ear, right, !playing);   // (CLASSIC DEEP: no swell, nor the flight's hum lowered: the owner on MOJO, 2026-12-22, "the word deep or some sound like it is playing in the background")
     }
 }
 
@@ -10938,6 +11733,8 @@ static void updateSides(App& a) {
         a.sideNation[p] = here ? avatar::nationOf(d) : 0;
         raw[p] = here ? (avatar::nationOf(d) ? avatar::nationOf(d) : avatar::sideColorOf(d) ? avatar::rawNationOf(d) : 0) : 0;
     }
+    static const char* shotSide = std::getenv("PA_SHOTSIDE");   // (pictures only, PA_SHOTSIDE=N: blue's end in SIDE COLOR N,
+    if (shotSide) raw[0] = avatar::kSideBase + std::max(1, atoi(shotSide)) - 1;   // 1 RED .. 12 WHITE; read once)
     avatar::sideColors(raw[0], raw[1], a.sideRGB);
     a.nationsOn = a.sideNation[0] || a.sideNation[1];   // (a country: its flags, its name)
     a.sidesOn = raw[0] || raw[1];                         // (a country or a SIDE COLOR: the ends' colours)
@@ -11007,6 +11804,28 @@ static const CrowdInfo* crowdNow(const App& a) { return a.testCrowdOn ? &a.testC
 // blended parts cost the PICO 4 3 to 7 times what they cost MOJO. The boards still a draw each, as they were: the batch's
 // colours are 8 bits, and theirs came out a level lighter over the whole board. Nothing of one face covers another, and
 // a face's flags and text don't overlap)
+// THE QUEUE on the big screen (the owner, 2026-12-23: "the queue list should be above on the jumbotron"): who plays next,
+// in order, "NEXT: X   THEN: Y" (four in line in a room for four); empty when nobody waits, and in a replay
+static std::string queueLine(const App& a, bool* mine = nullptr) {
+    if (mine) *mine = false;
+    if (a.rpPass) return "";
+    std::string who[4];
+    const RoomInfo* rm = a.net.inRoom() ? &a.net.room() : a.spectating && a.watchIp ? &a.watchRoom : nullptr;
+    if (a.shotQueue >= 0) { who[0] = "YOU"; who[1] = "SPARKY"; if (mine) *mine = true; }   // (pictures: --queue)
+    else if (rm)
+        for (const RoomInfo::Member& m : rm->members) {
+            if (m.queuePos < 0 || m.queuePos > 3) continue;
+            const bool me = m.id == a.net.session();
+            const char* n = rm->nameOf(m.id);
+            who[m.queuePos] = me ? "YOU" : n ? n : "A PLAYER";
+            if (me && mine) *mine = true;
+        }
+    std::string t;
+    static const char* const kPlace[4] = {"NEXT: ", "THEN: ", "3RD: ", "4TH: "};
+    for (int k = 0; k < 4; ++k)
+        if (!who[k].empty()) t += (t.empty() ? "" : "   ") + std::string(kPlace[k]) + who[k];
+    return t;
+}
 static void drawJumbotron(App& a) {
     const Game& g = a.game;
     const float white[4] = {1, 1, 1, 1}, grey[4] = {0.70f, 0.74f, 0.80f, 1}, board[4] = {0.004f, 0.008f, 0.02f, 0.92f};
@@ -11017,6 +11836,10 @@ static void drawJumbotron(App& a) {
     const CrowdInfo* crowd = a.rpPass ? nullptr : crowdNow(a);
     struct Flag { int nation; Pose at; } flags[8];
     int nFlags = 0;
+    bool queueMine = false;
+    const std::string queue = queueLine(a, &queueMine);   // (each face's bottom row, only while someone waits)
+    const float queueH = std::min(0.13f, 2.95f / (0.75f * std::max<size_t>(1, queue.size())));
+    const float queueC[4] = {1.0f, 0.85f, 0.3f, 1};
     a.gfx.uiBegin();
     for (int f = 0; f < 4; ++f) {
         const Quat q = Quat::axisAngle({0, 1, 0}, f * kPi * 0.5f);
@@ -11024,6 +11847,11 @@ static void drawJumbotron(App& a) {
         const bool flip = q.rotate({1, 0, 0}).x < -0.5f;   // (this face's left is the orange end)
         auto at = [&](float u, float v, float w = 0.f) { return Pose{q, c + q.rotate({u, v, w})}; };
         a.gfx.drawPanel(Mat4::fromPose(at(0, 0), {3.15f, 1.55f, 1}), board);   // (now: the batch's text over it after)
+        if (!queue.empty()) {
+            const float row[4] = {0.02f, 0.03f, 0.06f, 0.95f};
+            a.gfx.uiQuad(Mat4::fromPose(at(0, -0.685f, 0.002f), {3.05f, 0.16f, 1}), row);
+            a.gfx.uiText(queue, at(0, -0.685f, 0.004f), queueH, queueMine ? queueC : white);
+        }
         char buf[48];
         a.gfx.uiText("-", at(0, 0.42f, 0.004f), 0.22f, grey);
         for (int s = 0; s < 2; ++s) {
@@ -11054,10 +11882,11 @@ static void drawJumbotron(App& a) {
                 const float bar[4] = {a.sideRGB[p][0], a.sideRGB[p][1], a.sideRGB[p][2], 0.95f};
                 a.gfx.uiQuad(Mat4::fromPose(at(s ? 0.08f : -0.08f, -0.58f + 0.5f * h, 0.003f), {0.08f, h, 1}), bar);
             }
-            a.gfx.uiText("HYPE", at(0, -0.66f, 0.004f), 0.05f, grey);
+            if (queue.empty()) a.gfx.uiText("HYPE", at(0, -0.66f, 0.004f), 0.05f, grey);   // (the queue's row there)
         } else if (!a.rpPass && (a.net.online() || a.testCrowdOn)) {
-            a.gfx.uiText("FOLLOW LIVE ON YOUR PHONE", at(0, -0.60f, 0.004f), 0.045f, grey);
-            a.gfx.uiText(kCrowdSite, at(0, -0.68f, 0.004f), 0.055f, white);
+            const float up = queue.empty() ? 0.f : 0.24f;   // (over the queue's row)
+            a.gfx.uiText("FOLLOW LIVE ON YOUR PHONE", at(0, -0.60f + up, 0.004f), 0.045f, grey);
+            a.gfx.uiText(kCrowdSite, at(0, -0.68f + up, 0.004f), 0.055f, white);
         }
     }
     a.gfx.uiEnd();
@@ -11082,6 +11911,16 @@ static void stepRopeFx(App& a, float dt, bool fromGame);
 // then, of 30%: "very lovely so that is a good default"
 static const float kMusicFull = 0.11f;
 
+// a practice or a lesson held while your avatar builder, TUNING or its menu is up: no step of the game, its balls stand where
+// they were (stepFrame). Never a room you host, nor the lobby's bots
+static bool gameHeld(const App& a) {
+    if (a.trainer.active()) {   // (SOUND STUDIO: its moment plays on with its page open)
+        const bool mid = a.trainer.phase == training::Phase::Play || a.trainer.phase == training::Phase::Countdown;
+        return a.builderOpen || a.tuneOpen || (a.menuOpen && mid && !a.studioOn);
+    }
+    return (a.builderOpen || a.tuneOpen || (a.menuOpen && a.titleOpen)) && a.net.mode() != Net::Mode::Host && !inLobby(a);
+}
+
 static void updateFlightSound(App& a) {
     a.audio.setFlightLevel(a.ballSound ? 1.f : 0.f);
     const Game& g = a.game;
@@ -11089,7 +11928,9 @@ static void updateFlightSound(App& a) {
     struct Cand { int key; FlightParams f; };
     Cand c[kMaxPlayers + kMaxPlayers * Game::kMaxFire];
     int n = 0;
-    const bool listening = a.ballSound && !a.viewing && !a.spectating && !inLobby(a) && !a.net.localWaiting() && L >= 0 && L < g.np &&
+    // (held: a ball standing still on its way to you kept its whoosh until the menu closed; astrobleem, the avatar builder
+    // opened from FIREBALL BLITZ, 2026-12-27)
+    const bool listening = a.ballSound && !gameHeld(a) && !a.viewing && !a.spectating && !inLobby(a) && !a.net.localWaiting() && L >= 0 && L < g.np &&
                            g.alive(L);
     if (listening) {
         const Pose& head = g.pl[L].in.head;
@@ -11101,7 +11942,7 @@ static void updateFlightSound(App& a) {
             const Ball& b = g.pl[p].ball;
             if (b.state == BallState::Flying && !b.fouled && !b.homing && !b.scored && hurts(b)) {
                 c[n] = {p, flightParams(b.pos, b.vel, head.p, r)};
-                if (a.ballSoundSize) c[n].f.deep = semitoneRate(ballShape(a, p).semitones);   // (THE BALL'S WEIGHT, HEARD)
+                if (a.ballSoundSize && !a.ballSoundClassic) c[n].f.deep = semitoneRate(ballShape(a, p).semitones);   // (THE BALL'S WEIGHT, HEARD)
                 ++n;
             }
         }
@@ -11153,7 +11994,7 @@ static void updateCrowd(App& a, float dt) {
         li.room = (uint8_t)roomOf(g.tun);
         li.roundsToWin = (uint8_t)(g.tun.advanced ? g.tun.roundsToWinNow() : 0);
         li.timeSecs = (uint16_t)std::max(0.f, std::min(65535.f, g.tun.advanced ? g.tun.advancedRoundTime : g.tun.basicMatchTime));
-        li.effort = (uint8_t)(1 + std::max(0, std::min(3, g.tun.effortNow())));
+        li.effort = (uint8_t)(1 + std::max(0, std::min(4, g.tun.effortNow())));   // (5 CLASSIC, 2026-12-21)
         if (g.np == 4) {   // FOUR CORNERS and FIREBALL BLITZ: all four players, for The Crowd's page (0.3.23)
             li.np = 4;
             li.room = (uint8_t)(g.tun.experimental ? 1 + g.tun.expRoom : 0);   // (kRoomTitle: 2 FOUR CORNERS, 3 FIREBALL BLITZ)
@@ -11493,6 +12334,35 @@ static float blinkAt(int key, double t) {
     return best;
 }
 
+// THE SOLVED RIG KEPT FOR ITS FRAME: solveRig works the arms round the body out again at every call, and a frame drew each
+// body up to eight times (two eyes, two passes, and again in the floor), all with one answer (sampled: a quarter of what
+// was left of the CPU's drawing, 2026-12-24). Kept while the state's clock, the arms' size and everything solveRig reads
+// of the input are the same; anything else is worked out as before
+static bool sameForRig(const PlayerInput& x, const PlayerInput& y) {
+    auto v = [](const Vec3& a, const Vec3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    auto pose = [&](const Pose& a, const Pose& b) {
+        return v(a.p, b.p) && a.q.x == b.q.x && a.q.y == b.q.y && a.q.z == b.q.z && a.q.w == b.q.w;
+    };
+    if (!pose(x.head, y.head) || x.headTracked != y.headTracked || std::memcmp(&x.avatar, &y.avatar, sizeof x.avatar) != 0) return false;
+    for (int h = 0; h < 2; ++h) {
+        const HandInput &a = x.hand[h], &b = y.hand[h];
+        if (!pose(a.grip, b.grip) || a.tracked != b.tracked || a.bare != b.bare || a.resting != b.resting || a.holding != b.holding) return false;
+    }
+    return true;
+}
+static unsigned long long g_rigSolves = 0;   // (the perf line's and the bench's count)
+static avatar::Rig rigOf(App& a, int key, const PlayerInput& in, const avatar::RigState& st) {
+    App::SolvedRig& c = a.solvedRigs[key];
+    if (!st.started || c.at != st.time || c.armScale != st.armScale || !sameForRig(c.in, in)) {
+        c.rig = avatar::solveRig(in, in.avatar, &st);
+        c.in = in;
+        c.at = st.started ? st.time : -1.0;
+        c.armScale = st.armScale;
+        ++g_rigSolves;
+    }
+    return c.rig;
+}
+
 // Body (torso, neck, head and its parts, arms) for one player; `pre` places it (miniatures, the builder mirror),
 // preMirror when `pre` has a negative determinant. Hands are drawn by the caller.
 // (THE MIRROR'S FIGURE IN ITS LIGHTER TRIANGLES, mirrorLight: the lower body's parts, the skirt, shorts or trousers; the
@@ -11509,6 +12379,8 @@ static bool bodyPart(const char* m) {
 // kOwnForearmClear. Mask 0: the arms worked out (for the cuffs), nothing drawn
 static float g_ownForearm = 0.14f;   // (m: from the forearm's end toward the elbow; --forearm M for pictures)
 static int g_ownForeDrawn = 0;   // (the hands whose forearm the last foreOnly call drew: 1 left, 2 right; CLASSIC's cuff's tail)
+static constexpr float kAsterForeSlim = 0.79f;   // (THE SHIELDCASTER's fitted cuff: your forearm in it this wide,
+static constexpr Vec3 kAsterForeShift{0.006f, 0.008f, 0.f};   // and moved this far onto its middle, right hand; by eye)
 static constexpr float kOwnForearmClear = 0.12f;   // (m: none of it nearer your eyes; 0.20 until ARM GAP)
 static constexpr float kOwnForearmShortest = 0.07f;   // (m: shorter than this, none: the taper alone would show)
 static constexpr float kOwnForearmTaper = 0.05f;   // (m: its last 5 cm drawn in to a rounded, darkened end)
@@ -11534,17 +12406,181 @@ static constexpr float kClassicWomanCuff = 1.f;
 // toward the elbow it goes, and how far inside it the arm is kept (m, before classicCuffWide)
 static constexpr float kClassicBandFront = 0.0340f, kClassicBandBack = 0.0360f, kClassicBandT0 = -0.0120f;
 static constexpr float kClassicCuffLen = 0.047f, kClassicArmInside = 0.002f;
+// the CONTROLLER's glove sleeve, for the forearm drawn in under it (m, times the build's arm): inside its front and
+// back, its front edge along the forearm from its end, and how far toward the elbow (2026-12-21, fitted by eye on
+// MOJO's Touch Plus in the builder)
+// the bell cuffs round a controller, for the forearm drawn in under them (m; make_props.py live_gauntlet's sizes, a few
+// millimetres inside): at the wrist, in the bell by whose it is (REGALIA has STRIKER's, GRAPPLER TITAN's, ARC CLAW
+// PHANTOM's), and how far toward the elbow
+static constexpr float kBellFront = 0.034f, kBellStriker = 0.040f, kBellTitan = 0.048f, kBellPhantom = 0.036f, kBellLen = 0.080f;
+static bool roundGauntlet(const App& a, int k, int h, bool bare = false);
+static bool strappedHand(const App& a, int k, int h, bool bare);
+// THE WRIST STRAP's back end round the forearm, the forearm's own size under it, how far it is drawn in (m)
+static constexpr float kStrapFore = 0.031f, kStrapIn = 0.0275f, kStrapLen = 0.055f;
+static float kCtlSleeveFront = 0.024f, kCtlSleeveBack = 0.026f, kCtlSleeveT0 = -0.010f, kCtlSleeveLen = 0.100f;
+// YOUR CUFF OFF YOUR OWN SHIELD (first worked out for the Shieldcaster's fitted cuff; every gauntlet's since 2026-12-27:
+// astrobleem, on every one but GRAPPLER with CLASSIC RULES off: the cuff and the forearm in it stood through the raised
+// shield's glass): the way your cuff and forearm run from the wrist, kept on the hand's side of the shield's place
+// (limit: how far it may lean toward the glass; a wide bell's rim needs it straighter)
+static Vec3 ownCuffAxis(const App& a, const HandInput& hand, int h, Vec3 straight, Vec3 axis, float limit) {
+    const Pose plate = hand.grip * a.game.shieldLocal(h);
+    Vec3 n = plate.q.rotate({0, 1, 0});
+    if (dot(hand.grip.p - plate.p, n) < 0.f) n = -n;   // toward the glove
+    constexpr float ease = 0.08f;
+    const float approach = dot(axis, n);
+    if (approach >= limit + ease) return axis;
+    const float d = std::max(0.f, approach - (limit - ease));
+    const float target = limit + d * d / (4.f * ease);
+
+    // A cos(t) + B sin(t) is the component in the plate normal at bend t.
+    straight = normalize(straight);
+    const float A = dot(straight, n);
+    Vec3 side = axis - straight * dot(axis, straight);
+    if (length2(side) < 1.e-8f) side = straight * A - n;
+    side = normalize(side);
+    const float B = dot(side, n);
+    const float span = std::sqrt(A * A + B * B);
+    if (span < 1.e-6f) return axis;
+    const float t = std::atan2(B, A) + std::acos(clampf(target / span, -1.f, 1.f));
+    const Vec3 safe = straight * std::cos(t) + side * std::sin(t);
+
+    // With the hands together both sleeves would otherwise converge. At
+    // deep bends, turn each one out along the plate, preserving clearance.
+    const float s = clampf((-approach - 0.28f) / 0.65f, 0.f, 1.f);
+    const float turn = deg2rad(h ? -33.f : 33.f) * s * s * (3.f - 2.f * s);
+    const Vec3 flared = Quat::axisAngle(n, turn).rotate(safe);
+
+    // Keep the elbow's outward motion as the wrists roll together.
+    // Fade this in from 35 mm of approach to 84 mm (the wrist-to-plate
+    // distance). Limit the gain near a perpendicular arm, where the
+    // elbow's projection onto the plate can vanish or reverse.
+    const Vec3 lateral = normalize(cross(n, flared)) * (h ? -1.f : 1.f);
+    const float bend = clampf((-approach - 0.25f) / 0.35f, 0.f, 1.f);
+    const float carry = std::min(1.25f, 1.f + (1.f + approach) * (2.f / 3.f));
+    const float out = dot(lateral, axis) * bend * bend * (3.f - 2.f * bend) * carry;
+    if (out <= 0.f) return flared;
+    // Reconstruct a unit axis on the same cone, without moving the wrist.
+    const float radius = std::sqrt(1.f - target * target);
+    const Vec3 along = normalize(flared - n * target);
+    // Keep at least half of the in-plane component along the sleeve.
+    // Otherwise an almost folded wrist has an unbounded turn rate as
+    // the lateral component reaches the radius.
+    const float across = std::min(out, 0.8660254f * radius);   // sin(60 degrees)
+    const float forward = std::sqrt(radius * radius - across * across);
+    return n * target + lateral * across + along * forward;
+}
+#if defined(PA_ASTER_QUEST_PORT)
+static double asterMirrorDisplayFrame(const App& a, const AvatarDesc& look, double now) {
+    constexpr int kGrappler = 4;   // the one fitted Aster/Grappler slot
+    return avatar::gauntletOf(look) == kGrappler ? (a.lastTime > 0.0 ? a.lastTime : now) : -1.0;
+}
+static const float* asterMirrorForearmTwist(App& a, const PlayerInput& in, const avatar::Rig& rig,
+                                              const avatar::Rig& canonical, double mirrorTime, float (&visual)[64]) {
+    if (!(mirrorTime >= 0.0)) return rig.twisted ? rig.twist : nullptr;
+    auto& state = a.asterMirrorVisualRoll;
+    const auto sample = state.begin(mirrorTime);
+    std::memcpy(visual, rig.twist, sizeof visual);
+    bool enabled = rig.twisted;
+    for (int h = 0; h < 2; ++h) {
+        if (!in.headTracked || !in.hand[h].tracked || !rig.arm[h] ||
+            !std::isfinite(rig.roll[h]) || !std::isfinite(canonical.roll[h]) ||
+            !std::isfinite(rig.pivotWeight[h])) continue;
+        const float roll = state.update(h, sample, rig.roll[h], canonical.roll[h], rig.pivotWeight[h]);
+        visual[(2 + h) * 4 + 3] = roll;
+        enabled = enabled || std::fabs(roll) > 1e-4f;
+    }
+    return enabled ? visual : nullptr;
+}
+#endif
+
+// OFF ITS OWN SHIELD (0.3.33): player p's raised shields in g told to the body's rig, before it is stepped (the elbow keeps
+// its forearm out of them); g null (no court's body): none
+static void notePanes(avatar::RigState& st, const Game* g, int p) {
+    for (int h = 0; h < 2; ++h) {
+        auto& pane = st.pane[h];
+        pane.up = g && p >= 0 && p < kMaxPlayers && g->pl[p].hands[h].shieldUp;
+        pane.soon = pane.up || (g && p >= 0 && p < kMaxPlayers && g->tun.shields && g->pl[p].ball.state == BallState::Held &&
+                                g->pl[p].ball.heldHand == h);
+        if (!pane.soon) continue;
+        const Vec3 half = g->tun.shieldHalfNow();
+        pane.at = g->shieldLocal(h);
+        pane.hx = half.x;
+        pane.hz = half.z;
+    }
+}
+static constexpr float kCuffLean = -0.22f, kCuffLeanWide = 0.03f;   // (YOUR CUFF OFF YOUR OWN SHIELD: ownCuffAxis's limit)
 static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, const Mat4& pre, bool preMirror, bool lod,
-                           float flash, int swingKey = -1, const Game* court = nullptr, int foreOnly = -1) {
+                           float flash, int swingKey = -1, const Game* court = nullptr, int foreOnly = -1,
+                           avatar::RigState* eyeCuff = nullptr, int eyeCuffMask = 0   // (YOUR CUFF OFF YOUR OWN SHIELD)
+#if defined(PA_ASTER_QUEST_PORT)
+                           , int asterOwnCuffMask = 0
+#endif
+) {
     avatar::RigState& rs = a.rigStates[swingKey >= 0 ? swingKey : team];   // (THE REACH: its own, once a frame)
     if (a.shotArmScale > 0) rs.armScale = a.shotArmScale;   // (pictures: sized before the posture is worked out)
     const double now = nowSeconds();
     // XR and spectator frames set lastTime before any eye or pass. Keep the
     // skinned top and its later additive piping on the same spring sample.
-    avatar::stepRig(rs, in, in.avatar, now, a.lastTime > 0 ? a.lastTime : now, !lod);
+    // The frame's time, not the clock's: a headset takes 8 to 10 ms over a frame's two eyes and two passes, and by the
+    // clock stepRig took each for a new frame, so every body's posture was worked out four times a frame, and four more
+    // for its reflection: over half the CPU's drawing (sampled; the owner's match in THE SQUARE, 2026-12-24, 81-85 fps).
+    // Both eyes now see the one posture too
+    double rigTime = a.lastTime > 0 ? a.lastTime : now;
+#if defined(PA_ASTER_QUEST_PORT)
+    const double mirrorTime = swingKey == kMirrorRig && foreOnly < 0 ? asterMirrorDisplayFrame(a, in.avatar, now) : -1.0;
+    if (mirrorTime >= 0.0) rigTime = mirrorTime;
+#endif
+    // A REFLECTION in the floor takes its player's own posture, not one worked out again: the player's is stepped here (the
+    // reflection is drawn first), and the body's own draw finds it done for this frame
+    const int ofKey = swingKey >= kFloorRig && swingKey < kFloorRig + 0x100000               ? swingKey - kFloorRig
+                      : swingKey >= kReplayFloorRig && swingKey < kReplayFloorRig + 0x100000 ? swingKey - kReplayFloorRig + kReplayRig
+                                                                                             : -1;
+    if (ofKey >= 0) {
+        avatar::RigState& own = a.rigStates[ofKey];
+        if (a.shotArmScale > 0) own.armScale = a.shotArmScale;
+        notePanes(own, court, team);
+        avatar::stepRig(own, in, in.avatar, rigTime, a.lastTime > 0 ? a.lastTime : rigTime, true);
+        rs.armScale = own.armScale;
+        if (!rs.started || rs.time != own.time) rs = own;
+    } else {
+        notePanes(rs, foreOnly >= 0 ? nullptr : court, team);
+        avatar::stepRig(rs, in, in.avatar, rigTime, a.lastTime > 0 ? a.lastTime : rigTime, !lod);
+    }
     if (a.shotArmScale > 0) rs.armScale = a.shotArmScale;
-    avatar::Rig rig = avatar::solveRig(in, in.avatar, &rs);
+    const int rigKey = ofKey >= 0 ? ofKey : swingKey >= 0 ? swingKey : team;
+    avatar::Rig rig = rigOf(a, rigKey, in, a.rigStates[rigKey]);
     avatar::noteArms(rs, rig, in);   // (THE WRIST BENDS: each arm as drawn, for its hand's cuff)
+    const avatar::Rig* skinRig = &rig;
+    const float* bodyTwist = rig.twisted ? rig.twist : nullptr;
+#if defined(PA_ASTER_QUEST_PORT)
+    avatar::Rig mirrorRig;
+    float mirrorTwist[64];
+    if (mirrorTime >= 0.0) {
+        mirrorRig = avatar::mirrorArmVisuals(in.avatar, rig, a.asterMirrorArms, mirrorTime);
+        skinRig = &mirrorRig;
+        bodyTwist = asterMirrorForearmTwist(a, in, mirrorRig, rig, mirrorTime, mirrorTwist);
+    }
+#endif
+    // YOUR CUFF OFF YOUR OWN SHIELD: your own arms' lines, turned (cuffU), and the turn told to your cuffs (eyeCuff)
+    Vec3 cuffU[2];
+    bool cuffTurned[2] = {false, false};
+    if (foreOnly >= 0 && eyeCuff) {
+        *eyeCuff = rs;
+        for (int k = 0; k < 2; ++k) {
+            if (!(eyeCuffMask & (1 << k)) || !rs.foreKnown[k]) continue;
+            const Vec3 d = rig.fore[k].a - rig.fore[k].b;
+            if (length2(d) < 1.e-8f) continue;
+            const Vec3 base = normalize(d);
+            const int gk = avatar::gauntletOf(in.avatar);
+            bool wideBell = gk == 1 || gk == 4 || gk == 6;   // (TITAN, GRAPPLER, REGALIA)
+#if defined(PA_ASTER_QUEST_PORT)
+            wideBell = wideBell && !(asterOwnCuffMask & (1 << k));   // (GRAPPLER's fitted cuff is slim)
+#endif
+            cuffU[k] = ownCuffAxis(a, in.hand[k], k, rig.foreLine[k], base, wideBell ? kCuffLeanWide : kCuffLean);
+            cuffTurned[k] = true;
+            if (length2(cuffU[k] - base) > 1.e-10f) eyeCuff->foreTurnTo[k] = in.hand[k].grip.q.conj().rotate(cuffU[k]);
+        }
+    }
     // CLASSIC's CUFF (the owner, 2026-12-17: "Slimmer"): each forearm's last few centimetres drawn in under the cuff, so
     // the cuff can be as slim as the arm and none of it comes through, whatever the build's mesh or the wrist's bend
     float armFit[24] = {};
@@ -11556,13 +12592,59 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
             const Vec3 d = f.a - f.b;   // (wrist -> elbow)
             const float len = length(d);
             if (!rig.arm[k] || len < 1e-4f) continue;
-            const Vec3 u = d / len;
+            const Vec3 u = cuffTurned[k] ? cuffU[k] : d / len;
             float* F = armFit + 12 * k;
             F[0] = f.b.x; F[1] = f.b.y; F[2] = f.b.z; F[3] = (kClassicBandFront - kClassicArmInside) * wide;
             F[4] = u.x; F[5] = u.y; F[6] = u.z; F[7] = kClassicCuffLen;
             F[8] = float(k ? avatar::BONE_FORE_R : avatar::BONE_FORE_L);
             F[9] = kClassicBandT0;
             F[10] = (kClassicBandBack - kClassicArmInside) * wide;
+            armFitOn = true;
+        }
+    } else if (avatar::gauntletOf(in.avatar) == 3) {   // (the CONTROLLER's glove: its sleeve as wide as the forearm, so
+        // the skin came through it in jagged patches; the owner, 2026-12-21, in the builder's mirror: "a visibly missing
+        // gap in the arm". The forearm's last kCtlSleeveLen drawn in under the sleeve, whatever the build)
+        const float wide = avatar::buildOf(in.avatar.build).arm;
+        for (int k = 0; k < 2; ++k) {
+            const avatar::Bone& f = rig.fore[k];
+            const Vec3 d = f.a - f.b;
+            const float len = length(d);
+            if (!rig.arm[k] || len < 1e-4f) continue;
+            const Vec3 u = cuffTurned[k] ? cuffU[k] : d / len;
+            float* F = armFit + 12 * k;
+            F[0] = f.b.x; F[1] = f.b.y; F[2] = f.b.z; F[3] = kCtlSleeveFront * wide;
+            F[4] = u.x; F[5] = u.y; F[6] = u.z; F[7] = kCtlSleeveLen;
+            F[8] = float(k ? avatar::BONE_FORE_R : avatar::BONE_FORE_L);
+            F[9] = kCtlSleeveT0;
+            F[10] = kCtlSleeveBack * wide;
+            if (strappedHand(a, 3, k, in.hand[k].bare)) {   // (THE WRIST STRAP, not the glove's sleeve)
+                F[3] = 0.024f * wide;
+                F[7] = kStrapLen;
+                F[10] = kStrapIn * wide;
+            }
+            armFitOn = true;
+        }
+    } else if (avatar::plateGauntlet(avatar::gauntletOf(in.avatar))) {   // (THE CUFF ON THE ARM: round a controller or a
+        // bare hand, the bell stands on the forearm's line, but a sleeve is wider than its wrist and lies to one side of
+        // its bone, so it came through the bell's edge: drawn in to the middle of the bell, as it is made
+        // (make_props.py live_gauntlet), out to its own width past the rim)
+        const int gk = avatar::gauntletOf(in.avatar);
+        for (int k = 0; k < 2; ++k) {
+            const avatar::Bone& f = rig.fore[k];
+            const Vec3 d = f.a - f.b;
+            const float len = length(d);
+            if (!rig.arm[k] || len < 1e-4f || !roundGauntlet(a, gk, k, in.hand[k].bare)) continue;
+#if defined(PA_ASTER_QUEST_PORT)
+            if (asterOwnCuffMask & (1 << k)) continue;   // (the Shieldcaster's fitted cuff: slimmed for it below)
+#endif
+            const Vec3 u = cuffTurned[k] ? cuffU[k] : d / len;
+            const float back = gk == 1 || gk == 4 ? kBellTitan : gk == 2 || gk == 5 ? kBellPhantom : kBellStriker;
+            float* F = armFit + 12 * k;
+            F[0] = f.b.x; F[1] = f.b.y; F[2] = f.b.z; F[3] = std::max(kBellFront, back - 0.006f);
+            F[4] = u.x; F[5] = u.y; F[6] = u.z; F[7] = kBellLen;
+            F[8] = float(k ? avatar::BONE_FORE_R : avatar::BONE_FORE_L);
+            F[9] = -0.010f;
+            F[10] = back;
             armFitOn = true;
         }
     }
@@ -11574,8 +12656,17 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
             const avatar::Bone& f = rig.fore[k];
             const Vec3 d = f.a - f.b;   // (wrist -> elbow)
             const float len = length(d);
-            const Vec3 u = len > 1e-4f ? d / len : Vec3{0, 0, 1};
-            const Vec3 w = f.b, elbow = f.a;   // (where the mirror's ends: the cuff turns about it, THE WRIST BENDS)
+            Vec3 u = len > 1e-4f ? d / len : Vec3{0, 0, 1};
+            const Vec3 bare = u;
+            if (cuffTurned[k]) u = cuffU[k];   // (YOUR CUFF OFF YOUR OWN SHIELD: the cuff's own line)
+#if defined(PA_ASTER_QUEST_PORT)
+            const bool inAster = cuffTurned[k] && (asterOwnCuffMask & (1 << k));
+#endif
+            const Vec3 w = f.b;   // (where the mirror's ends: the cuff turns about it, THE WRIST BENDS)
+            // (the elbow on the line the forearm is drawn along, past its end: in the Shieldcaster's cuff the real one is off
+            // that line, and with the wrist folded by the face it came before the end: the sleeve was drawn out to it in a
+            // long dark spike; the owner's pictures on MOJO, 2026-12-25)
+            const Vec3 elbow = w + u * len;
             // (ARM GAP, the owner on MOJO, 2026-12-14 night: "no forearm" in her own cuffs: a hand held up near the face
             // brought the forearm's far end within kOwnForearmClear of the eyes, and the whole forearm was left out. Now
             // it is drawn shorter instead, ending where it would come that near; left out only when too short to show)
@@ -11588,6 +12679,15 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
             for (int b = 0; b < avatar::BONE_COUNT; ++b) foreBones[k][b] = none(elbow);   // (the elbow's end closes)
             const int fb = k ? avatar::BONE_FORE_R : avatar::BONE_FORE_L;
             foreBones[k][fb] = rig.skin[fb];
+            if (cuffTurned[k]) foreBones[k][fb] = Mat4::fromPose({fromTo(bare, u), w}) * Mat4::fromPose({Quat{}, w * -1.f}) * rig.skin[fb];
+#if defined(PA_ASTER_QUEST_PORT)
+            if (inAster) {   // (turned about the wrist onto the cuff's line, and slimmed to run inside it)
+                const Quat toAxis = fromTo({0, 0, 1}, u);
+                const Vec3 mid = w + in.hand[k].grip.q.rotate({(k ? 1.f : -1.f) * kAsterForeShift.x, kAsterForeShift.y, kAsterForeShift.z});
+                foreBones[k][fb] = Mat4::fromPose({toAxis, mid}) * Mat4::fromPose({Quat{}, {}}, {kAsterForeSlim, kAsterForeSlim, 1.f}) *
+                                   Mat4::fromPose({toAxis.conj() * fromTo(bare, u), {}}) * Mat4::fromPose({Quat{}, w * -1.f}) * rig.skin[fb];
+            }
+#endif
             const Vec3 end = w + u * L;
             foreCut[k][0] = u.x; foreCut[k][1] = u.y; foreCut[k][2] = u.z; foreCut[k][3] = dot(u, end);
             foreCut[k][4] = end.x; foreCut[k][5] = end.y; foreCut[k][6] = end.z; foreCut[k][7] = kOwnForearmTaper;
@@ -11610,6 +12710,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
     int nationDecals = 0;
     Mat4 nationBox[2];
     GLuint nationTex = 0;
+    float nationPatch[4] = {0, 0, 0, 0};
     if (!lod && foreOnly < 0 && avatar::nationOf(in.avatar)) {
         const bool fem = avatar::bodyType(in.avatar) == 1;
         const int suit = avatar::uniform(in.avatar).suit;   // (the jersey; with COUNTRY KIT = MY OUTFIT, your own suit)
@@ -11691,6 +12792,8 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
             {17, false, false, -154.1f, -2.1f, {-0.080f, -0.1874f, -0.1455f}, 0.050f},   // PELURU TUXEDO, masculine, crest
             {20, true, false, -178.8f, -48.3f, {0.080f, -0.1098f, -0.1552f}, 0.055f},    // CHERRY POODLE SKIRT, feminine, crest
             {20, false, false, 163.6f, -10.1f, {0.080f, -0.1427f, -0.1534f}, 0.055f},    // CHERRY POODLE SKIRT, masculine, crest
+            {26, true, false, -150.0f, -30.0f, {-0.112f, -0.110f, -0.140f}, 0.045f},     // JUNGLE CROP TOP, feminine, crest
+            {26, false, false, -150.0f, -8.0f, {-0.115f, -0.140f, -0.130f}, 0.045f},     // JUNGLE CROP TOP, masculine, crest
         };
         for (const FlagSpot& s : kFlagSpots) {
             if (s.suit != suit || s.fem != fem) continue;
@@ -11702,6 +12805,10 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
         nationBox[1] = box(crestAt, crestSize, crestSize / 1.5f, crestDepth);
         nationTex = a.gfx.texture(avatar::nation(avatar::nationOf(in.avatar))->flag, true);
         nationDecals = 2;
+        if (const int n = avatar::nationOf(in.avatar); avatar::isTeam(n)) {   // (a team's: a sewn patch, edged in its trim)
+            for (int c = 0; c < 3; ++c) nationPatch[c] = std::pow(avatar::nation(n)->kit[1][c] / 255.f, 2.2f);
+            nationPatch[3] = 1.f;
+        }
     }
     static std::vector<avatar::PartDraw> list;
     list.clear();
@@ -11772,7 +12879,10 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
         float swing4[4] = {0, 0, 0, 0};
         float rain8[8];
         applyLook(dp, L);
-        if (armFitOn) dp.armFit = armFit;   // (CLASSIC's CUFF: the forearms drawn in under it)
+        // (CLASSIC's CUFF: the forearms drawn in under it; never hair, whose own bones have the forearms' numbers but whose
+        // points are the head's: with a forearm level across the body its spikes were pulled a metre out toward the wrong
+        // place; the owner's screenshot, 2026-12-24, 19:34)
+        if (armFitOn && !(p.flags & avatar::PART_HAIR)) dp.armFit = armFit;
         const float partEnd = disS > 0.f ? solidEnd(it->second) : 1e9f;
         if (disS > 0.f && bodyPart(p.model) && (p.flags & avatar::PART_SKINNED) && !(p.flags & avatar::PART_HAIR) && partEnd <= legEnd + 0.10f) {
             rain8[0] = partEnd; rain8[1] = 0.f; rain8[2] = rainT; rain8[3] = disS;
@@ -11794,15 +12904,15 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
         if (p.flags & avatar::PART_NEON)
             for (int k = 0; k < 3; ++k) dp.emissiveAdd[k] += L.ch[avatar::CH_GLOW][k] * 0.35f;
         if (p.flags & avatar::PART_SKINNED) {
-            dp.bones = rig.skin;
+            dp.bones = skinRig->skin;
             dp.skinBothSides = !dp.distant && !std::strncmp(p.model, "av_top_", 7);   // (ARM GAP: the bent elbow's skin)
             if (p.flags & avatar::PART_CHEST_MOTION) dp.chestMotion = rs.chest.offset;
             if (p.flags & avatar::PART_BEARD_MOTION) dp.beardMotion = length2(g_shotBeard) > 0.f ? g_shotBeard : rs.beard.out;
             if (rig.bent) dp.pelvis = &rig.pelvis;   // (THE REACH: the waist)
-            if (rig.twisted && !a.noTwist) dp.twist = rig.twist;   // (FOREARM TWIST)
+            if (bodyTwist && !a.noTwist) dp.twist = bodyTwist;   // (FOREARM TWIST)
             auto sw = a.swishShapes.find(it->first);
             if (sw != a.swishShapes.end()) {   // (TENNIS SKIRT / KILT: its swing, and the hem lifted as it swings out)
-                const avatar::Swish& s = sw->second.kind == 4 ? rs.cape : rs.swish;   // (the HOPLITE CLOAK's cloak: its own)
+                const avatar::Swish& s = sw->second.kind >= 4 ? rs.cape : rs.swish;   // (the HOPLITE CLOAK's cloak, the HOODIE's strings: their own)
                 const float x = a.shotSwishOn ? a.shotSwish[0] : s.x, z = a.shotSwishOn ? a.shotSwish[1] : s.z;
                 const float len = std::max(0.1f, (sw->second.waistY - sw->second.hemY) * 0.6f);
                 swing4[0] = x; swing4[1] = z; swing4[2] = a.shotSwishOn ? a.shotSwish[2] : s.twist;
@@ -11825,6 +12935,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
             dp.decal[0] = nationBox[0];
             dp.decal[1] = nationBox[1];
             dp.decalTex = nationTex;
+            std::memcpy(dp.patch, nationPatch, sizeof nationPatch);
         }
         if (p.flags & avatar::PART_PULSE) dp.uvOff[1] = wrapUV(-(nowSeconds() - a.startTime) * 1.6);   // ~40 cm/s
         Mat4 swing[avatar::BONE_COUNT], model = pre * p.m;   // (hair: its own bones, the first 7; the renderer reads them all)
@@ -12064,6 +13175,8 @@ static void loadAvatar(App& a) {
 // choices that set the whole look (PRESET, its COUNTRY and COUNTRY KIT, BODY TYPE, BUILD). Each row is its name over
 // < VALUE >.
 static const float kBRow0 = 0.325f, kBRowH = 0.076f, kBLabelUp = 0.032f, kBArrow = 0.165f, kBValueW = 0.27f;
+// a row's swatch or flag: over the middle of its > button, clear of it and of the row above's
+static const float kBSwatchUp = 0.037f, kBSwatch = 0.022f, kBFlagH = 0.025f;
 static const float kBColX[2] = {-0.205f, 0.205f};            // (the right panel's two columns)
 static const float kBHalfW = 0.435f, kBHalfWL = 0.23f, kBTop = 0.52f;
 struct BuilderRow { avatar::Field f; int col, row; };
@@ -12169,6 +13282,12 @@ static void placeBuilder(App& a, const Pose& head) {
 }
 
 static void openBuilder(App& a, const PlayerInput& in) {
+#if defined(PA_ASTER_QUEST_PORT)
+    if (!a.builderOpen && !a.tuneOpen) {
+        a.asterMirrorArms = {};
+        a.asterMirrorVisualRoll = {};
+    }
+#endif
     placeBuilder(a, in.head);
     a.builderOpen = true;
     a.mirrorBack = false;
@@ -12344,28 +13463,46 @@ static float grappleOpen(float trigger) {
     const float t = clampf((trigger - 0.05f) / 0.80f, 0.f, 1.f);
     return t * t * (3.f - 2.f * t);
 }
-// ...the tether, from E (the emitter, in gm's frame: the left hand's mirrored) to the held ball
-static void drawGrappleTether(App& a, const Mat4& gm, const Vec3& E, const DrawParams& dp, int pass, float trigger,
-                              bool left) {
+// ...the tether, from E (gm's frame: the left hand's mirrored) past c1 and c2 to the held ball's near side. SUBTLE (the
+// owner, 2026-12-24, with GRAPPLER on MOJO: the beam "runs through the fingers ... where is it coming from?", "from the
+// same aster as the shield projection ... but the tractor beam needs a way more subtle beam than right now"): a thread
+// a fifth as thick and a third as bright, a faint spark at its root
+// (none is drawn for now: the owner, 2026-12-24, on MOJO: "The subtle beam to the ball doesn't make sense, it actually
+// looks fine for now with just the ball in that location, take the new beam out for now")
+static constexpr bool kTetherShown = false;
+static constexpr float kTetherWide = 0.0045f, kTetherGlow = 0.34f, kTetherSpark = 0.007f;
+static constexpr int kTetherBits = 16;
+static void drawGrappleTether(App& a, const Mat4& gm, const Vec3& E, const Vec3& c1, const Vec3& c2, const DrawParams& dp, int pass,
+                              float trigger, bool left) {
     const float t = grappleOpen(trigger);
     if (pass != 1 || t < 0.02f || !a.grappleBeam.valid()) return;
     static const float white[4] = {1, 1, 1, 1};
     const float* glow = dp.channels ? dp.channels[avatar::CH_GLOW] : white;
     DrawParams pp;
     pp.mirrored = dp.mirrored;
-    for (int c = 0; c < 3; ++c) pp.tintMul[c] = glow[c] * (0.7f + 0.6f * t);
-    pp.uvOff[1] = wrapUV(-(nowSeconds() - a.startTime) * 2.4);   // the plasma running out along the tether
+    for (int c = 0; c < 3; ++c) pp.tintMul[c] = glow[c] * kTetherGlow * t;
+    pp.alphaMul = 0.6f;
+    pp.uvOff[1] = wrapUV(-(nowSeconds() - a.startTime) * 1.2);   // (running out along the tether)
     Vec3 B = a.game.holdLocal(left ? 0 : 1);   // (the held ball, in the grip's space; gm mirrors the left hand's)
     if (left) B.x = -B.x;
-    const Vec3 D = B - E;
-    const float L = length(D);
-    if (L < 0.02f) return;
-    const float w = 0.020f * t;
-    a.gfx.draw(a.grappleBeam, gm * Mat4::fromPose({fromTo({0, 0, -1}, D / L), E}, {w, w, L}), pp, pass);
-    if (!a.grappleFlare.valid()) return;
-    a.gfx.draw(a.grappleFlare, gm * Mat4::fromPose({Quat{}, E}, {0.013f * t, 0.013f * t, 0.013f * t}), pp, pass);
-    pp.alphaMul = 0.8f;
-    a.gfx.draw(a.grappleFlare, gm * Mat4::fromPose({Quat{}, B}, {0.056f * t, 0.056f * t, 0.056f * t}), pp, pass);
+    const Vec3 in = c2 - B;
+    const float L = length(in);
+    if (length(B - E) < 0.02f || L < 0.01f) return;
+    B = B + in * (std::min(a.game.tun.projectileRadius * 0.92f, L * 0.8f) / L);
+    auto at = [&](float u) {
+        const float v = 1.f - u;
+        return E * (v * v * v) + c1 * (3 * v * v * u) + c2 * (3 * v * u * u) + B * (u * u * u);
+    };
+    Vec3 p = E;
+    for (int i = 1; i <= kTetherBits; ++i) {
+        const Vec3 q = at(float(i) / kTetherBits), d = q - p;
+        const float l = length(d);
+        if (l > 1e-5f)
+            a.gfx.draw(a.grappleBeam, gm * Mat4::fromPose({fromTo({0, 0, -1}, d / l), p}, {kTetherWide * t, kTetherWide * t, l}), pp, pass);
+        p = q;
+    }
+    if (a.grappleFlare.valid())
+        a.gfx.draw(a.grappleFlare, gm * Mat4::fromPose({Quat{}, E}, {kTetherSpark * t, kTetherSpark * t, kTetherSpark * t}), pp, pass);
 }
 static void drawGrapple(App& a, int k, const Mat4& gm, const Mat4& fist, const DrawParams& dp, int pass, float trigger,
                         bool left, bool tether) {
@@ -12379,7 +13516,10 @@ static void drawGrapple(App& a, int k, const Mat4& gm, const Mat4& fist, const D
     }
     // (CLASSIC: no tether: its prongs hold the ball out in front, so a tether to the palm drew a second, empty glowing
     // ball under the hand, through the fingers, whenever its trigger was held: a bare hand closed; the grader, 2026-12-17)
-    if (tether && k != gauntletfx::kClassicGauntlet) drawGrappleTether(a, gm, avatar::fistPose().transform(G.emit), dp, pass, trigger, left);
+    if (tether && kTetherShown && k != gauntletfx::kClassicGauntlet) {
+        const Vec3 E = avatar::fistPose().transform(G.emit);
+        drawGrappleTether(a, gm, E, E, E, dp, pass, trigger, left);
+    }
 }
 
 // the lancer's sections that are its controller and its fist (tools/blender/make_props.py lancer(); a model's sections are
@@ -12536,13 +13676,126 @@ static void openHand(Pose J[], float o) {
     for (int m : {6, 11, 16, 21}) chain(m + 1, m + 4, o);
     chain(3, 5, 0.5f * o);
 }
+// THE INDEX'S WAY FROM THE TRIGGER TO POINTING, as Quest gives it round a Touch Plus (18 hands in MOJO's log, 2026-12-27):
+// how far it is curled in all, in degrees, and the turns of its three bending joints from the joint before each (the
+// right hand's; the left's mirrored). The other three fingers never leave the closed hand's there
+struct IndexTurn { float curl; Quat q[3]; };
+static const IndexTurn kIndexWay[] = {
+    {118.f, {{-0.2570f, -0.0107f, 0.0186f, 0.9662f}, {-0.4417f, 0.0300f, -0.0410f, 0.8957f}, {-0.3078f, -0.0320f, -0.0336f, 0.9503f}}},
+    {100.f, {{-0.3792f, -0.0090f, 0.0018f, 0.9253f}, {-0.2721f, 0.0168f, -0.0225f, 0.9619f}, {-0.2072f, -0.0310f, -0.0332f, 0.9772f}}},
+    {86.f, {{-0.3676f, -0.0099f, 0.0009f, 0.9299f}, {-0.2274f, -0.0011f, -0.0217f, 0.9736f}, {-0.1459f, -0.0215f, -0.0364f, 0.9884f}}},
+    {72.f, {{-0.3469f, 0.0002f, 0.0192f, 0.9377f}, {-0.1716f, 0.0003f, -0.0256f, 0.9848f}, {-0.0971f, -0.0237f, -0.0410f, 0.9941f}}},
+    {61.f, {{-0.3321f, 0.0073f, 0.0322f, 0.9427f}, {-0.1315f, 0.0012f, -0.0283f, 0.9909f}, {-0.0623f, -0.0252f, -0.0443f, 0.9968f}}},
+    {24.f, {{-0.2778f, 0.0329f, 0.0786f, 0.9568f}, {0.0127f, 0.0046f, -0.0375f, 0.9992f}, {0.0622f, -0.0303f, -0.0555f, 0.9961f}}}};
+// hand h's index in J curled that far along that way, the rest of J as it is
+static void poseIndex(int h, float curl, Pose J[]) {
+    const int n = (int)(sizeof kIndexWay / sizeof kIndexWay[0]);
+    curl = clampf(curl, kIndexWay[n - 1].curl, kIndexWay[0].curl);
+    int i = 0;
+    while (i < n - 2 && curl < kIndexWay[i + 1].curl) ++i;
+    const float t = (kIndexWay[i].curl - curl) / (kIndexWay[i].curl - kIndexWay[i + 1].curl);
+    for (int k = 0; k < 4; ++k) {   // (the metacarpal's child, and on to the tip, which never turns)
+        Quat q = k < 3 ? nlerp(kIndexWay[i].q[k], kIndexWay[i + 1].q[k], t) : Quat{};
+        if (h == 0) { q.y = -q.y; q.z = -q.z; }
+        const Pose P = refJoint(h, 6 + k), C = refJoint(h, 7 + k);
+        J[7 + k] = {J[6 + k].q * q, J[6 + k].p + J[6 + k].q.rotate(P.q.conj().rotate(C.p - P.p))};
+    }
+}
+// THE INDEX COMES UP TO THE KNUCKLE GUARD, NOT THROUGH IT (the owner, 2026-12-27: "There really isn't a reason they need
+// to extend that far when the player opens their hand"; and of a first try that bent every finger back toward the closed
+// hand: "many faults including the fun we watch our fingers reach out and mess with the shield. I demonstrate how a
+// slight reduction in distance the finger is allowed to extend would fix this"): your own index, where the headset has it
+// past the glass, tilted down at its knuckle alone, as straight as it was, till its tip is just behind it. Eased in, so it
+// follows your finger all the way and never snaps; on the trigger it stays where it is (a degree or two). Every other
+// finger and the thumb are the headset's
+static Mat4 manHandOf(const Pose J[livehand::kJoints]);
+static constexpr float kIndexBehind = 0.001f, kIndexEase = 0.003f;   // (its armour to the glass; how softly it is held)
+static void fingersInsideGuard(const App& a, int h, Pose J[]) {
+    if (!a.game.tun.knuckleGuards() && !a.shotKnuckles) return;   // (KNUCKLE GUARDS off: nothing to stay behind)
+    const int k = avatar::gauntletOf(a.myAvatar);
+    const Mat4 M = avatar::bodyType(a.myAvatar) == 0 ? manHandOf(J) : Mat4::identity();   // (A MAN'S HAND: drawn larger)
+    // the fingertip's armour from the tip's joint (gauntlet_K_live_<side>_a, 2026-12-27): the plates' end, top and pad;
+    // the grapples' claw too, its back and its point
+    static const Vec3 kTip[4] = {{0, 0.0085f, -0.0075f}, {0, 0.001f, -0.0070f}, {0, 0.012f, -0.0015f}, {0, -0.0037f, -0.0162f}};
+    const int tips = k == 4 ? 4 : 2;
+    auto room = [&](const Pose F[]) {   // (F: the index's proximal, middle, distal and tip)
+        auto at = [&](const Vec3& p) {
+            Vec3 q = mulPoint(M, p);
+            if (h == 0) q.x = -q.x;
+            return insideCtlShield(q - kGuardOut);
+        };
+        float least = std::min(at(F[1].p), at(F[2].p)) - 0.010f;   // (a joint, its armour 10 mm round it)
+        for (int i = 0; i < tips; ++i) least = std::min(least, at(F[3].transform(kTip[i])));
+        return least;
+    };
+    Pose rest[livehand::kJoints];
+    std::memcpy(rest, J, sizeof(Pose) * 7);
+    poseIndex(h, kIndexWay[0].curl, rest);
+    const float hold = std::min(kIndexBehind, room(rest + 7) - 0.003f);   // (nearer than that on the trigger already: about as near)
+    const float now = room(J + 7), x = (now - hold) / kIndexEase;
+    if (x > 8.f) return;   // (well behind it: as the headset has it)
+    const float want = hold + kIndexEase * (x < -30.f ? 0.f : std::log1p(std::exp(x)));
+    float lo = 0.f, hi = 75.f;
+    Pose F[livehand::kJoints];
+    for (int i = 0; i < 14; ++i) {
+        const float mid = 0.5f * (lo + hi), th[3] = {mid, 0.f, 0.f};
+        std::memcpy(F + 7, J + 7, sizeof(Pose) * 4);
+        bendFinger(F, 7, th);
+        (room(F + 7) < want ? lo : hi) = mid;
+    }
+    const float th[3] = {hi, 0.f, 0.f};
+    bendFinger(J, 7, th);
+}
+#ifdef _WIN32
+// ON A PC, YOUR HAND AS ROUND A QUEST'S CONTROLLER, the same on every connection (the owner, 2026-12-27: "The air link and
+// steam link performed differently like the thumbs went way up and out on one and the way the fingers responded to
+// lighter touch on the triggers"). Neither runtime gives Quest's fingers: Meta's has no CONFORMING_TO_CONTROLLER (a fist
+// through the handle, "some extra grip that is extra to say the least"; its index is -6 or 8 degrees lifted, 51 touching
+// and on to 141 pulled, never between, her log), and SteamVR's leave the controller. So the hand is drawn from what both
+// say alike: a finger on the trigger or not, how far it is pulled, the thumb on the controller or not. The palm and the
+// three fingers round the grip never leave the closed hand's, as on Quest; the index goes Quest's own way (kIndexWay), at
+// rest on the trigger where her own lay on MOJO (74 and 80 degrees), closing as it is pulled; the thumb lies on top, or
+// lifted stands close beside the controller, as in her clip of MOJO that night. A touch is on or off: eased over
+static constexpr float kIndexRest = 80.f;
+static float g_thumbUp[4] = {40.f, 0.f, 20.f, 0.f};   // (lifted: its base and then its next joint, each about grip Z and X, degrees)
+static void handRoundController(int h, float index, float pull, float thumb, Pose J[]) {   // (index, thumb: 0 on it to 1 lifted)
+    for (int j = 0; j < livehand::kJoints; ++j) J[j] = refJoint(h, j);
+    for (int i = 0; i < 2; ++i) {
+        const int j0 = 2 + i;
+        const Quat q = Quat::axisAngle({0, 0, 1}, deg2rad(g_thumbUp[2 * i] * thumb * (h == 0 ? -1.f : 1.f))) *
+                       Quat::axisAngle({1, 0, 0}, deg2rad(g_thumbUp[2 * i + 1] * thumb));
+        const Vec3 p = J[j0].p;
+        for (int j = j0; j <= 5; ++j) J[j] = {q * J[j].q, p + q.rotate(J[j].p - p)};
+    }
+    const float on = kIndexRest + (118.f - kIndexRest) * clampf(pull, 0.f, 1.f);
+    poseIndex(h, on + (24.f - on) * index, J);
+}
+static void ownHandOnPc(App& a, int h, XrTime t) {
+    const float pull = getFloat(a, a.trigger, a.handPath[h]);
+    const bool index = pull > 0.02f || getBool(a, a.triggerTouch, a.handPath[h]);
+    const bool thumb = getBool(a, a.thumbTouch, a.handPath[h]) || getBool(a, a.thumbClick, a.handPath[h]);
+    const float dt = clampf((float)((double)(t - a.handAt[h]) * 1e-9), 0.f, 0.1f), k = 1.f - std::exp(-dt / 0.045f);
+    a.handAt[h] = t;
+    a.indexLift[h] += ((index ? 0.f : 1.f) - a.indexLift[h]) * k;
+    a.thumbLift[h] += ((thumb ? 0.f : 1.f) - a.thumbLift[h]) * k;
+    handRoundController(h, a.indexLift[h], pull, a.thumbLift[h], a.liveJoint[h]);
+    if (!a.throwLog && !a.devMode) return;
+    a.indexLifts[h] += a.indexOn[h] && !index; a.thumbLifts[h] += a.thumbOn[h] && !thumb;
+    a.indexOn[h] = index; a.thumbOn[h] = thumb;
+    a.pullMost[h] = std::max(a.pullMost[h], pull);
+    if (t - a.handLogAt[h] < 5000000000LL) return;
+    LOGI("PC hand (%s): trigger %s, pulled to %.2f, lifted %d times; thumb %s, lifted %d times", h ? "right" : "left",
+         index ? "touched" : "not touched", a.pullMost[h], a.indexLifts[h], thumb ? "on" : "off", a.thumbLifts[h]);
+    a.handLogAt[h] = t; a.pullMost[h] = 0.f; a.indexLifts[h] = a.thumbLifts[h] = 0;
+}
+#endif
 // hand h's joints as drawn (h: 0 left, 1 right): the headset's (live), else the owner's with this trigger and grip
 // (each to 1/32, so the players' hands in the same pose are posed once); a grapple gauntlet's opened with the trigger,
 // but never your own where the headset poses it: your fingers stay round the controller as they are (the owner,
 // 2026-12-02, of the claws opening on her own hand: "not sure if this would add confusion to the controllers or not";
 // on keeping her own fingers and the others seeing the claws open, "yes")
 static void handJoints(const App& a, int h, bool live, float trigger, float squeeze, bool grapple,
-                       Pose J[livehand::kJoints], float open = 0.f) {
+                       Pose J[livehand::kJoints], float open) {
     static const float kIndex[3] = {11.9f, -1.5f, -1.1f}, kOpen[3] = {-10.f, -14.f, -7.f};
     static const float kMiddle[3] = {1.8f, 5.5f, 3.9f};
     const float t = std::round(clampf(trigger, 0.f, 1.f) * 32.f) / 32.f;
@@ -12562,6 +13815,18 @@ static void handJoints(const App& a, int h, bool live, float trigger, float sque
     }
     // (BARE HANDS: a bare hand posed, anyone's but your own as the headset gives it, opened `open` of the way: bareOpen)
     if (!live) openHand(J, std::max(grapple ? grappleOpen(t) : 0.f, open));
+}
+// EVERYONE'S OWN CONTROLLER: the fingers opened as far as this kind needs (ctl_kinds.h). The game's own models' triggers
+// don't move, so the index closes a third as far as on one that does
+static void ctlOpenFingers(Pose J[], int kind, float trigger) {
+    static const int kFirst[4] = {7, 12, 17, 22};
+    static const float kIndex[3] = {11.9f, -1.5f, -1.1f};   // (handJoints')
+    for (int f = 0; f < 4; ++f) {
+        const float o = (float)ctlkind::kKinds[kind].open[f];
+        float th[3] = {o, o, o};
+        for (int i = 0; i < 3 && f == 0; ++i) th[i] -= 0.65f * clampf(trigger, 0.f, 1.f) * kIndex[i];
+        bendFinger(J, kFirst[f], th);
+    }
 }
 // BARE HANDS: how far a bare hand posed from its grip is drawn open (its grip read open: as far as a relaxed open hand,
 // its fingers not quite straight; closed on the ball: as round the controller). Your own hand as the headset gives it
@@ -12607,13 +13872,20 @@ static Model* posedHand(App& a, int side, const Pose J[livehand::kJoints], HandL
 }
 // the armour's two parts' joints (gauntlet_K_live_<side>_<a|b>: each vertex on one of these, by its place in the list)
 static const int kArmourBones[2][9] = {{1, 2, 3, 4, 7, 8, 9, 11, -1}, {12, 13, 14, 17, 18, 19, 22, 23, 24}};
-// a style drawn round the controller in hand h: its armour there, the hand's model, and the controller's, one the hand
-// is known to fit (the Touch Plus, as the CONTROLLER's posed hand: other controllers keep the fists until one is)
-static bool roundGauntlet(const App& a, int k, int h, bool bare = false) {
-    // (BARE HANDS: round the hand itself, with or without a controller's model: none is drawn in it)
-    return avatar::plateGauntlet(k) && ((a.ctlModel[h & 1].valid() && a.ctlPosedHand.valid()) || bare) &&
+// a style drawn on the hand's joints (its armour there and the hand's model), the controller in it where one fits. With
+// any other controller, or none known (Quest 2, Quest Pro, a PC), the same hand with no controller in it. Until 0.3.33
+// those headsets drew the older closed fists, everybody's, which carry no shield caster (the owner, 2026-12-27: "we
+// wanted them on every one of them")
+static bool roundGauntlet(const App& a, int k, int h, bool) {
+    return avatar::plateGauntlet(k) &&
            a.liveHand[h & 1].valid() && a.liveArmour[k][h & 1][0].valid() && a.liveArmour[k][h & 1][1].valid();
 }
+#ifdef PA_ASTER_QUEST_PORT
+// (wherever the gauntlet is the round one: the caster sits on its plate, whatever the hand holds)
+static bool asterQuestHardwareFits(const App& a,int k,int h,bool bare) {
+    return a.asterQuestModels.ready && asterQuest::wears(k) && roundGauntlet(a,k,h,bare);
+}
+#endif
 // ...and the arm's end in it (avatar.cpp: the forearm meets the hand's wrist, 2 cm on from it along the forearm, as THE
 // LIVE HAND's): set once the controller's model is in (roundGauntlet) and when it changes
 static void setRoundWrist(App& a, int h) {
@@ -12646,8 +13918,11 @@ static int talkLitPart(const App& a, int h) {   // ... the part of hand h's cont
 }
 // the controller in hand h (at: its grip frame), its trigger and grip button pressed as far as the player's; its own
 // materials: none of the avatar's colours, pattern, rim or prints. own: your own hand, live (THE TALK BUTTON LIT)
-static void drawControllerAt(App& a, const Mat4& at, const DrawParams& dp, int pass, int h, float trigger,
+static void drawControllerAt(App& a, const CtlShown& shown, const Mat4& at, const DrawParams& dp, int pass, int h, float trigger,
                              float squeeze, bool own = false) {
+    if (!shown.m || !shown.m->valid()) return;
+    static const GltfRig kStill{};   // (the game's own models: their triggers and buttons don't move)
+    const GltfRig& rig = shown.rig ? *shown.rig : kStill;
     DrawParams cdp = dp;
     for (int c = 0; c < 4; ++c) { cdp.tintMul[c] = 1.f; cdp.emissiveAdd[c] = 0.f; cdp.rim[c] = 0.f; }
     cdp.channels = nullptr;
@@ -12663,15 +13938,15 @@ static void drawControllerAt(App& a, const Mat4& at, const DrawParams& dp, int p
     cdp.decals = 0;
     if (h == 0) cdp.mirrored = !dp.mirrored;   // (the left one in the left hand's own frame, not mirrored)
     Mat4 cb[9];
-    if (a.ctlRig[h & 1].count) {
-        gltfRigBones(a.ctlRig[h & 1], trigger, squeeze, cb);
+    if (rig.count) {
+        gltfRigBones(rig, trigger, squeeze, cb);
         cdp.bones = cb;
     }
-    a.gfx.draw(a.ctlModel[h & 1], at, cdp, pass);
+    a.gfx.draw(*shown.m, at, cdp, pass);
     Mat4 lb[9];
     Vec3 c;
     const int part = pass == 1 && own ? talkLitPart(a, h) : GltfRig::PART_NONE;
-    if (part && a.ctlRig[h & 1].count && gltfPartBones(a.ctlRig[h & 1], trigger, squeeze, part, 1.12f, lb, &c)) {
+    if (part && rig.count && gltfPartBones(rig, trigger, squeeze, part, 1.12f, lb, &c)) {
         // (THE TALK BUTTON LIT: that part alone, a little larger, its light added over it)
         const float k = 0.30f + 0.70f * talkPulse();
         DrawParams gp = cdp;
@@ -12679,7 +13954,7 @@ static void drawControllerAt(App& a, const Mat4& at, const DrawParams& dp, int p
         gp.forceShader = SH_ADDITIVE;
         for (int i = 0; i < 4; ++i) gp.tintMul[i] = 0.f;
         for (int i = 0; i < 3; ++i) gp.emissiveAdd[i] = kTalkGold[i] * 0.85f * k;
-        a.gfx.draw(a.ctlModel[h & 1], at, gp, 1);
+        a.gfx.draw(*shown.m, at, gp, 1);
         a.talkLitAt = mulPoint(at, c);
         a.talkLitT = nowSeconds();
     }
@@ -12753,7 +14028,12 @@ static Mat4 plateCuffAt(int k, bool man, float wide) {
 // player's already (replays too). ClassicHeld: that ball in the grip's frame (the right hand's: the left's x mirrored,
 // as gm is), its radius as drawn (0: no ball held in this hand), how far the prongs have closed on it (the catch's
 // glide into the cradle, GAUNTLET FX: they close as it arrives), and whose hand it is (the cradle's place recorded)
-struct ClassicHeld { Vec3 at{0, 0, 0}; float r = 0.f, shut = 1.f; int p = -1, h = 0; };
+struct ClassicHeld {
+    Vec3 at{0, 0, 0}; float r = 0.f, shut = 1.f; int p = -1, h = 0;
+    int who = -1;        // whose hand, holding or not (p: only holding)
+    Vec3 rest{0, 0, 0};  // the held ball's place in the hand (`at` without THE BALL'S WEIGHT)
+    float full = 0.f;    // its radius in the rules
+};
 // HOW FAR AHEAD (the owner, 2026-12-17, her labelled reference: the held ball ahead of the hand between the prongs, "a
 // rough guide", hers to tune in the headset): the cradle (the held ball, the three prongs and their ring) is drawn this
 // many metres further out along its axis than classic_gauntlet.py made it (CRADLE_AT, HUB_BACK: the ball's back 4.6 cm
@@ -12917,8 +14197,25 @@ static float classicJawOpen(float trigger, float squeeze, bool bare) {
 // player p's ball, if hand h (gripping at `grip`, g's world) holds it, as the jaws clamp it: where it is drawn in the hand
 // (BALL FEEL WEIGHT HEAVY: a little behind it), its radius as drawn (GLOW TRUE SIZE: its glow at the size it hits, 80%
 // of the glow as it was), and the catch's glide (glide: g is the match on the court; a replay's ball doesn't glide)
+// how far a ball of radius r held at `at` (the grip's space) is moved to stand clear of the shield's pane there, off its
+// own side of it
+static Vec3 shieldClear(const Pose& pane, const Vec3& at, float r) {
+    constexpr float kGap = 0.006f;
+    const Vec3 n = pane.q.rotate({0, 1, 0});
+    const float d = dot(at - pane.p, n), need = r + kGap - std::fabs(d);
+    return need > 0.f ? n * (d < 0.f ? -need : need) : Vec3{0, 0, 0};
+}
+// ...and one that trails the hand (THE CLASSIC HOLD'S FLOAT), stopped at the raised shield's pane instead of going through
+// it: `at` its place, `off` how far from it
+static Vec3 trailClear(const Pose& pane, const Vec3& at, const Vec3& off, float r) {
+    const Vec3 n = pane.q.rotate({0, 1, 0});
+    const float d = dot(at - pane.p, n), side = d < 0.f ? -1.f : 1.f;
+    const float least = std::min(r + 0.006f, std::fabs(d)), is = dot(at + off - pane.p, n) * side;
+    return is < least ? off + n * (side * (least - is)) : off;
+}
 static ClassicHeld classicHeldBall(const App& a, const Game& g, int p, int h, const Pose& grip, bool glide) {
     ClassicHeld r;
+    r.who = p;
     r.h = h;   // (which hand, held or not: CLASSIC's catch stream's; p stays -1 till it's held)
     const Ball& b = g.pl[p].ball;
     if (b.state != BallState::Held || b.heldHand != h) return r;
@@ -12926,6 +14223,8 @@ static ClassicHeld classicHeldBall(const App& a, const Game& g, int p, int h, co
     r.h = h;
     const int feel = g.tun.ballFeel;
     Vec3 at = g.holdLocal(h);
+    r.rest = h == 0 ? Vec3{-at.x, at.y, at.z} : at;
+    r.full = g.ballRadius(p);
     if (glide && (feel & BALL_WEIGHT) && a.heldVisOn[p] && !g.pl[p].isBot)
         at = at + grip.q.conj().rotate(a.heldVis[p] - b.pos);
     if (h == 0) at.x = -at.x;   // (the grip's frame drawn mirrored for the left hand: gm's)
@@ -12938,20 +14237,228 @@ static ClassicHeld classicHeldBall(const App& a, const Game& g, int p, int h, co
     return r;
 }
 
+#if defined(PA_ASTER_QUEST_PORT)
+static Mat4 asterQuestEyeCuffBone(const App& a, int h, bool man, const Pose* joints, const Mat4& bend) {
+    const Mat4 wrist = Mat4::fromPose(joints[1]);
+    const Mat4 model = man ? manHandOf(joints) : Mat4::identity();
+    const Mat4 inv = avatar::affineInverse(model * wrist);
+    const Vec3 along = normalize(rainXf(inv * avatar::affineInverse(ctlInHand(a, h)),
+                                        0.f, avatar::kStraightWrist));
+    const float side = h ? 1.f : -1.f;
+    const Vec3 front{side * .001f, 0, .003f}, rear{side * .008f, 0, .086f};
+    const Vec3 axis = normalize(rear - front);
+    const Vec3 end = mulPoint(inv, joints[1].transform({0, 0, .020f}));
+    const Vec3 center = front + axis * dot(Vec3{0, 0, .020f} - front, axis);
+    const Quat turn = fromTo(axis, along);
+    // The old rim sat across the glove. Seat the wrist end at the
+    // joint, clock the projecting tab away from the palm, and cut the
+    // opening on a bias. Both rim centres stay on the forearm line.
+    // At deep flexion the middle knuckle turns back towards the sleeve.
+    // Ease the inside edge away only there, independently of the trigger.
+    const Vec3 back = normalize(rainXf(bend * wrist, 0.f, along));
+    const Vec3 palm = normalize(joints[1].p - joints[12].p);
+    const float t = clampf((.40f - dot(back, palm)) / .24f, 0.f, 1.f);
+    const float folded = t * t * (3.f - 2.f * t);
+    const float seat = man ? .026f + .0125f * folded : .017f + .0155f * folded;
+    const Mat4 fit = Mat4::fromPose({turn, end + along * seat - turn.rotate(center)});
+    const Mat4 socket = Mat4::fromPose({fromTo({0, 0, 1}, axis), center});
+    const Mat4 roll = Mat4::fromPose({Quat::axisAngle({0, 0, 1}, side * deg2rad(45.f)), {}});
+    Mat4 bias = Mat4::identity();
+    bias.m[2] = side * .225f;
+    bias.m[6] = -.46f * folded;
+    return wrist * fit * socket * bias * roll * avatar::affineInverse(socket) * a.liveSkin[h].ibm[1];
+}
+
+// A short continuation of Aster's existing liner. It is confined to a
+// corridor whose ends sit inside the actual glove and original liner.
+struct AsterWristLinerVertex {
+    Vec3 p, n;
+    float uv[4]{};
+    uint8_t rgba[4]{255,255,255,255};
+};
+static_assert(sizeof(AsterWristLinerVertex)==44, "renderer v2 vertex layout");
+static constexpr int kAsterLinerSides=24, kAsterLinerRows=4;
+
+static bool asterWristLinerVertices(int hand,const Mat4& glove,const Mat4& cuff,
+                                   AsterWristLinerVertex (&v)[kAsterLinerSides*kAsterLinerRows]) {
+    const float side=hand==0 ? -1.f : 1.f;
+    const Vec3 a=mulPoint(glove,{side*.0011f,0.f,-.003f});
+    const Vec3 b=mulPoint(cuff,{side*.004f,0.f,.016f});
+    const Vec3 ab=b-a;
+    const float L=length(ab);
+    if (!(L>.002f)) return false;  // the original two solid closures already meet
+    const Vec3 z=ab/L;
+    const Vec3 u=normalize(mulPoint(glove,{1.f,0.f,0.f})-mulPoint(glove,{}));
+    const Vec3 vUp=normalize(mulPoint(glove,{0.f,1.f,0.f})-mulPoint(glove,{}));
+    const Vec3 x=normalize(cross(std::abs(dot(u,z))<.82f ? u : vUp,z));
+    const Vec3 y=cross(z,x);
+    // Roll cannot twist the tube: the cuff does not dictate a second angular
+    // correspondence. Its end is 13.5 mm behind the stock liner's front cap;
+    // the glove end is inside the wrist's closed mesh, not at a skin seam.
+    // The two middle stations ease the transition out of the hidden endpoints.
+    constexpr float t[kAsterLinerRows]={0.f,.24f,.76f,1.f};
+    constexpr float r[kAsterLinerRows]={.009f,.012f,.012f,.010f};
+    for (int j=0; j<kAsterLinerRows; ++j) for (int k=0; k<kAsterLinerSides; ++k) {
+        const float q=(2.f*kPi*k)/kAsterLinerSides;
+        const Vec3 out=x*std::cos(q)+y*std::sin(q);
+        const int prev=std::max(0,j-1), next=std::min(kAsterLinerRows-1,j+1);
+        const float slope=(r[next]-r[prev])/(L*(t[next]-t[prev]));
+        auto& vert=v[j*kAsterLinerSides+k];
+        vert.p=lerp(a,b,t[j])+out*r[j];
+        vert.n=normalize(out-z*slope);
+    }
+    return true;
+}
+
+
+static bool asterQuestOwnCuffReady(const App& a, int h) {
+    return a.asterQuestOwnCuff[h].valid() && a.asterQuestOwnLiner[h].valid();
+}
+
+static bool asterQuestWristLinerFit(const App& a, int h) {
+    return asterQuestOwnCuffReady(a,h) && asterQuestHardwareFits(a,asterQuest::kStyle,h,false);
+}
+
+static void loadAsterQuestOwnCuffs(App& a) {
+    // Own hands are always drawn near. Do not replace any shared/mirror assets.
+    const char* names[2]={"aster_cuff_left","aster_cuff_right"};
+    std::vector<uint32_t> ix;
+    ix.reserve(6*kAsterLinerSides*(kAsterLinerRows-1));
+    for (int j=0; j<kAsterLinerRows-1; ++j) for (int k=0; k<kAsterLinerSides; ++k) {
+        const uint32_t n=uint32_t((k+1)%kAsterLinerSides), row=uint32_t(j*kAsterLinerSides);
+        const uint32_t a0=row+uint32_t(k), a1=row+n;
+        const uint32_t b0=a0+kAsterLinerSides, b1=a1+kAsterLinerSides;
+        ix.insert(ix.end(),{a0,a1,b0,a1,b1,b0});
+    }
+    for (int h=0; h<2; ++h) {
+        Model& ir=a.asterQuestOwnCuff[h];
+        if (!assetExists(std::string(names[h])+".mdl") || !a.gfx.loadModel(names[h],ir)) continue;
+        // Only the fitted, matte inner lining. If content is absent or incompatible, retain stock sleeves.
+        if (!ir.skinned || ir.sections.size()!=5 || ir.sections[4].material!=4 ||
+            ir.sections[4].count!=276 || ir.mats.size()!=5 || matChannel(ir.mats[4].flags)!=2) {
+            a.gfx.freeModel(ir);
+            continue;
+        }
+        AsterWristLinerVertex v[kAsterLinerSides*kAsterLinerRows]{};
+        const Mat4 id=Mat4::identity();
+        if (!asterWristLinerVertices(h,id,id,v) ||
+            !a.gfx.createModel(a.asterQuestOwnLiner[h],v,uint32_t(sizeof(v)/sizeof(v[0])),false,
+                              ix.data(),uint32_t(ix.size()),{{0,uint32_t(ix.size()),0}},
+                              {ir.mats[4]},"Aster inner wrist lining")) {
+            a.gfx.freeModel(ir);
+        }
+    }
+}
+
+static void drawAsterQuestWristLiner(App& a,int h,const Mat4& at,const DrawParams& base,
+                                    const Mat4& glove,const Mat4& cuff) {
+    AsterWristLinerVertex v[kAsterLinerSides*kAsterLinerRows]{};
+    if (!asterWristLinerVertices(h,glove,cuff,v)) return;
+    Model& liner=a.asterQuestOwnLiner[h];
+    a.gfx.updateVertices(liner,v,sizeof v);
+    DrawParams lining=base;
+    lining.bones=nullptr;
+    lining.pattern=0;
+    lining.skip=0;
+    a.gfx.draw(liner,at,lining,0);
+}
+#endif
+
+// THE FINGERS ROUND THE BALL (0.3.33; the owner, 2026-12-25, of the ball in the palm: "it was clipping into the fingers
+// unnaturally"): the closed ball drawn in the palm stood 5 mm in the closed fingertips, and deeper as it grew. A hand
+// holding it opens its fingers only as far as that takes (holdFingers), your own as the headset poses them too, and a
+// ball too big for that is drawn further out (holdPush). Drawn only: held, thrown and caught as ever
+static constexpr float kFingerR = 0.011f;   // (a finger with its armour)
+static float onGlove(const App& a, float r) { return 0.045f - (1.f - a.shutK) * r; }   // (THE BALL ON THE GLOVE)
+static bool fingerJoint(int j) { return (j >= 3 && j <= 5) || (j >= 7 && (j - 6) % 5 != 0); }   // (past the palm)
+static void holdFingers(App& a, const ClassicHeld& held, int s, const Mat4& L, Pose J[livehand::kJoints]) {
+    if (held.who < 0) return;
+    float want = 0.f;
+    if (held.p >= 0) {
+        const float r = held.full * a.shutK, n = std::max(1e-3f, length(held.rest));
+        const Vec3 c = held.rest * (1.f + onGlove(a, held.full) / n);
+        auto deep = [&](float o) {
+            Pose K[livehand::kJoints];
+            std::memcpy(K, J, sizeof K);
+            openHand(K, o);
+            float d = 0.f;
+            for (int j = 7; j < livehand::kJoints; ++j)
+                if (fingerJoint(j)) d = std::max(d, r + kFingerR - length(mulPoint(L, K[j].p) - c));
+            return d;
+        };
+        if (deep(0.f) > 0.f) {
+            float lo = 0.f, hi = 1.f;
+            for (int i = 0; i < 6; ++i) { const float m = 0.5f * (lo + hi); (deep(m) > 0.f ? lo : hi) = m; }
+            want = hi;
+        }
+    }
+    float& o = a.holdOpen[held.who][s];
+    double& at = a.holdOpenAt[held.who][s];
+    const double t = nowSeconds();
+    const float step = float((t - at) / 0.12);   // (eased open and shut; first seen: as it is)
+    if (at <= 0.0 || step < 0.f || t - at > 0.25) o = want;
+    else o = o < want ? std::min(want, o + step) : std::max(want, o - step);
+    at = t;
+    openHand(J, o);
+    if (held.p < 0) return;
+    for (int j = 0; j < livehand::kJoints; ++j) a.holdJoint[held.p][s][j] = mulPoint(L, J[j].p);
+    a.holdSeen[held.p][s] = t;
+}
+// how much further out along `to` (a unit) a ball of radius r at c is drawn, clear of that hand's fingers as drawn just
+// now (the grip's space, the left's mirrored)
+static float holdPush(const App& a, int p, int s, const Vec3& c, const Vec3& to, float r) {
+    if (nowSeconds() - a.holdSeen[p][s] > 0.1) return 0.f;
+    float t = 0.f;
+    for (int j = 0; j < livehand::kJoints; ++j) {
+        if (!fingerJoint(j)) continue;
+        const Vec3 q = c - a.holdJoint[p][s][j];
+        const float R = r + kFingerR, b = dot(q, to), k = dot(q, q) - R * R;
+        if (k < 0.f) t = std::max(t, -b + std::sqrt(b * b - k));
+    }
+    return std::min(t, 0.2f);
+}
 // a plate or grapple gauntlet round the controller (roundGauntlet), its fingers posed as handJoints has them; man: on a
 // masculine body (A MAN'S HAND)
 static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& dp, int pass, float trigger, int h,
-                              float squeeze, bool own, bool man, bool bare = false, bool tether = false,
+                              float squeeze, bool own, bool man, InHand bare = false, bool tether = false,
                               const Mat4* bend = nullptr, float wide = 1.f, bool tail = false,
-                              const ClassicHeld& held = ClassicHeld{}) {
+                              const ClassicHeld& held = ClassicHeld{}
+#if defined(PA_ASTER_QUEST_PORT)
+                              , bool asterOwnCuff = false, const asterQuest::DrawState& caster = {}
+#endif
+) {
     const int s = h & 1;
+#if defined(PA_ASTER_QUEST_PORT)
+    const bool fittedCuff = k==asterQuest::kStyle && own && !bare && asterOwnCuff && asterQuestOwnCuffReady(a,s);
+#endif
     if (g_ctlPose[0] >= 0.f) { trigger = g_ctlPose[0]; squeeze = g_ctlPose[1]; }   // (--ctlpose, for pictures)
+#ifdef PA_ASTER_QUEST_PORT
+    Vec3 casterFrom{0, 0, 0}, casterOut{0, 0, 0};   // (the Shieldcaster's opening and the way it faces, this frame)
+    bool casterLit = false;
+#endif
     Pose J[livehand::kJoints];
     // (CLASSIC: the fingers stay closed round the controller, the trigger or not; its prongs do the opening. The owner,
     // 2026-12-17: "keep the fingers closed on the controller at all times")
     handJoints(a, s, own && a.liveOk[s], trigger, squeeze, avatar::grappleGauntlet(k) && k != kClassicGauntlet, J,
                bare ? bareOpen(squeeze) : 0.f);
+    const CtlShown shown = ctlShown(a, s, bare, own);
+    if (shown.kind && !(own && a.liveOk[s])) ctlOpenFingers(J, shown.kind, avatar::grappleGauntlet(k) ? 0.f : trigger);
+    if (!bare && k != kClassicGauntlet) holdFingers(a, held, s, ctlInHand(a, h) * (man ? manHandOf(J) : Mat4::identity()), J);
     const Mat4 ctlAt = gm * ctlInHand(a, h), at = man ? ctlAt * manHandOf(J) : ctlAt;   // (the controller: its own size)
+#ifdef PA_ASTER_QUEST_PORT
+    if (caster.optical) {
+        auto& sight=*caster.optical;
+        sight.ready=true;
+        sight.style=k;
+        sight.fitted=fittedCuff;
+        sight.distant=dp.distant;
+        sight.hand=at;
+        sight.controller=ctlAt;
+        sight.controllerShown=shown.m!=nullptr;
+        if (shown.m) { sight.controllerMin=shown.m->bmin; sight.controllerMax=shown.m->bmax; }
+        std::memcpy(sight.joints,J,sizeof sight.joints);
+    }
+#endif
     DrawParams sp = dp;   // (skinned on the hand's joints: none of a body's bending; the side's own model, unmirrored)
     sp.mirrored = h == 0 ? !dp.mirrored : dp.mirrored;
     sp.pelvis = nullptr;
@@ -12975,6 +14482,22 @@ static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& d
     if (bend) {
         const Mat4 x = man ? ctlInHand(a, h) * manHandOf(J) : ctlInHand(a, h);   // (that frame in gm's: at = gm * x)
         cuffBend = avatar::affineInverse(x) * *bend * x;
+        // THE CUFF ON THE ARM (the owner's pictures on MOJO, 2026-12-19: the forearm out of the side of the bell): these
+        // cuffs are made along the hand's own line (make_props.py live_gauntlet: the wrist joint's +z), but round a
+        // controller the hand is held some 36 degrees off the straight wrist's line that THE WRIST BENDS turns from, so
+        // every cuff stood that far off its forearm. First onto that line, about the forearm's end. (CLASSIC's is made
+        // along it; the Shieldcaster's fitted cuff finds the arm's line itself)
+        bool ownLine = k == kClassicGauntlet;
+#if defined(PA_ASTER_QUEST_PORT)
+        ownLine = ownLine || fittedCuff;
+#endif
+        if (!ownLine) {
+            const Mat4 xi = avatar::affineInverse(x);
+            const Vec3 line = mulPoint(xi, avatar::kStraightWrist) - mulPoint(xi, {0, 0, 0});
+            const Vec3 end = J[1].transform({0, 0, 0.02f});
+            const Quat q = avatar::cuffTurn(J[1].q.rotate({0, 0, 1}), line);
+            cuffBend = cuffBend * Mat4::fromPose({q, end - q.rotate(end)});
+        }
     }
     Mat4 B[9];
     sp.bones = B;
@@ -12996,12 +14519,49 @@ static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& d
                     B[i] = Mat4::fromPose({Quat{}, p1 - p0}) * B[i];
                 }
             }
+#if defined(PA_ASTER_QUEST_PORT)
+            if (j==1 && fittedCuff) B[i]=asterQuestEyeCuffBone(a,s,man,J,cuffBend);
+#endif
             if (j == 1) B[i] = cuffBend * B[i];   // (the wrist's joint: the cuff alone, make_props.py)
         }
         // (CLASSIC's cuff's tail, part a's ninth bone, build_open_assets.py LIVE_OWN: with the cuff where an arm is
         // drawn in it, else drawn to nothing: the cuff's own short dished end shows)
         if (part == 0 && k == kClassicGauntlet) B[8] = tail ? B[0] : Mat4::fromPose({Quat{}, J[1].p}, {0, 0, 0});
+#if defined(PA_ASTER_QUEST_PORT)
+        if (part==0 && fittedCuff) {
+            a.gfx.draw(a.asterQuestOwnCuff[s],at,sp,pass);
+            if (pass==0) {
+                const Mat4 wrist=Mat4::fromPose(J[1]);
+                const Mat4 cuff=B[0]*avatar::affineInverse(a.liveSkin[s].ibm[1]);
+                drawAsterQuestWristLiner(a,s,at,sp,wrist,cuff);
+            }
+        } else
+#endif
         a.gfx.draw(a.liveArmour[k][s][part], at, sp, pass);
+#ifdef PA_ASTER_QUEST_PORT
+        if (caster.optical) {
+            auto& sight=*caster.optical;
+            std::memcpy(sight.bones[part],B,sizeof B);
+            if (part==0) {
+                sight.plate=asterQuest::seated(at*B[7],h==0,k);
+                sight.wristValid=bend!=nullptr;
+                if (bend) sight.wrist=at*cuffBend*avatar::affineInverse(at);
+            }
+        }
+        if (part==0 && pass==1 && tether && kTetherShown && asterQuest::wears(k) && caster.show) {   // (its opening, for the tether)
+            const Mat4 plate=asterQuest::seated(at*B[7],h==0,k), wrist=at*cuffBend*avatar::affineInverse(at);
+            const Mat4 seat=asterQuest::shieldCasterFrame(plate,h==0,bend ? &wrist : nullptr);
+            casterFrom=asterQuest::shieldCasterAperture(seat,caster.phase);
+            casterOut=normalize(asterQuest::applyDirection(seat,{1,0,0}));
+            casterLit=true;
+        }
+        if (part==0 && pass==0 && asterQuest::wears(k) && (caster.show ||
+            (own && (a.builderOpen || a.tuneOpen) && !a.rpPass && !a.rttPass && asterQuestHardwareFits(a,k,h,bare)))) {
+            const Mat4 plate=asterQuest::seated(at*B[7],h==0,k);
+            const Mat4 wrist=at*cuffBend*avatar::affineInverse(at);
+            a.asterQuestModels.draw(a.gfx,plate,h==0,bend ? &wrist : nullptr,dp.distant,caster);
+        }
+#endif
     }
     if (k == kClassicGauntlet) {   // (CLASSIC: its ray nozzles, on the middle metacarpal as the armour is)
         for (int i = 0; i < 3; ++i) {
@@ -13039,9 +14599,109 @@ static void drawRoundGauntlet(App& a, int k, const Mat4& gm, const DrawParams& d
                 for (int i = 0; i < 3; ++i) a.classicRayFrom[s][i] = mulPoint(gm * L, G.nozzle[i]);   // prongs are: H4)
         }
     }
-    if (!bare) drawControllerAt(a, ctlAt, dp, pass, h, trigger, squeeze, own);   // (BARE HANDS: none in the hand)
-    if (tether && a.grapple[k].ok && k != kClassicGauntlet)   // (from the old fist's emitter for now; CLASSIC: none, below)
-        drawGrappleTether(a, gm, avatar::fistPose().transform(a.grapple[k].emit), dp, pass, trigger, h == 0);
+    drawControllerAt(a, shown, ctlAt, dp, pass, h, trigger, squeeze, own);
+    if (tether && kTetherShown && a.grapple[k].ok && k != kClassicGauntlet) {   // (CLASSIC: none, below)
+        // (out of the open palm; GRAPPLER with its Shieldcaster: out of that, as its shield is. Until 2026-12-24 from
+        // where the old closed fist's emitter was, through this hand's fingers)
+        const Mat4 toGm = avatar::affineInverse(gm);
+        auto here = [&](const Vec3& p) { return mulPoint(toGm, mulPoint(at, p)); };
+        Vec3 from = here(J[0].transform({0, -0.012f, 0})), c1 = here(J[0].transform({0, -0.035f, 0})), c2 = c1;
+#ifdef PA_ASTER_QUEST_PORT
+        if (casterLit) {   // (it is on the back of the hand, the ball before the palm: over the index finger's knuckle,
+            // clear of the hand, and down onto the ball)
+            const Vec3 up = normalize(J[7].p - J[22].p), knuckle = here(J[7].p), over = here(J[7].p + up * 0.055f);
+            from = mulPoint(toGm, casterFrom);
+            const Vec3 out = normalize(mulPoint(toGm, casterFrom + casterOut) - from), side = normalize(over - knuckle);
+            c1 = from + out * 0.045f + side * 0.045f;
+            c2 = over + side * 0.030f;
+        }
+#endif
+        drawGrappleTether(a, gm, from, c1, c2, dp, pass, trigger, h == 0);
+    }
+}
+
+// THE WRIST STRAP (the owner's MOJO pictures, 2026-12-24): the CONTROLLER look draws your own skin's hand, no glove, and
+// the hand's cut end and the forearm's lay apart, open and ragged. A dark strap over both, from round the hand's wrist to
+// round the forearm (drawn in under it, drawAvatarBody's armFit); where no arm is drawn, short and closed behind the hand
+static constexpr int kStrapSides = 24, kStrapRows = 13;
+struct StrapVertex {
+    Vec3 p, n;
+    float uv[4]{};
+    uint8_t rgba[4]{255, 255, 255, 255};
+};
+static_assert(sizeof(StrapVertex) == 44, "renderer v2 vertex layout");
+// whether hand h is drawn as a hand in its own skin with the CONTROLLER look, and not as the glove with its sleeve
+static bool strappedHand(const App& a, int k, int h, bool bare) {
+    return k == 3 && (a.ctlModel[h & 1].valid() || bare) && a.ctlHand.valid() && a.liveHand[h & 1].valid();
+}
+// wrist: the hand's wrist joint in gm's frame (-z toward the fingers); end, dir: the forearm's end and its way to the
+// elbow there, null: no arm; wide: the arm's build
+static void drawWristStrap(App& a, const Mat4& gm, const Mat4& wrist, const Vec3* end, const Vec3* dir, float wide,
+                           const DrawParams& base) {
+    auto axis = [&](const Vec3& v) { return mulPoint(wrist, v) - mulPoint(wrist, {0, 0, 0}); };
+    const Vec3 back = axis({0, 0, 1}), X = axis({1, 0, 0}), Y = axis({0, 1, 0});   // (as large as the hand: A MAN'S HAND)
+    const Vec3 p0 = mulPoint(wrist, {0, 0, -0.010f});
+    const Vec3 u1 = end ? *dir : normalize(back);
+    const Vec3 p1 = end ? *end + u1 * 0.040f : mulPoint(wrist, {0, 0, 0.026f});
+    const float L = length(p1 - p0);
+    if (L < 0.005f || L > 0.20f) return;
+    const float r1 = end ? kStrapFore * wide : 0.f;
+    // (rows: the front's closed face, its rolled edge, the strap, its back edge and face)
+    static const float kT[kStrapRows] = {0.f, 0.f, 0.03f, 0.10f, 0.25f, 0.40f, 0.55f, 0.70f, 0.85f, 0.93f, 0.98f, 1.f, 1.f};
+    static const float kR[kStrapRows] = {0.f, 0.90f, 0.98f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 0.97f, 0.88f, 0.f};
+    StrapVertex v[kStrapRows * kStrapSides];
+    const Vec3 m0 = normalize(back) * L, m1 = u1 * L;
+    for (int j = 0; j < kStrapRows; ++j) {
+        const float t = kT[j], t2 = t * t, t3 = t2 * t;
+        const Vec3 c = p0 * (2 * t3 - 3 * t2 + 1) + m0 * (t3 - 2 * t2 + t) + p1 * (3 * t2 - 2 * t3) + m1 * (t3 - t2);
+        const Vec3 z = normalize(m0 * (1 - t) + m1 * t);
+        const Vec3 x = normalize(X - z * dot(X, z)), y0 = cross(z, x), y = dot(y0, Y) < 0.f ? -y0 : y0;
+        const float s = t * t * (3 - 2 * t), hand = length(X);
+        const float rx = (0.0335f * hand) * (1 - s) + (r1 > 0.f ? r1 : 0.0320f * hand) * s;
+        const float ry = (0.0260f * hand) * (1 - s) + (r1 > 0.f ? r1 : 0.0250f * hand) * s;
+        for (int i = 0; i < kStrapSides; ++i) {
+            const float q = 2.f * kPi * i / kStrapSides;
+            v[j * kStrapSides + i].p = c + (x * (std::cos(q) * rx) + y * (std::sin(q) * ry)) * kR[j];
+            Vec3 n = normalize(x * (std::cos(q) / rx) + y * (std::sin(q) / ry));
+            if (j == 0) n = -z;
+            else if (j == kStrapRows - 1) n = z;
+            else if (j == 1) n = normalize(n - z);
+            else if (j == kStrapRows - 2) n = normalize(n + z);
+            v[j * kStrapSides + i].n = n;
+        }
+    }
+    App::StrapSlot* slot = nullptr;
+    for (App::StrapSlot& g : a.straps) {
+        if (g.used && g.verts.size() == sizeof v && std::memcmp(g.verts.data(), v, sizeof v) == 0) { slot = &g; break; }
+        if (!slot || g.used < slot->used) slot = &g;
+    }
+    if (slot->verts.size() != sizeof v) {
+        std::vector<uint32_t> ix;
+        for (int j = 0; j + 1 < kStrapRows; ++j)
+            for (int i = 0; i < kStrapSides; ++i) {
+                const uint32_t p = j * kStrapSides + i, q = j * kStrapSides + (i + 1) % kStrapSides;
+                ix.insert(ix.end(), {p, q, p + kStrapSides, q, q + kStrapSides, p + kStrapSides});
+            }
+        Material mt = a.liveHand[1].mats[0];   // (as HAND_DARK, posedHand)
+        mt.shader = SH_LIT;
+        mt.tint[0] = 0.07f; mt.tint[1] = 0.075f; mt.tint[2] = 0.085f; mt.tint[3] = 1.f;
+        for (float& e : mt.emissive) e = 0.f;
+        mt.flags = MAT_TWOSIDED;
+        mt.diffuse = mt.mask = 0;
+        if (!a.gfx.createModel(slot->model, v, uint32_t(kStrapRows * kStrapSides), false, ix.data(), uint32_t(ix.size()),
+                               {{0, uint32_t(ix.size()), 0}}, {mt}, "wrist strap")) return;
+        slot->verts.resize(sizeof v);
+    } else if (!slot->used || std::memcmp(slot->verts.data(), v, sizeof v) != 0) {
+        a.gfx.updateVertices(slot->model, v, sizeof v);
+    }
+    std::memcpy(slot->verts.data(), v, sizeof v);
+    slot->used = ++a.gloveTick;
+    DrawParams dp = base;
+    dp.bones = nullptr;
+    dp.pattern = 0;
+    dp.skip = 0;
+    dp.decals = 0;
+    a.gfx.draw(slot->model, gm, dp, 0);
 }
 
 // a gauntlet: gm = (pre *) grip * the hand's mirror (h: 0 left, mirrored). Plate gauntlets are drawn round the
@@ -13203,8 +14863,12 @@ static void drawHeldFlare(App& a, const Vec3& pos, float r, const float* glow, i
     }
 }
 static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gmHeld, const DrawParams& dp, int pass, float trigger = 0.f,
-                         int h = 1, float squeeze = 1.f, bool own = false, bool bare = false, bool tether = false,
-                         const avatar::RigState* arm = nullptr, int fore = -1, const ClassicHeld& held = ClassicHeld{}) {
+                         int h = 1, float squeeze = 1.f, bool own = false, InHand bare = false, bool tether = false,
+                         const avatar::RigState* arm = nullptr, int fore = -1, const ClassicHeld& held = ClassicHeld{}
+#if defined(PA_ASTER_QUEST_PORT)
+                         , bool asterOwnCuff = false, const asterQuest::DrawState& caster = {}
+#endif
+) {
     const int k = avatar::gauntletOf(d);
     // CLASSIC's cuff has two ends (classic_gauntlet.py CUFF_TAIL). Where an arm is drawn in it (a body's, or your own
     // forearm in your own cuff) its tail is drawn too, rounded in onto the sleeve: no rim standing off the arm. Where
@@ -13224,7 +14888,11 @@ static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gmHeld, const 
                       : Mat4::fromPose(a.noWristMeets ? avatar::cuffBend(*arm, h) : avatar::cuffBendFor(*arm, h, rims, moved));
     if (round) {   // (BARE HANDS: round the hand, no controller in it)
         drawRoundGauntlet(a, k, gm, dp, pass, trigger, h, squeeze, own, man, bare, tether, arm ? &bend : nullptr, classicCuffWide(d), tail,
-                          held);
+                          held
+#if defined(PA_ASTER_QUEST_PORT)
+                          , asterOwnCuff, caster
+#endif
+        );
         return;
     }
     if (avatar::plateGauntlet(k) && a.gauntletHand[k].valid() && a.gauntletCuff[k].valid()) {
@@ -13299,7 +14967,20 @@ static void drawGauntlet(App& a, const AvatarDesc& d, const Mat4& gmHeld, const 
             dh.mirrored = h == 0 ? !dp.mirrored : dp.mirrored;
             a.gfx.draw(a.liveHand[h & 1], man ? at * manHandOf(a.liveJoint[h & 1]) : at, dh, pass);
         }
-        if (!bare) drawControllerAt(a, at, dp, pass, h, trigger, squeeze, own);
+        if (pass == 0 && (live || posed) && strappedHand(a, k, h, bare)) {
+            const Pose& wj = live ? a.liveJoint[h & 1][1] : J[1];
+            const Mat4 toGm = avatar::affineInverse(gm);
+            const Mat4 hand = toGm * (man ? at * manHandOf(live ? a.liveJoint[h & 1] : J) : at) * Mat4::fromPose(wj);
+            Vec3 end, dir;
+            const bool armed = arm && arm->foreKnown[h & 1] && fore != 0;
+            if (armed) {   // (its forearm, in the frame of the hand as held)
+                auto held = [&](Vec3 p) { if (h == 0) p.x = -p.x; return mulPoint(toGm, mulPoint(gmHeld, p)); };
+                end = held(arm->foreB[h & 1]);
+                dir = normalize(held(arm->foreElbow[h & 1]) - end);
+            }
+            drawWristStrap(a, gm, hand, armed ? &end : nullptr, &dir, avatar::buildOf(d.build).arm, dp);
+        }
+        if (!bare) drawControllerAt(a, {&a.ctlModel[h & 1], &a.ctlRig[h & 1], 0}, at, dp, pass, h, trigger, squeeze, own);
         return;
     }
     a.gfx.draw(gauntletOf(a, d), gm * manGrip * g_lancerLocal, dp, pass);
@@ -13318,14 +14999,39 @@ static float bareShut(const App& a, bool own, int h, float squeeze) {
 // AT REST (0.3.30): an untracked hand drawn hanging at its player's side with the glove on (avatar::restingHands),
 // for a body seen from outside (never your own hands, live); the rig's state, its lean, its arms' sizing and its hands
 // as last seen, as drawAvatarBody finds it by the same key (and its clock). heldHand: the hand the ball is held in
-static PlayerInput atRest(const App& a, const PlayerInput& in0, int rigKey, int heldHand = -1) {
+static PlayerInput atRest(const App& a, const PlayerInput& in0, int rigKey, int heldHand = -1,
+                          double visualTime = -1.0) {
     PlayerInput in = in0;   // (THE WRIST MEETS THE ARM: the hand holding the ball keeps its gauntlet on it)
     if (heldHand == 0 || heldHand == 1) in.hand[heldHand].holding = true;
     if (a.noRest || (in.hand[0].tracked && in.hand[1].tracked)) return in;
     const auto it = a.rigStates.find(rigKey);
-    return avatar::restingHands(in, it != a.rigStates.end() ? &it->second : nullptr, nowSeconds(), heldHand);
+    return avatar::restingHands(in, it != a.rigStates.end() ? &it->second : nullptr,
+                                visualTime >= 0.0 ? visualTime : nowSeconds(), heldHand);
 }
 static int heldIn(const Ball& b) { return b.state == BallState::Held ? b.heldHand : -1; }   // (AT REST)
+// AROUND THE ARM (DrawParams::armHole): hand h's forearm as last drawn, where it goes through that hand's raised shield; the
+// hole grows as the elbow passes it (from nothing to whole over 4 cm); false: it doesn't go through
+static bool armThroughPane(const avatar::RigState& st, int h, const Pose& grip, float* hole) {
+    const auto& pane = st.pane[h];
+    if (!pane.up || !st.foreKnown[h]) return false;
+    const Quat iq = pane.at.q.conj();
+    const Vec3 a = iq.rotate(st.foreElbow[h] - pane.at.p), b = iq.rotate(st.foreB[h] - pane.at.p);
+    if (a.y * b.y >= 0.f) return false;
+    const Vec3 c = lerp(a, b, a.y / (a.y - b.y));
+    if (std::fabs(c.x) > pane.hx + 0.07f || std::fabs(c.z) > pane.hz + 0.07f) return false;
+    const Vec3 at = grip.transform(pane.at.transform(c)), way = normalize(grip.q.rotate(st.foreElbow[h] - st.foreB[h]));
+    const float r = 0.055f * std::min(1.f, std::fabs(a.y) / 0.04f);
+    if (r < 0.001f) return false;
+    hole[0] = at.x; hole[1] = at.y; hole[2] = at.z; hole[3] = -r;
+    hole[4] = way.x; hole[5] = way.y; hole[6] = way.z; hole[7] = 0.f;
+    return true;
+}
+// AT REST, then HANDS OUT OF THE BODY (0.3.33): a court's body seen from outside, as it is drawn: rigKey its own posture
+static PlayerInput courtBody(App& a, const Game& g, int p, const PlayerInput& in, int rigKey) {
+    avatar::RigState& st = a.rigStates[rigKey];
+    notePanes(st, &g, p);
+    return avatar::handsOutOfBody(atRest(a, in, rigKey, heldIn(g.pl[p].ball)), st, a.lastTime > 0 ? a.lastTime : nowSeconds());
+}
 // THE WRIST BENDS (0.3.30): the rig a body was just drawn with (drawAvatarBody's key), for its hands' cuffs
 // (drawGauntlet); none where no body is drawn with the hands (your own, first person) or the pictures ask for the cuffs
 // as before (--nobend). Each place draws the body first, then its hands
@@ -13393,7 +15099,7 @@ static PlayerInput handsApart(const App& a, const PlayerInput& in, const AvatarD
 
 static void drawLancerAt(App& a, const Mat4& grip, int h, const AvatarLook& L, int pass, const Mat4& pre, bool preMirror,
                          const AvatarDesc& d, float trigger = 0.f, float squeeze = 1.f, bool own = false,
-                         bool bare = false, bool tether = false, const avatar::RigState* arm = nullptr) {
+                         InHand bare = false, bool tether = false, const avatar::RigState* arm = nullptr) {
     Mat4 mirror = Mat4::identity();
     if (h == 0) mirror.m[0] = -1;
     DrawParams dp;
@@ -13475,7 +15181,11 @@ static bool mirrorLight(const App& a) {
 // the builder's mirror (also the tuning tool's): your reflection, moving with you, and the glass
 static AvatarLook drawMirror(App& a, int pass) {
     const int L = a.net.localIndex();
-    const PlayerInput in = handsApart(a, atRest(a, a.localIn, kMirrorRig), a.localIn.avatar);   // (AT REST)
+    double visualTime = -1.0;
+#if defined(PA_ASTER_QUEST_PORT)
+    visualTime = asterMirrorDisplayFrame(a, a.localIn.avatar, nowSeconds());
+#endif
+    const PlayerInput in = handsApart(a, atRest(a, a.localIn, kMirrorRig, -1, visualTime), a.localIn.avatar);   // (AT REST)
     // SEE BACK (0.3.27): you, not reflected, moved to where your reflection stands, facing the glass as you do, so
     // its back is to you (your left hand on its left). The same distance off as the reflection, moving as it does
     const bool back = a.mirrorBack;
@@ -13493,7 +15203,7 @@ static AvatarLook drawMirror(App& a, int pass) {
     for (int h = 0; h < 2; ++h)
         if (in.hand[h].tracked)
             drawLancerAt(a, Mat4::fromPose(in.hand[h].grip), h, look, pass, R, !back, in.avatar, in.hand[h].trigger,
-                         in.hand[h].squeeze, true, in.hand[h].bare, true, foreOf(a, kMirrorRig, true));   // (THE WRIST BENDS)
+                         in.hand[h].squeeze, true, in.hand[h], true, foreOf(a, kMirrorRig, true));   // (THE WRIST BENDS)
     if (a.toy.on && a.builderOpen) drawToyBallAt(a, pass, R, !back);   // (THE FUSHIGI BALL in the mirror too)
     if (pass != 1) return look;
     // the mirror: a faint glass pane, a light ring where the reflection stands
@@ -13566,7 +15276,7 @@ static void drawBuilder(App& a, int pass) {
                             (avatar::machineHead(d) && (fld == avatar::F_HAIR || fld == avatar::F_HAIRCOLOR || fld == avatar::F_FACIALHAIR ||
                                                          fld == avatar::F_VISOR || fld == avatar::F_VISORTINT || fld == avatar::F_MASK ||
                                                          fld == avatar::F_EYECOLOR)) ||   // (SCARAB: under its head)
-                            (fld == avatar::F_LOWER && avatar::fullDress(d.suit) && (!nat || own));
+                            (fld == avatar::F_LOWER && (avatar::fullDress(d.suit) || avatar::jungleSuit(d.suit)) && (!nat || own));
         row(cx, y, avatar::fieldName(fld),
             fld == avatar::F_SIDECOLOR && nat ? (avatar::isTeam(nat) ? "TEAM" : "COUNTRY") : kit ? (own ? "FLAG COLORS" : "TEAM KIT") : avatar::shownName(d, fld),
             kit || hidden ? grey : white, (int)fld * 2);
@@ -13574,7 +15284,7 @@ static void drawBuilder(App& a, int pass) {
             float c3[3];
             avatar::optionColor(fld, avatar::get(d, fld), kTeamRGB[L & 1], c3);
             const float sw[4] = {c3[0], c3[1], c3[2], 1};
-            quad(cx + 0.15f, y + kBLabelUp, 0.026f, 0.026f, 0.003f, sw);
+            quad(cx + kBArrow, y + kBSwatchUp, kBSwatch, kBSwatch, 0.003f, sw);
         }
     }
     {   // left of the mirror: the whole look
@@ -13589,7 +15299,7 @@ static void drawBuilder(App& a, int pass) {
             if (items[i] == BL_PRESET) row(0, y, "PRESET", presetLabel(a), white, code);
             else if (items[i] == BL_COUNTRY) {   // PRESET > COUNTRY FLAG: the country, with its flag (TEAM LOGO: the team)
                 row(0, y, avatar::isTeam(nat) ? "TEAM" : "COUNTRY", avatar::nation(nat)->name, white, code);
-                flagNat = nat; flagAt = {P->q, at(0.15f, y + kBLabelUp, 0.004f)};   // (drawn after the batch)
+                flagNat = nat; flagAt = {P->q, at(kBArrow, y + kBSwatchUp, 0.004f)};   // (drawn after the batch)
             } else if (items[i] == BL_KIT) row(0, y, avatar::isTeam(nat) ? "TEAM KIT" : "COUNTRY KIT", own ? "MY OUTFIT" : "TEAM JERSEY", white, code);   // (the team jersey, or your own outfit in its colours)
             else {
                 const avatar::Field fld = (avatar::Field)items[i];
@@ -13622,7 +15332,7 @@ static void drawBuilder(App& a, int pass) {
     text("CANCEL", kBBtnX[2], yb, 0.024f, white);
     text("SAVE AND APPLY", kBBtnX[3], yb, 0.019f, white);
     a.gfx.uiEnd();
-    if (flagNat) drawFlag(a, flagNat, flagAt, 0.04f);
+    if (flagNat) drawFlag(a, flagNat, flagAt, kBFlagH);
     // laser + cursor
     if (a.aimValid[a.pointerHand]) {
         Vec3 o = a.aim[a.pointerHand].p, dd = a.aim[a.pointerHand].q.rotate({0, 0, -1});
@@ -13920,6 +15630,12 @@ static std::vector<TuneBtn> tuneButtons(App& a) {
 
 static void openTuning(App& a, const PlayerInput& in) {
     if (!a.devMode) return;
+#if defined(PA_ASTER_QUEST_PORT)
+    if (!a.builderOpen && !a.tuneOpen) {
+        a.asterMirrorArms = {};
+        a.asterMirrorVisualRoll = {};
+    }
+#endif
     Vec3 f = in.head.q.rotate({0, 0, -1});
     f.y = 0;
     f = length(f) > 1e-3f ? normalize(f) : Vec3{1, 0, 0};
@@ -15981,7 +17697,7 @@ static void drawOwnAvatar(App& a, int pass) {   // the spectator's avatar as the
         hp.mirrored = (h == 0);
         if (!a.avModels.empty()) applyLook(hp, lk);
         drawGauntlet(a, in.avatar, Mat4::fromPose(in.hand[h].grip) * mirror, hp, pass, in.hand[h].trigger, h,
-                     in.hand[h].squeeze, true, in.hand[h].bare, false, foreOf(a, 2000, !a.avModels.empty()));   // (THE WRIST BENDS)
+                     in.hand[h].squeeze, true, in.hand[h], false, foreOf(a, 2000, !a.avModels.empty()));   // (THE WRIST BENDS)
     }
 }
 static void headSelfieRender(App& a) {
@@ -16220,24 +17936,23 @@ static void updateQueueKiosk(App& a, const PlayerInput& in) {
 // THE FUSHIGI BALL (the owner, 2026-12-18: "use the fushigi mode on a ball we summon to the avatar builder to toss back
 // and forth between hands and play with like a fushigi ball ... allow it to be summoned from the sidelines to play with
 // while waiting. The summon ball button would appear only on the scorecard that you make visible by pushing in the left
-// thumbstick. only allow that ball to go between hands and glow at the non-fully charged level"). Yours alone: nothing
-// is sent and nothing goes in a replay. Where it can be: the avatar builder, or waiting in a room (the sidelines).
+// thumbstick. only allow that ball to go between hands and glow at the non-fully charged level"). Yours alone to play
+// with; the others waiting in the room see it (0.3.33: sendToy, drawOthersToy), and nothing goes in a replay. Where it can be: the avatar builder, or waiting in a room (the sidelines).
 // Summoned, it floats in front of your chest; the trigger near it takes it, held in the palm with its own turn kept
 // while the hand moves round it (FUSHIGI MODE), let go it flies with the hand's speed and the other hand's trigger
 // catches it; past an arm's reach, too low, too high or too long in the air it comes back to float in front of you
 static bool toyPlace(const App& a) { return a.builderOpen || a.net.localWaiting(); }
-// the queue screen beside the kiosk (the left stick's click): to the player's right, turned toward them
-static Pose queueScreenPose(const App& a) {
-    return queueKioskPose(a) * Pose{Quat::axisAngle({0, 1, 0}, deg2rad(-68.f)) * Quat::axisAngle({1, 0, 0}, deg2rad(-15.f)),
-                                    {0.68f, 0.36f, 0.34f}};
-}
 static float builderBottomL(const App& a);
-// the SUMMON BALL button: under the queue screen while waiting; in the avatar builder, a card of its own under the
-// left panel; both only while the left stick's click shows them
-static bool toyButtonShown(const App& a) { return a.showNames && toyPlace(a) && !a.rpPass; }
+// the SUMMON BALL button: while waiting, under JOIN QUEUE on the kiosk, always there (the owner, 2026-12-23: "make summon
+// ball button also under join queue where it's viewable"; until 0.3.32 under a queue screen, with the left stick's
+// click); in the avatar builder, a card of its own under the left panel, while the left stick's click shows it
+static bool toyButtonShown(const App& a) {
+    if (a.rpPass) return false;
+    return a.builderOpen ? a.showNames : a.net.localWaiting() || a.shotQueue >= 0;
+}
 static Pose toyButtonPose(const App& a) {
     if (a.builderOpen) return a.builderPoseL * Pose{Quat{}, {0, builderBottomL(a) - 0.085f, 0.002f}};
-    return queueScreenPose(a) * Pose{Quat{}, {0, -0.27f * 0.5f - 0.06f, 0.0f}};
+    return queueKioskPose(a) * Pose{Quat{}, {0, -0.122f, 0.0f}};
 }
 static constexpr float kToyBtnW = 0.30f, kToyBtnH = 0.065f;
 static Vec3 toyFloatSpot(const Pose& head) {
@@ -16279,7 +17994,7 @@ static void updateToyBall(App& a, const PlayerInput& in) {
             }
         }
         for (int h = 0; h < 2; ++h) {
-            if (!in.hand[h].tracked) continue;
+            if (!in.hand[h].tracked || t.held == h) continue;   // (not by the hand that holds the ball)
             const Vec3 lp = k.q.conj().rotate(in.hand[h].grip.p - k.p);
             if (std::fabs(lp.x) < kToyBtnW * 0.5f && std::fabs(lp.y) < kToyBtnH * 0.5f && lp.z < 0.04f && lp.z > -0.10f) poked = true;
         }
@@ -16376,10 +18091,9 @@ static void updateToyBall(App& a, const PlayerInput& in) {
 }
 // the button, and the ball: lit between a kept touch's whole flubber and a grabbed ball's full charge, no glow past its
 // shell (the owner: "somewhere between these two in the charged level, not full outer glow")
-static void drawToyBallAt(App& a, int pass, const Mat4& pre, bool mirrored);
-static void drawToyBall(App& a, int pass) {
+static void drawToyButton(App& a) {
     const App::ToyBall& t = a.toy;
-    if (pass == 1 && toyButtonShown(a)) {
+    if (toyButtonShown(a)) {
         const Pose k = toyButtonPose(a);
         const float bg[4] = {0.02f, 0.02f, 0.03f, 0.9f}, btn[4] = {0.10f, 0.03f, 0.03f, 0.95f}, hov[4] = {0.75f, 0.15f, 0.10f, 0.98f};
         const float white[4] = {1, 1, 1, 1};
@@ -16395,9 +18109,14 @@ static void drawToyBall(App& a, int pass) {
             }
         }
     }
-    if (t.on) drawToyBallAt(a, pass, Mat4::identity(), false);
+}
+static void drawToyBall(App& a, int pass) {
+    if (pass == 1 && a.builderOpen) drawToyButton(a);   // (waiting: on the kiosk, drawn with it, over its backing)
+    if (a.toy.on) drawToyBallAt(a, pass, Mat4::identity(), false);
 }
 // ...the ball itself, through pre (the builder's mirror: its reflection, mirrored; SEE BACK: moved, not mirrored)
+struct ToyLook { Vec3 pos; Quat q; float life; const float* rgb; bool afar; };
+static void drawToyLook(App& a, int pass, const Mat4& pre, bool mirrored, const ToyLook& t);
 static void drawToyBallAt(App& a, int pass, const Mat4& pre, bool mirrored) {
     const App::ToyBall& t = a.toy;
     const int L = std::max(0, a.net.localIndex());
@@ -16406,6 +18125,29 @@ static void drawToyBallAt(App& a, int pass, const Mat4& pre, bool mirrored) {
     const float* tc = sc ? sc : a.sideRGB[L & 1];
     static const char* shotLife = std::getenv("PA_SHOTTOYLIFE");   // (pictures only: read once, not per draw)
     const float life = shotLife ? (float)atof(shotLife) : t.life;
+    drawToyLook(a, pass, pre, mirrored, {t.pos, t.q, life, tc, mirrored});   // (the mirror's plates: as far as 1.7 m)
+}
+// another waiting player's (only for the others waiting: never while you play, the owner, 2026-12-19). Its colour their
+// SIDE COLOR, STANDARD: white
+static void drawOthersToy(App& a, const RoomInfo::Member& m, int pass) {
+    if (!m.toy.on) { a.othersToys.erase(m.id); return; }
+    const double now = nowSeconds();
+    App::OthersToy& o = a.othersToys[m.id];
+    if (o.last <= 0 || now - o.last > 0.5) { o = {}; o.from = o.to = m.toy.pos; o.at = now; }
+    const auto at = [&] { const float k = clampf(float((now - o.at) * 15.0), 0.f, 1.f); return o.from + (o.to - o.from) * k; };
+    if (length(m.toy.pos - o.to) > 1e-5f) { o.from = at(); o.to = m.toy.pos; o.at = now; }
+    const float dt = o.last > 0 ? clampf(float(now - o.last), 0.f, 0.05f) : 0.f;   // (0 for the frame's other passes)
+    o.last = now;
+    const float want = m.toy.held >= 0 ? 1.f : 0.f;
+    o.life += (want - o.life) * std::min(1.f, dt / (want > o.life ? 0.15f : 0.6f));
+    static const float kPlain[3] = {0.85f, 0.88f, 0.95f};
+    const float* sc = avatar::sideColorRGB(avatar::sideColorOf(m.in.avatar));
+    const Vec3 p = m.toy.held >= 0 ? m.toy.pos : at();   // (held: with the hand as it is drawn, from the same packet)
+    drawToyLook(a, pass, Mat4::identity(), false, {p, m.toy.q, o.life, sc ? sc : kPlain, length(p - a.gfx.eyePos()) > 1.f});
+}
+static void drawToyLook(App& a, int pass, const Mat4& pre, bool mirrored, const ToyLook& t) {
+    const float* tc = t.rgb;
+    const float life = t.life;
     auto P = [&](const Vec3& v) {
         const float* m = pre.m;
         return Vec3{m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12], m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13],
@@ -16419,7 +18161,7 @@ static void drawToyBallAt(App& a, int pass, const Mat4& pre, bool mirrored) {
         cp.forceShader = SH_LIT;
         cp.mirrored = mirrored;
         for (int k = 0; k < 3; ++k) { cp.tintMul[k] = 0.022f + 0.03f * tc[k]; cp.emissiveAdd[k] = tc[k] * (0.002f + 0.006f * lv * life); }
-        const Model& pm = mirrored && a.ballPlatesFar.valid() ? a.ballPlatesFar : a.ballPlates;   // (the mirror's: as far as 1.7 m)
+        const Model& pm = t.afar && a.ballPlatesFar.valid() ? a.ballPlatesFar : a.ballPlates;
         a.gfx.draw(pm, pre * Mat4::fromPose({t.q, t.pos}, {r, r, r}), cp, pass);   // (the plates' model: radius 1)
     }
     if (life > 0.01f) {   // the flubber, whole and steady, wobbling as it turns; growing from a spark as it's taken
@@ -16574,7 +18316,7 @@ static void drawLobby(App& a, int pass) {
     for (int h = 0; h < 2; ++h)
         if (mine.hand[h].tracked)
             drawLancerAt(a, Mat4::fromPose(mine.hand[h].grip), h, look, pass, Mat4::identity(), false, a.myAvatar,
-                         mine.hand[h].trigger, mine.hand[h].squeeze, true, mine.hand[h].bare);
+                         mine.hand[h].trigger, mine.hand[h].squeeze, true, mine.hand[h]);
     // the balcony: a dark deck with glowing edges and a front rail. The deck and the rail sign's backing solid, drawn
     // with the opaque things (2026-11-21, the start screen at 11.6 ms a frame of its 11.1: 92% opaque, they were blended
     // over the court below, which the graphics chip drew in full underneath them)
@@ -16604,7 +18346,11 @@ static void drawLobby(App& a, int pass) {
     // (the owner, 2026-11-27: in the avatar builder "there is a banner on the rail telling you to click for main menu and
     // it stays behind the avatar the whole time. when any menu opens, please have that text disappear")
     if (!anyMenuUp(a)) {
+#ifdef _WIN32   // (a PC: no Meta button's recenter; the game's own)
+        a.gfx.drawText(menuName(a, a.ctlKind == controls::K_INDEX ? "LEFT B" : "LEFT MENU BUTTON") + ": MAIN MENU    -    " + jobButtons(a, controls::J_RECENTER, true) + ": RECENTER", sign * Pose{Quat{}, {0, 0.03f, 0.004f}}, 0.035f, white);
+#else
         a.gfx.drawText("LEFT MENU BUTTON: MAIN MENU    -    HOLD THE META BUTTON: RECENTER", sign * Pose{Quat{}, {0, 0.03f, 0.004f}}, 0.035f, white);
+#endif
         a.gfx.drawText("POINT AT THE COURT AND PULL THE TRIGGER TO PLAY THE BOT", sign * Pose{Quat{}, {0, -0.04f, 0.004f}}, 0.026f, grey);
     }
     // the court as a button
@@ -16634,21 +18380,15 @@ static void drawNameTag(App& a, const std::string& name, const Vec3& at) {
     a.gfx.drawText(name, p, h, white);
 }
 
-// The JOIN QUEUE kiosk in front of a waiting player, and the QUEUE SCREEN on it (a player's report, 2026-11-11: "in
-// the queue, the score and the players are hard to see over the arena"; the owner's pick, 2026-11-14: on the kiosk):
-// the match's players in their colours, the score and strikes (FOUR CORNERS: the corners or teams; FIREBALL BLITZ:
-// health and how many are still in), the clock or the round, the queue's next two, and the round's end. Tilted up
-// toward the eyes, below the view of the court. myPos: our place in the queue (-1 none); next: the first two's names.
-// The owner, 2026-11-15: "have it appear to your right offcenter so it doesn't block play of the arena and maybe only
-// when you press in the left thumbstick like when you display the player name": the screen stands to the right of the
-// spot, turned toward the player, and shows with PLAYERS' NAMES (the left stick's click); the JOIN QUEUE button is
-// always there
-static void drawQueueStation(App& a, int myPos, int queued, const std::string next[2]) {
+// The JOIN QUEUE kiosk in front of a waiting player: always there, SUMMON BALL under it. (Its QUEUE SCREEN beside it, a
+// player's report of 2026-11-11, shown with the left stick's click, is gone in 0.3.33: the names, the score and the queue
+// are on the jumbotron; the owner, 2026-12-24: "take the scorecard off the left thumbstick")
+static void drawQueueStation(App& a, int myPos, int queued) {
     const Game& g = a.game;
     const Pose k = queueKioskPose(a);
     const float bg[4] = {0.02f, 0.02f, 0.03f, 0.9f}, btn[4] = {0.10f, 0.03f, 0.03f, 0.95f}, hov[4] = {0.75f, 0.15f, 0.10f, 0.98f};
     const float white[4] = {1, 1, 1, 1}, grey[4] = {0.55f, 0.6f, 0.68f, 1}, gold[4] = {1.0f, 0.85f, 0.3f, 1};
-    a.gfx.drawPanel(Mat4::fromPose(k * Pose{Quat{}, {0, 0.05f, -0.002f}}, {0.46f, 0.24f, 1}), bg);
+    a.gfx.drawPanel(Mat4::fromPose(k * Pose{Quat{}, {0, 0.0f, -0.003f}}, {0.46f, 0.34f, 1}), bg);   // (down past SUMMON BALL)
     a.gfx.drawPanel(Mat4::fromPose(k, {0.40f, 0.09f, 1}), a.queueHover == 0 ? hov : btn);
     a.gfx.drawText(myPos < 0 ? "JOIN QUEUE" : "LEAVE QUEUE", k * Pose{Quat{}, {0, 0, 0.004f}}, 0.04f, white);
     char buf[64];
@@ -16660,72 +18400,7 @@ static void drawQueueStation(App& a, int myPos, int queued, const std::string ne
         const std::string v = "PRESS " + readyName(a) + ": CHANGE VIEW (" + waitViewName(a, a.waitView) + ")";
         a.gfx.drawText(v, k * Pose{Quat{}, {0, 0.135f, 0.004f}}, 0.018f, gold);
     }
-    if (!a.showNames && a.shotQueue < 0) return;   // (the screen: only with the left stick's click)
-    // the screen: to the player's right (the kiosk's +X) and a little nearer, at about eye height, turned toward
-    // them (68 degrees) with its top tilted back, clear of the court ahead
-    const float W = 0.62f, H = 0.27f;
-    const Pose sc = queueScreenPose(a);   // (THE FUSHIGI BALL's button under it)
-    auto at = [&](float u, float v) { return sc * Pose{Quat{}, {u, v, 0.004f}}; };
-    const float frame[4] = {0.25f, 0.30f, 0.38f, 0.9f};
-    a.gfx.drawPanel(Mat4::fromPose(sc * Pose{Quat{}, {0, 0, -0.003f}}, {W + 0.015f, H + 0.015f, 1}), frame);
-    a.gfx.drawPanel(Mat4::fromPose(sc, {W, H, 1}), bg);
-    auto col = [&](int p, float c[4]) { const float* t = g.np == 4 ? teamRGB(a, p) : a.sideRGB[p & 1]; c[0] = t[0] * 0.6f + 0.4f; c[1] = t[1] * 0.6f + 0.4f; c[2] = t[2] * 0.6f + 0.4f; c[3] = 1; };
-    float c0[4], c1[4];
-    if (g.np == 2) {
-        col(0, c0); col(1, c1);
-        std::string n0 = playerLabel(a, 0), n1 = playerLabel(a, 1);
-        if (n0.size() > 12) n0.resize(12);
-        if (n1.size() > 12) n1.resize(12);
-        a.gfx.drawText(n0, at(-0.20f, 0.085f), 0.030f, c0);
-        a.gfx.drawText(n1, at(0.20f, 0.085f), 0.030f, c1);
-        snprintf(buf, sizeof buf, "%d", g.pl[0].score); a.gfx.drawText(buf, at(-0.075f, 0.03f), 0.075f, c0);
-        snprintf(buf, sizeof buf, "%d", g.pl[1].score); a.gfx.drawText(buf, at(0.075f, 0.03f), 0.075f, c1);
-        a.gfx.drawText("-", at(0, 0.03f), 0.05f, grey);
-        snprintf(buf, sizeof buf, "STRIKES %d", g.pl[0].strikesAgainst); a.gfx.drawText(buf, at(-0.20f, 0.03f), 0.020f, grey);
-        snprintf(buf, sizeof buf, "STRIKES %d", g.pl[1].strikesAgainst); a.gfx.drawText(buf, at(0.20f, 0.03f), 0.020f, grey);
-        if (g.tun.advanced) snprintf(buf, sizeof buf, "ROUND %d  -  ROUNDS %d - %d  %s", std::max(1, g.round), g.pl[0].roundWins, g.pl[1].roundWins, clockLine(g).c_str());
-        else snprintf(buf, sizeof buf, "%s%s", clockLine(g).c_str(), g.tun.shields ? "" : "  -  HOTDOG");
-        a.gfx.drawText(buf, at(0, -0.035f), 0.024f, g.overtime ? gold : white);
-    } else {   // four: each corner or team, its score (FIREBALL BLITZ: its health); how many are still in
-        const bool teams = !g.octagon() && g.tun.teamMode != TEAMS_FFA;
-        const int n = teams ? 2 : 4;
-        for (int t = 0; t < n; ++t) {
-            float c[4]; col(t, c);
-            if (g.octagon()) {   // (FIREBALL BLITZ: always the four players, each in its colour: its team's, in teams)
-                const float* pc = playerRGB(a, t);
-                for (int k = 0; k < 3; ++k) c[k] = pc[k] * 0.6f + 0.4f;
-            }
-            const float u = (t - 0.5f * (n - 1)) * (W / n);
-            if (g.octagon()) {   // its health: a square for each point left (as over their heads), OUT when gone
-                if (!g.alive(t)) a.gfx.drawText("OUT", at(u, 0.04f), 0.04f, grey);
-                else {
-                    const int hp = g.maxHealth(t);   // (3 v 1: THE ONE's three times HEALTH)
-                    const float pip = std::min(0.024f, (W / n - 0.02f) / (hp * 1.35f)), gap = pip * 1.35f;
-                    for (int i = 0; i < hp; ++i) {
-                        const bool full = i < g.pl[t].health;
-                        const float pc[4] = {full ? c[0] : 0.14f, full ? c[1] : 0.14f, full ? c[2] : 0.16f, full ? 1.f : 0.7f};
-                        a.gfx.drawPanel(Mat4::fromPose(at((u - 0.5f * gap * (hp - 1)) + i * gap, 0.04f), {pip, pip, 1}), pc);
-                    }
-                }
-            } else {
-                snprintf(buf, sizeof buf, "%d", g.teamScore(t));
-                a.gfx.drawText(buf, at(u, 0.04f), 0.07f, c);
-            }
-            std::string nm = teams ? (t == 0 ? "BLUE TEAM" : "ORANGE TEAM") : playerLabel(a, t);
-            if (nm.size() > (n == 2 ? 14u : 9u)) nm.resize(n == 2 ? 14 : 9);
-            a.gfx.drawText(nm, at(u, 0.095f), 0.022f, c);
-        }
-        if (g.octagon()) snprintf(buf, sizeof buf, "%d STILL IN", g.aliveCount());
-        else snprintf(buf, sizeof buf, "%s", clockLine(g).c_str());
-        a.gfx.drawText(buf, at(0, -0.035f), 0.024f, white);
-    }
-    // the queue's next two (YOU when it is us), or the round's end
-    const char* end = g.match == MatchState::RoundSummary ? "ROUND OVER" : g.match == MatchState::MatchSummary ? "MATCH OVER" : nullptr;
-    if (end) a.gfx.drawText(end, at(0, -0.09f), 0.028f, gold);
-    else if (!next[0].empty()) {
-        std::string t = "NEXT: " + next[0] + (next[1].empty() ? "" : "   THEN: " + next[1]);
-        a.gfx.drawText(t, at(0, -0.09f), t.size() > 34 ? 0.018f : 0.022f, next[0] == "YOU" ? gold : grey);
-    } else a.gfx.drawText("NOBODY IN THE QUEUE", at(0, -0.09f), 0.020f, grey);
+    drawToyButton(a);   // (SUMMON BALL, under JOIN QUEUE)
 }
 
 // FOUL LINE moved (0.3.20): the court drawn with its line where the line is now. The court is built as a middle (out
@@ -16774,7 +18449,7 @@ static void fairMatchNotice(App& a) {
     a.fairTold = true;
     const char* what = nullptr;
     if (a.game.np == 2 && !t.experimental && t.foulShift != 0 && t.foulShiftNow() == 0) what = "FOUL LINE: REGULATION (A PLAYER NEEDS 0.3.20)";
-    else if (a.game.np == 2 && t.strikeSpeed != 0 && t.strikeSpeedNow() == 0) what = "STRIKES: REGULATION (A PLAYER NEEDS 0.3.19)";
+    else if (a.game.np == 2 && t.strikeSpeed >= 1 && t.strikeSpeed <= 3 && t.strikeSpeedNow() == 0) what = "STRIKES: REGULATION (A PLAYER NEEDS 0.3.19)";
     else if (a.game.np == 2 && !t.roomOptionsNow() && (!t.experimental || t.expRoom == ROOM_DIAMOND) &&
              ((t.maiden && t.shields) || t.aimAssist >= 0 || t.strikeZone != 1 || t.ballGrowth != 3 ||
               (t.advanced && t.advancedRoundsToWin != 2) || (t.shields && t.shieldSize != 0) ||
@@ -16786,7 +18461,11 @@ static void fairMatchNotice(App& a) {
         what = "WALLS: LESSER (A PLAYER NEEDS 0.3.26)";   // (BOUNCES IN FOUR CORNERS, 0.3.26)
     else if (t.feelRoom() && !t.feelNow() && (t.throwPower || t.knuckleReturns))
         what = "THROW POWER AND KNUCKLE RETURNS: REGULATION (A PLAYER NEEDS 0.3.25)";   // (0.3.25)
-    else if (t.feelNow() && ((t.throwPower >= 2 && !t.fullThrowNow()) || (t.knuckleReturns >= 2 && !t.fullPunchNow())))
+    else if (t.feelNow() && t.knuckleReturns == 4 && !t.classicDeflectNow())
+        what = "KNUCKLE RETURNS: REGULATION (A PLAYER NEEDS 0.3.33)";   // (CLASSIC, 0.3.33)
+    else if ((t.feelNow() && t.throwPower == 4 && !t.classicThrowNow()) || (a.game.np == 2 && t.strikeSpeed >= 4 && t.strikeSpeedNow() != 4))
+        what = "CLASSIC THROWS AND STRIKES: REGULATION (A PLAYER NEEDS 0.3.33)";   // (THE CLASSIC THROW, 0.3.33)
+    else if (t.feelNow() && ((t.throwPower >= 2 && t.throwPower <= 3 && !t.fullThrowNow()) || (t.knuckleReturns >= 2 && t.knuckleReturns <= 3 && !t.fullPunchNow())))
         what = "FULL EFFORT: NATURAL AND PUNCH (A PLAYER NEEDS 0.3.26)";   // (0.3.26)
     else if (t.feelNow() && ((t.throwPower == 3 && t.fullThrowNow() && !t.firmThrowNow()) ||
                              (t.knuckleReturns == 3 && t.fullPunchNow() && !t.maxPunchNow())))
@@ -16796,7 +18475,7 @@ static void fairMatchNotice(App& a) {
     else if (t.bouncesNow() && (t.wallsClassic || t.curveAssist || t.aimOffWalls) && !t.wallsClassicNow() && !t.curveAssistNow() &&
              !t.aimOffWallsNow())
         what = "CLASSIC, CURVE ASSIST AND AIM OFF WALLS: OFF (A PLAYER NEEDS 0.3.27)";   // (0.3.27)
-    else if (t.roomOptionsNow() && ((t.ballGrowth >= 4 && t.ballGrowthNow() != 4) || (t.strikeSpeed >= 3 && t.strikeSpeedNow() != 3)))
+    else if (t.roomOptionsNow() && ((t.ballGrowth >= 4 && t.ballGrowthNow() != 4) || (t.strikeSpeed == 3 && t.strikeSpeedNow() != 3)))
         what = "CLASSIC BALL: REGULATION (A PLAYER NEEDS 0.3.32)";   // (THE CLASSIC BALL, 0.3.32; HOMING is every room's
                                                                      //  default, not a choice: straight returns go unsaid)
     else if (a.game.octagon() && t.teamMode != TEAMS_FFA && !t.blitzTeamsNow())
@@ -16828,8 +18507,9 @@ static void drawRoomPeople(App& a, int pass) {
             for (int h = 0; h < 2; ++h)
                 if (shown.hand[h].tracked && !insideTank((shown.hand[h].resting ? shown : m.in).hand[h].grip.p))
                     drawLancerAt(a, Mat4::fromPose(shown.hand[h].grip), h, look, pass, Mat4::identity(), false, m.in.avatar,
-                                 shown.hand[h].trigger, 1.f, false, shown.hand[h].bare,   // (their grip isn't sent with a waiting player's pose: held)
+                                 shown.hand[h].trigger, 1.f, false, shown.hand[h],   // (their grip isn't sent with a waiting player's pose: held)
                                  false, foreOf(a, rigKey, !a.avModels.empty()));   // (THE WRIST BENDS)
+            if (a.net.localWaiting() && !a.rpPass) drawOthersToy(a, m, pass);   // (THE FUSHIGI BALL, 0.3.33: the others waiting see it)
             if (pass == 1 && m.queuePos >= 0) {
                 Vec3 f = normalize(Vec3{a.viewHead.p.x - m.in.head.p.x, 0, a.viewHead.p.z - m.in.head.p.z});
                 static const char* kPlace[4] = {"NEXT", "2ND", "3RD", "4TH"};
@@ -16847,7 +18527,7 @@ static void drawRoomPeople(App& a, int pass) {
         Vec3 nz = k.q.rotate({0, 0, 1});
         float len = 1.2f;
         const float den = dot(d, nz);
-        if (a.queueHover == 0 && den < -1e-3f) len = dot(k.p - o, nz) / den;
+        if ((a.queueHover == 0 || a.toy.hover == 0) && den < -1e-3f) len = dot(k.p - o, nz) / den;
         const float laser[4] = {1.0f, 0.35f, 0.25f, 1};
         a.gfx.drawBox(Mat4::fromPose({a.aim[a.pointerHand].q, o + d * (len * 0.5f)}, {0.003f, 0.003f, len * 0.5f}), laser, true);
         if (a.queueHover == 0) a.gfx.drawSphere(o + d * len, 0.008f, laser, true);
@@ -16858,7 +18538,7 @@ static void drawRoomPeople(App& a, int pass) {
         for (int h = 0; h < 2; ++h)
             if (mine.hand[h].tracked)
                 drawLancerAt(a, Mat4::fromPose(mine.hand[h].grip), h, look, pass, Mat4::identity(), false, a.myAvatar,
-                             mine.hand[h].trigger, mine.hand[h].squeeze, true, mine.hand[h].bare);
+                             mine.hand[h].trigger, mine.hand[h].squeeze, true, mine.hand[h]);
     }
     if (pass == 1 && a.showNames && !a.rpPass) {   // PLAYERS' NAMES: the players in the match, not yourself
         const int L = a.watchIp != 0 ? -1 : a.net.localSlot();
@@ -16876,18 +18556,14 @@ static void drawRoomPeople(App& a, int pass) {
     if (!inTank)
         for (const RoomInfo::Watcher& w : rm->watchers)
             if (w.where == 1 && w.id != me) a.gfx.drawSprite(w.pos, 0.09f, kBlue, a.viewHead.p, 0);
-    // our own JOIN QUEUE kiosk, and the queue screen on it
+    // our own JOIN QUEUE kiosk (who is next: on the jumbotron)
     if (a.net.localWaiting()) {
         int queued = 0;
-        std::string line[2];   // who is next and after them (the queue's first two)
-        for (const RoomInfo::Member& m : rm->members) {
-            queued += m.queuePos >= 0;
-            if (m.queuePos == 0 || m.queuePos == 1)
-                if (const char* n = rm->nameOf(m.id)) line[m.queuePos] = m.id == a.net.session() ? "YOU" : n;
-        }
-        drawQueueStation(a, a.net.localQueuePos(), queued, line);
+        for (const RoomInfo::Member& m : rm->members) queued += m.queuePos >= 0;
+        drawQueueStation(a, a.net.localQueuePos(), queued);
     }
 }
+
 
 // ------------------------------------------------------------------ spectator hub: live miniature arenas
 static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q, float s, int pass, bool hover, const RoomInfo* rmini,
@@ -16966,7 +18642,7 @@ static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q,
         for (int k = 0; k < 3; ++k) bp.tintMul[k] = 0.7f + 0.3f * pc[k];
         Pose hp = ps.in.head;
         const bool bodied = hp.p.y > 0.3f && !a.avModels.empty();
-        const PlayerInput pin = handsApart(a, bodied ? atRest(a, ps.in, rigBase + p, heldIn(ps.ball)) : ps.in, ps.in.avatar);   // (AT REST)
+        const PlayerInput pin = handsApart(a, bodied ? courtBody(a, g, p, ps.in, rigBase + p) : ps.in, ps.in.avatar);   // (AT REST)
         if (bodied) {
             drawAvatarBody(a, pin, p, pass, M(Mat4::identity()), false, true, 0, rigBase + p, &g);   // (its own, not the court's)
         } else if (hp.p.y > 0.3f) {
@@ -16985,7 +18661,7 @@ static void drawMiniMatch(App& a, const Game& g, const Vec3& at0, const Quat& q,
             if (!a.avModels.empty()) { hp2 = DrawParams(); applyLook(hp2, look); }
             hp2.mirrored = (h == 0);
             drawGauntlet(a, ps.in.avatar, M(Mat4::fromPose(pin.hand[h].grip) * mirror), hp2, pass, pin.hand[h].trigger, h,
-                         ps.isBot ? 1.f : pin.hand[h].squeeze, false, pin.hand[h].bare,
+                         ps.isBot ? 1.f : pin.hand[h].squeeze, false, pin.hand[h],
                          ps.ball.state == BallState::Held && ps.ball.heldHand == h,   // (a bot holds on: botsHoldOn)
                          foreOf(a, rigBase + p, bodied), -1,   // (THE WRIST BENDS)
                          classicHeldBall(a, g, p, h, pin.hand[h].grip, false));   // (CLASSIC's jaws on its ball)
@@ -17522,6 +19198,15 @@ static void smoothPlayers(App& a, float dt) {
     }
     botsHoldOn(a.game, a.viewIn);
 }
+// THE CLASSIC HOLD'S FLOAT, once a frame (both eyes draw the same), from the hands as they are drawn: anybody's
+static void stepHeldTrails(App& a, float dt) {
+    for (int p = 0; p < a.game.np && p < kMaxPlayers; ++p) {
+        const Ball& b = a.game.pl[p].ball;
+        const int h = b.heldHand;
+        if (!a.game.tun.classicThrowNow() || b.state != BallState::Held || h < 0 || h > 1) { a.heldTrail[p].reset(); continue; }
+        if (a.viewIn[p].hand[h].tracked) a.heldTrail[p].step(a.viewIn[p].hand[h].grip, a.game.holdLocal(h), h, dt);
+    }
+}
 
 // The Crowd in the stands. Places for each end (tools/blender/make_arena.py: tiers 0.95 m deep and 0.62 m higher each,
 // the side stands' first tier 8.4 m out, the end stands' 14.4 m out): the side stands on that end's half first, then
@@ -17777,7 +19462,9 @@ static void drawAnnouncement(App& a, const std::string& t, const Pose& at, float
 // THE GUTTER (0.3.27): its facets as lit glass along the room's long edges (the collision's own, gutterStrips; the foul
 // zones' copies 5 cm inside not drawn), a neon line where it meets each face and a fainter one down its middle; on the
 // SQUARE, past each foul line, those lines in that end's colour (its foul zone, as the rest of it)
+static int g_benchArena = -1;   // (PA_BENCH: the arena's section left out; 1000: THE GUTTER; -1 none)
 static void drawGutter(App& a) {
+    if (g_benchArena == 1000) return;
     const Game& g = a.game;
     if (g.arenaGutter <= 0 || g.arenaKind == ARENA_OCTAGON) return;
     static int madeKind = -1, madeLevel = -1;
@@ -17812,6 +19499,15 @@ static void drawGutter(App& a) {
         else a.gfx.drawPanelSolid(m, glass);
     }
     const bool square = g.arenaKind == ARENA_CLASSIC;
+    // (all its lines in one draw, 0.3.33: a draw each before)
+    static std::vector<std::array<Vec3, 2>> ends;
+    static std::vector<Renderer::Ribbon> glow;
+    ends.clear(); glow.clear();
+    ends.reserve(strips.size() / 7 * 9);   // (glow points into it: never moved while filled)
+    auto line = [&](const Vec3& p0, const Vec3& p1, float wide, const float* c) {
+        ends.push_back({p0, p1});
+        glow.push_back({ends.back().data(), 2, wide, {c[0], c[1], c[2], 1.f}, false});
+    };
     for (size_t k = 0; k + 7 <= strips.size(); k += 7) {
         const GutterStrip &first = strips[k], &mid = strips[k + 3], &last = strips[k + 6];
         const Vec3 lines[3] = {first.a + first.n * 0.004f, (mid.a + mid.b) * 0.5f + mid.n * 0.004f, last.b + last.n * 0.004f};
@@ -17819,8 +19515,7 @@ static void drawGutter(App& a) {
             const float wide = l == 1 ? 0.008f : 0.014f;
             const float* base = l == 1 ? dim : neon;
             if (!square) {
-                const Vec3 ln[2] = {lines[l] + first.dir * first.x0, lines[l] + first.dir * first.x1};
-                a.gfx.drawRibbon(ln, 2, wide, base, false);
+                line(lines[l] + first.dir * first.x0, lines[l] + first.dir * first.x1, wide, base);
                 continue;
             }
             const float cut[4] = {first.x0, -4.75f, 4.75f, first.x1};
@@ -17831,11 +19526,11 @@ static void drawGutter(App& a) {
                     const float k2 = l == 1 ? 0.55f : 1.f;
                     c[0] = sc[0] * k2; c[1] = sc[1] * k2; c[2] = sc[2] * k2;
                 }
-                const Vec3 ln[2] = {lines[l] + Vec3{cut[part], 0, 0}, lines[l] + Vec3{cut[part + 1], 0, 0}};
-                a.gfx.drawRibbon(ln, 2, wide, c, false);
+                line(lines[l] + Vec3{cut[part], 0, 0}, lines[l] + Vec3{cut[part + 1], 0, 0}, wide, c);
             }
         }
     }
+    if (!glow.empty()) a.gfx.drawRibbons(glow.data(), (int)glow.size());
 }
 
 static void drawDiamondArena(App& a, int pass, float now) {
@@ -18091,7 +19786,7 @@ static void drawTraining(App& a, int pass) {
         std::snprintf(buf, sizeof buf, "%s LEFT %d", L.kind == THROW || L.kind == STRIKES ? "THROWS" : "TRIES", std::max(0, left));
         txt(buf, 0.8f, 0.10f, 0.05f, grey);
         if (T.attempts > 0) { std::snprintf(buf, sizeof buf, "ACCURACY %d%%", T.successes * 100 / T.attempts); txt(buf, 0.8f, 0.0f, 0.05f, grey); }
-        if (ph == Phase::Done) txt(readyName(a) + (T.result.passed && nextInTrack(T.lesson) >= 0 ? ": NEXT LESSON  -  MENU BUTTON: MORE" : ": TRY AGAIN  -  MENU BUTTON: MORE"),
+        if (ph == Phase::Done) txt(readyName(a) + (T.result.passed && nextInTrack(T.lesson) >= 0 ? ": NEXT LESSON  -  " : ": TRY AGAIN  -  ") + menuName(a, "MENU BUTTON") + ": MORE",
                                    0, -0.2f, 0.045f, gold);
         else txt(!T.line.empty() ? T.line : units::text(L.tip1, a.usUnits), 0, -0.2f, 0.04f, T.line.empty() ? grey : gold);
     }
@@ -18311,14 +20006,20 @@ static void drawBlitzHelp(App& a, int pass) {
 }
 
 static const Vec3 kUpV{0, 1, 0};
+static bool g_shotFire = false;   // (PA_SHOTFIRE: the pictures' twelve fireballs in the air, their echoes as if they had flown there)
 static void drawFireballs(App& a, int pass, const float (*teamCol)[4]) {
     const Game& g = a.game;
     const int L = a.net.localIndex();
     const float now = float(nowSeconds() - a.startTime);
+    if (pass == 1) { a.gfx.glowBegin(); a.gfx.instBegin(); }   // (their glows and tails in one draw; the balls and echoes in a few)
     for (int p = 0; p < g.np; ++p)
         for (int k = 0; k < Game::kMaxFire; ++k) {
             const Ball& f = g.fire[p][k];
             App::FireEcho& fe = a.fireEcho[p][k];
+            if (g_shotFire) {
+                fe.n = App::FireEcho::kN; fe.head = 0;
+                for (int i = 0; i < fe.n; ++i) { const float back = (fe.n - 1 - i) / 90.f; fe.p[i] = f.pos - f.vel * back; fe.t[i] = now - back; }
+            }
             if (f.state != BallState::Flying) { fe.n = 0; continue; }
             const float* tc = teamCol[p & 3];
             const float r = g.tun.projectileRadius * f.scale;
@@ -18334,7 +20035,7 @@ static void drawFireballs(App& a, int pass, const float (*teamCol)[4]) {
                     fe.head = (fe.head + 1) % N; fe.n = std::min(N, fe.n + 1);
                 }
                 const float fireC[3] = {1.0f, 0.42f, 0.08f};
-                for (int e = 1; e <= 4; ++e) {
+                for (int e = 1; e <= 4 && pass == 1; ++e) {   // (see-through: nothing of them in the solid pass)
                     const float want = now - 0.055f * e;   // (where it was this long ago, between two of the points)
                     Vec3 at{};
                     bool found = false;
@@ -18352,6 +20053,7 @@ static void drawFireballs(App& a, int pass, const float (*teamCol)[4]) {
                     DrawParams ep;
                     for (int c = 0; c < 3; ++c) ep.tintMul[c] = 2.0f * fade * (0.65f * fireC[c] + 0.35f * tc[c]);
                     ep.alphaMul = fade;
+                    ep.distant = true;   // (0.3.33: small, faint and quick: a quarter of the triangles)
                     ep.uvOff[0] = wrapUV(now * 0.6 + e * 0.13); ep.uvOff[1] = wrapUV(now * 0.4);
                     a.gfx.draw(a.projectile, Mat4::fromPose({Quat{}, at}, {sc, sc, sc}), ep, pass);
                     a.gfx.draw(a.shell, Mat4::fromPose({Quat::axisAngle(kUpV, now * 9.f + e), at}, {sc, sc, sc}), ep, pass);
@@ -18407,7 +20109,11 @@ static void drawFireballs(App& a, int pass, const float (*teamCol)[4]) {
             a.gfx.drawSprite(u.pos + d, 0.12f * k + 0.05f, c, a.viewHead.p, 0);
         }
     }
-    // health: a pip a hit, over everyone's head (turned to you); yours in front of you at your waist
+    a.gfx.instEnd();
+    a.gfx.glowEnd();   // (before the health's panels, which cover a glow behind them)
+    // health: a pip a hit, over everyone's head (turned to you); yours in front of you at your waist (in one draw: at
+    // HEALTH 10 the pips were 44)
+    a.gfx.uiBegin();
     for (int p = 0; p < g.np; ++p) {
         if (!g.alive(p) || (g.match == MatchState::WaitingForPlayers && !g.pl[p].in.headTracked)) continue;
         const int maxH = g.maxHealth(p);   // (3 v 1: THE ONE's three times HEALTH)
@@ -18424,13 +20130,14 @@ static void drawFireballs(App& a, int pass, const float (*teamCol)[4]) {
         const float pip = std::min(0.07f, 0.6f / (maxH * 1.35f)), gap = pip * 1.35f;   // (at most 60 cm across: THE ONE has 15)
         const float* tc = teamCol[p & 3];
         const float back[4] = {0.01f, 0.02f, 0.04f, 0.7f};
-        a.gfx.drawPanel(Mat4::fromPose({q, at - q.rotate({0, 0, 0.004f})}, {gap * maxH + 0.04f, pip + 0.04f, 1}), back);
+        a.gfx.uiQuad(Mat4::fromPose({q, at - q.rotate({0, 0, 0.004f})}, {gap * maxH + 0.04f, pip + 0.04f, 1}), back);
         for (int i = 0; i < maxH; ++i) {
             const bool full = i < g.pl[p].health;
             const float c[4] = {full ? tc[0] * 0.7f + 0.3f : 0.12f, full ? tc[1] * 0.7f + 0.3f : 0.12f, full ? tc[2] * 0.7f + 0.3f : 0.14f, full ? 0.95f : 0.6f};
-            a.gfx.drawPanel(Mat4::fromPose({q, at + q.rotate({(i - 0.5f * (maxH - 1)) * gap, 0, 0})}, {pip, pip, 1}), c);
+            a.gfx.uiQuad(Mat4::fromPose({q, at + q.rotate({(i - 0.5f * (maxH - 1)) * gap, 0, 0})}, {pip, pip, 1}), c);
         }
     }
+    a.gfx.uiEnd();
 }
 
 // THE DECK (0.3.22; the owner, 2026-11-19: "in fireball blitz there are gaps in the floor where player four in queue is
@@ -18788,10 +20495,10 @@ static void drawWorld(App& a, int pass) {
             const AvatarDesc& look = a.viewIn[p].avatar;
             const bool bodied = (p != L || (a.viewing && !a.shotGloves)) && p != a.dcEyesOf && a.viewIn[p].head.p.y > 0.3f;
             const PlayerInput vin =
-                handsApart(a, bodied ? atRest(a, a.viewIn[p], floorRig(a, p), heldIn(g.pl[p].ball)) : a.viewIn[p], look);   // (AT REST)
+                handsApart(a, bodied ? courtBody(a, g, p, a.viewIn[p], courtRig(a, p)) : a.viewIn[p], look);   // (AT REST)
             if (bodied)
                 drawAvatarBody(a, vin, p, pass, R, true, true, 0, floorRig(a, p), &g);   // (a bot's hips as it stands: issue #31)
-            const AvatarLook lk = lookOf(a, look, p);
+            AvatarLook lk = lookOf(a, look, p);
             for (int h = 0; h < 2; ++h) {
                 if (!vin.hand[h].tracked) continue;
                 Mat4 mirror = Mat4::identity();
@@ -18801,7 +20508,7 @@ static void drawWorld(App& a, int pass) {
                 hp.mirrored = h != 0;   // (the floor's mirror flips each hand's own)
                 hp.distant = true;
                 drawGauntlet(a, look, R * Mat4::fromPose(vin.hand[h].grip) * mirror, hp, pass, vin.hand[h].trigger, h,
-                             vin.hand[h].squeeze, false, vin.hand[h].bare,
+                             vin.hand[h].squeeze, false, vin.hand[h],
                              g.pl[p].ball.state == BallState::Held && g.pl[p].ball.heldHand == h,
                              foreOf(a, floorRig(a, p), bodied), -1,   // (THE WRIST BENDS)
                              classicHeldBall(a, g, p, h, vin.hand[h].grip, true));   // (CLASSIC's jaws on its ball)
@@ -18916,6 +20623,7 @@ static void drawWorld(App& a, int pass) {
         ap.glassMul = a.mrView ? a.ptGlass : 1.f;   // PASSTHROUGH: GLASS WALLS
         if (portal) { ap.portal = portalV; ap.portalWin = winCourt; }   // (PORTAL's window: your side whole, the far side through it)
         if (isDesktop(a) || a.shotGlass) ap.glowMul = a.dcGlass;   // (the PC spectator's ARENA GLASS)
+        if (g_benchArena >= 0 && g_benchArena < 64) ap.skip |= 1ull << g_benchArena;
         drawCourtModel(a, a.arena, Mat4::identity(), ap, pass);
     }
     if (pass == 1 && !keyBg && !drop(PROF_ARENA)) drawGutter(a);   // (THE GUTTER, 0.3.27: the SQUARE, DIAMOND)
@@ -19068,8 +20776,8 @@ static void drawWorld(App& a, int pass) {
         // (AT REST: an untracked hand hanging at the side with its glove on, wherever this player's body is drawn below)
         const bool bodied = (p != L || (a.viewing && !a.shotGloves)) && !(p == a.dcEyesOf && !a.rttPass && only < 0) &&
                             !a.avModels.empty() && a.viewIn[p].head.p.y > 0.3f;
-        const PlayerInput vin = handsApart(a, bodied ? atRest(a, a.viewIn[p], courtRig(a, p), heldIn(ps.ball)) : a.viewIn[p], look);
-        const AvatarLook lk = lookOf(a, look, p);
+        const PlayerInput vin = handsApart(a, bodied ? courtBody(a, g, p, a.viewIn[p], courtRig(a, p)) : a.viewIn[p], look);
+        AvatarLook lk = lookOf(a, look, p);
         // opponent body (local player has no body, like the original first-person view); spectators see both
         // (the PC spectator's eyes camera: that player's own body left out, as in their headset)
         // (never in the close-ups, the VS screen's and the win screen's: with the camera on a player's eyes, AUTO's
@@ -19105,16 +20813,82 @@ static void drawWorld(App& a, int pass) {
         // tracking draws its own). Your hands stay where they are tracked. Drawing only
         const bool ownHands = p == L && ((!a.viewing && !a.rpPass) || a.shotBare);
         const avatar::RigState* myArm = nullptr;
+        avatar::RigState eyeCuff;   // (YOUR CUFF OFF YOUR OWN SHIELD: your arms as your cuffs follow them)
+        int eyeCuffMask = 0;
+#if defined(PA_ASTER_QUEST_PORT)
+        int asterOwnCuffMask=0;
+#endif
         if (ownHands && !bodied && !a.noBend && !a.avModels.empty() && (vin.hand[0].tracked || vin.hand[1].tracked) &&
             !drop(PROF_PLAYERS) && !(!a.viewing && drop(PROF_OWNHANDS))) {
             int mask = 0;
             for (int h = 0; h < 2; ++h)
                 if (vin.hand[h].tracked && !vin.hand[h].bare && !a.noOwnForearms) mask |= 1 << h;
             g_ownForeDrawn = 0;
-            drawAvatarBody(a, vin, p, pass, Mat4::identity(), false, false, 0, kOwnHandsRig, nullptr, mask);
-            myArm = foreOf(a, kOwnHandsRig, true);
+            if (g.tun.shields && g.tun.shieldPlacement == 1 && !g.tun.classicThrowNow() && !a.noBend)   // (CLASSIC's stands elsewhere)
+                for (int h = 0; h < 2; ++h) if (vin.hand[h].tracked) eyeCuffMask |= 1 << h;
+#if defined(PA_ASTER_QUEST_PORT)
+            if (!a.viewing && !a.rpPass && !a.rttPass && !a.spectating && &g==&a.game &&
+                avatar::gauntletOf(look)==asterQuest::kStyle && g.tun.shieldPlacement==1) {
+                for (int h=0;h<2;++h)
+                    if (vin.hand[h].tracked && !vin.hand[h].bare && asterQuestWristLinerFit(a,h))
+                        asterOwnCuffMask|=1<<h;
+            }
+            // (the forearm stays in his fitted cuff, turned with it: left out, the cuff was an open bell on a grey plate, not
+            // the mirror's: the owner's pictures on MOJO, 2026-12-22, as she had asked for hers on 12-14)
+            eyeCuffMask |= asterOwnCuffMask;
+            drawAvatarBody(a, vin, p, pass, Mat4::identity(), false, false, 0, kOwnHandsRig, nullptr, mask,
+                           eyeCuffMask ? &eyeCuff : nullptr, eyeCuffMask, asterOwnCuffMask);
+#else
+            drawAvatarBody(a, vin, p, pass, Mat4::identity(), false, false, 0, kOwnHandsRig, nullptr, mask,
+                           eyeCuffMask ? &eyeCuff : nullptr, eyeCuffMask);
+#endif
+            myArm = eyeCuffMask ? &eyeCuff : foreOf(a, kOwnHandsRig, true);
         }
+#ifdef PA_ASTER_QUEST_PORT
+        asterQuest::OpticalHand protonHands[2]{};
+        const bool localProton=pass==1 && ownHands && !a.viewing && !a.spectating &&
+            !a.rpPass && !a.rttPass && (&g==&a.game) && asterQuest::wears(avatar::gauntletOf(look)) &&
+            a.asterQuestModels.ready && ps.ball.state==BallState::Held && g.shieldCharged(ps.ball) &&
+            ps.ball.heldHand>=0 && ps.ball.heldHand<2 && ps.hands[ps.ball.heldHand].shieldUp &&
+            vin.hand[ps.ball.heldHand].tracked;
+#endif
         for (int h = 0; h < 2 && !drop(PROF_PLAYERS) && !(p == L && !a.viewing && drop(PROF_OWNHANDS)); ++h) {
+            const bool primary = &g == &a.game && !a.rpPass && !a.rttPass;   // (the game itself, not a replay or a court's copy)
+            const bool captured = ps.ball.state == BallState::Held && ps.ball.heldHand == h;
+#ifdef PA_ASTER_QUEST_PORT
+            // Read-only visual state from this actual game, not replays or court copies.
+            asterQuest::DrawState caster{};
+            const bool questAster=asterQuestHardwareFits(a,avatar::gauntletOf(look),h,vin.hand[h].bare);
+            const bool grapplers=questAster && avatar::gauntletOf(look)==asterQuest::kStyle;   // (its own besides)
+            caster.show=questAster;
+            if (questAster && ps.hands[h].shieldUp) {
+                caster.shieldRaised=true;
+                caster.pane=Mat4::fromPose(vin.hand[h].grip)*Mat4::fromPose(g.shieldLocal(h))*shieldSizeM(g)*g_plateLocal;
+            }
+            if (primary) {
+                const bool powered=questAster && asterQuest::wingPowered(vin.hand[h].tracked,
+                    ps.hands[h].shieldUp,captured,ps.ball.heldHand,h,g.shieldCharged(ps.ball));
+                caster.phase=a.asterQuestWings[p][h].update(g.now,powered);
+                if (a.shotWings && captured && caster.shieldRaised) caster.phase=1.f;   // (pictures: --shieldup --heldball)
+                caster.power=asterQuest::gain(true,ps.hands[h].shieldUp,1.f,g.now);
+                // (your controller stays in the hand with the ball held, as with the other gauntlets: the owner, 2026-12-25, "the
+                // grappler's controller disappears when you have the ball held ... please put it back". It had given way to
+                // the tractor beam, which is no longer drawn: kTetherShown)
+            }
+#endif
+#ifdef PA_ASTER_QUEST_PORT
+            if (localProton) {
+                auto& sight=protonHands[h];
+                sight.tracked=vin.hand[h].tracked;
+                sight.grip=vin.hand[h].grip.p;
+                sight.caster=caster.show;
+                sight.raised=caster.shieldRaised;
+                sight.pane=caster.pane;
+                sight.phase=caster.phase;
+                sight.powered=asterQuest::wingPowered(sight.tracked,sight.raised,captured,ps.ball.heldHand,h,true);
+                caster.optical=&sight;
+            }
+#endif
             if (!vin.hand[h].tracked) continue;
             Mat4 grip = Mat4::fromPose(vin.hand[h].grip);
             Mat4 mirror = Mat4::identity();
@@ -19128,12 +20902,16 @@ static void drawWorld(App& a, int pass) {
             // fingers of now, and so is a clip made from it; review 2026-12-03)
             const bool ownHand = ownHands;
             drawGauntlet(a, look, grip * mirror, hp, pass, vin.hand[h].trigger, h, vin.hand[h].squeeze, ownHand,
-                         vin.hand[h].bare,   // (BARE HANDS: no controller in a bare hand, anyone's)
+                         vin.hand[h],   // (BARE HANDS: no controller in a bare hand, anyone's; else that player's own kind)
                          ps.ball.state == BallState::Held && ps.ball.heldHand == h,   // (the tether: its ball held)
                          ownHand && !bodied ? myArm   // (YOUR GAUNTLETS AS THE MIRROR SHOWS THEM)
                                             : foreOf(a, courtRig(a, p), bodied),   // (THE WRIST BENDS: the arms drawn above, this frame)
                          bodied || (ownHand && myArm && (g_ownForeDrawn & (1 << h))) ? 1 : 0,   // (CLASSIC's cuff: an arm in it?)
-                         classicHeldBall(a, g, p, h, vin.hand[h].grip, true));   // (CLASSIC's jaws on its ball)
+                         classicHeldBall(a, g, p, h, vin.hand[h].grip, true)
+#if defined(PA_ASTER_QUEST_PORT)
+                         , (asterOwnCuffMask & (1<<h)) != 0, caster
+#endif
+            );   // (CLASSIC's jaws on its ball)
             // (GAUNTLET FX: the CLASSIC gauntlet's armed hand's catch rays and rings, anyone's within FAR AWAY; bare too)
             if (pass == 1 && gauntletfx::shows(avatar::gauntletOf(look)) && !hp.distant && ps.ball.state != BallState::Dead &&
                 gauntletfx::armed(vin.hand[h].tracked, vin.hand[h].trigger, ps.ball.state == BallState::Held))
@@ -19143,6 +20921,10 @@ static void drawWorld(App& a, int pass) {
                 sp.tintMul[0] = teamCol[p][0]; sp.tintMul[1] = teamCol[p][1]; sp.tintMul[2] = teamCol[p][2];
                 sp.emissiveAdd[0] = teamCol[p][0] * 0.4f; sp.emissiveAdd[1] = teamCol[p][1] * 0.4f; sp.emissiveAdd[2] = teamCol[p][2] * 0.4f;
                 sp.alphaMul = 0.7f;
+                // (AROUND THE ARM, 0.3.33: where the elbow has no place clear of the shield (OFF ITS OWN SHIELD), the glass
+                // is left out round the arm. Drawn only: the shield blocks whole)
+                float hole[8];
+                if (bodied && armThroughPane(a.rigStates[courtRig(a, p)], h, vin.hand[h].grip, hole)) sp.armHole = hole;
                 a.gfx.draw(a.shield, grip * Mat4::fromPose(g.shieldLocal(h)) * shieldSizeM(g) * g_plateLocal, sp, pass);
                 if (pass == 1 && gauntletfx::shows(avatar::gauntletOf(look))) {   // (CLASSIC's SHIELD: its ring)
                     // (on the pane, centred square off the shield's mount on the back of the glove, as drawn this frame:
@@ -19165,7 +20947,23 @@ static void drawWorld(App& a, int pass) {
             // (BARE HANDS: the glass fits a fist, so it fades as a bare hand opens: the owner, 2026-12-05, on MOJO: "the
             // fingers go through the knuckle guards when they open, just a little weird looking". Drawn only: the guard
             // blocks as ever)
-            const float shut = vin.hand[h].bare && !g_glassFull ? bareShut(a, ownHand, h, vin.hand[h].squeeze) : 1.f;
+            float shut = vin.hand[h].bare && !g_glassFull ? bareShut(a, ownHand, h, vin.hand[h].squeeze) : 1.f;
+            // (THE SHIELDCASTER: your own guard fades out while that hand holds the ball, and back as it goes: straight, it
+            // stood in the beam between the palm and the ball; turned aside, on its edge by the fingers, the owner,
+            // 2026-12-24: "this doesn't look natural", "fade it out while holding the ball". Drawn only: it blocks as ever)
+            // (CLASSIC: on every gauntlet, the owner, 2026-12-25: "Fix all of the classic guantlets to hide the knuckle guards
+            // [like] the grappler does": its ball sits before the fist, where the guard is)
+            const bool ownGuard = primary && ownHand && !bodied && !a.viewing && !a.spectating;
+#ifdef PA_ASTER_QUEST_PORT
+            const bool ownFit = ownGuard && grapplers;
+#else
+            const bool ownFit = false;
+#endif
+            if (ownFit || (ownGuard && g.tun.classicThrowNow())) {
+                float gone = a.guardGone[h].update(g.now, captured);
+                if (a.shotWings && captured) gone = 1.f;   // (pictures: --shieldup --heldball, the fade over)
+                shut *= gauntletfx::guardShown(gone);
+            }
             if ((ps.hands[h].knuckleUp || a.shotKnuckles) && shut > 0.01f) {   // (pictures, --knuckles: the glass on, outside a match too)
                 // clear glass shell over the front of the fist (KnuckleShield_01 / Glass_SingleSided2), faint team tint
                 DrawParams kp;
@@ -19185,7 +20983,14 @@ static void drawWorld(App& a, int pass) {
                     a.plateShield.valid()) {
                     a.gfx.draw(a.plateShield, gmv, kp, pass);
                 } else if ((round || (gk == 3 && (a.ctlModel[h].valid() || vin.hand[h].bare) && a.ctlHand.valid())) && a.ctlShield.valid()) {
-                    a.gfx.draw(a.ctlShield, gmv * ctlInHand(a, h) * mx, kp, pass);
+                    const Mat4 guard=gmv*ctlInHand(a,h)*mx*Mat4::fromPose({Quat{},kGuardOut});   // (every gauntlet's)
+#ifdef PA_ASTER_QUEST_PORT
+                    if (caster.optical && !(ownFit && captured)) {   // (fading: it doesn't stop the beam)
+                        caster.optical->glassShown=true;
+                        caster.optical->guard=guard;
+                    }
+#endif
+                    a.gfx.draw(a.ctlShield,guard,kp,pass);
                 } else if (&gauntletOf(a, look) == &a.lancer && a.ctlShield.valid()) {   // (THE LANCER: a little back)
                     a.gfx.draw(a.ctlShield, gmv * ctlInHand(a, h) * mx *
                                    Mat4::fromPose({Quat{}, normalize(kCtlShieldD) * -kLancerShieldBack}), kp, pass);
@@ -19204,6 +21009,10 @@ static void drawWorld(App& a, int pass) {
                 }
             }
         }
+#ifdef PA_ASTER_QUEST_PORT
+        if (localProton)
+            asterQuest::proton::draw(a.gfx,a.asterQuestOptics.routes(a.asterQuestModels,protonHands,a.liveSkin,g.now));
+#endif
         {   // AIR GUITAR's guitar (0.3.26; the owner, 2026-11-24: the pose alone read as something else: "manifest an
             // actual guitar"): a hologram in the bot's glow colour, held by the hand on its neck (Game::botGuitar)
             Mat4 gm;
@@ -19252,8 +21061,10 @@ static void drawWorld(App& a, int pass) {
         // happening at all"): a bot's ball waiting on its spawner sits by its right hip, where each stroke ends, so the
         // pick hand swept through the ball and its shell every bar. While its guitar is out the waiting ball isn't
         // drawn (botProp: sent to guests and kept in replays, so everyone sees the same); it can't be taken then anyway
+        // (AVATAR over a practice match: its balls stopped in the air, one of them in front of the panel; the owner, 2026-12-26)
+        const bool stilled = a.builderOpen && !inLobby(a) && !a.rpPass && !a.rttPass;
         const bool guitarOut = ps.botProp > 0.f && (b.state == BallState::Idle || b.state == BallState::Spawning);
-        if (only < 0 && !drop(PROF_BALLS) && !guitarOut && b.state != BallState::Dead && (b.state != BallState::Spawning || b.pos.y > 0.f)) {
+        if (only < 0 && !drop(PROF_BALLS) && !guitarOut && !stilled && b.state != BallState::Dead && (b.state != BallState::Spawning || b.pos.y > 0.f)) {
             DrawParams bp;
             // on its way home after a foul, a short throw or getting stuck: harmless, so faded (owner, 2026-10-28)
             const bool harmless = b.state == BallState::Returning && b.scored;
@@ -19265,6 +21076,8 @@ static void drawWorld(App& a, int pass) {
                 for (int c = 0; c < 3; ++c) bp.tintMul[c] = 2.0f * (0.65f * fire[c] + 0.35f * teamCol[p][c]);
             }
             float s = b.scale * (g.tun.projectileRadius / 0.08f);   // visual sphere is 8 cm; collision radius 10 cm
+            if (b.juggling)   // (KNUCKLE RETURNS: CLASSIC: JUGGLING, closing to its small size in 0.3 s, as the original's)
+                s += (g.tun.juggleRadius / 0.08f - s) * clampf(b.timer / 0.3f, 0.f, 1.f);
             // (THE BALL OPENS: once a frame, toward open in flight, closed otherwise; eased as drawn)
             {
                 const double tn = nowSeconds();
@@ -19360,9 +21173,16 @@ static void drawWorld(App& a, int pass) {
             // from there onto its way in kCradleEase
             if (b.state == BallState::Held && b.heldHand >= 0 && b.heldHand < 2) {
                 const int hh = b.heldHand;
+                // (THE CLASSIC HOLD'S FLOAT: from its place, wherever that is drawn; none in a replay, whose hands aren't these)
+                auto floated = [&](const Vec3& rest) {
+                    if (a.rpPass || !g.tun.classicThrowNow()) return rest;
+                    Vec3 o = a.heldTrail[p].off;
+                    if (ps.hands[hh].shieldUp) o = trailClear(g.shieldLocal(hh), rest, o, g.ballRadius(p) * a.shutK);
+                    return rest + o;
+                };
                 if (nowSeconds() - a.cradleSeen[p][hh] < 0.1) {
                     const Vec3 c = a.cradleGm[p][hh];
-                    const Vec3 at = vin.hand[hh].grip.transform({hh == 0 ? -c.x : c.x, c.y, c.z});
+                    const Vec3 at = vin.hand[hh].grip.transform(floated({hh == 0 ? -c.x : c.x, c.y, c.z}));
                     a.cradleOff[p] = at - bpos;
                     a.cradleLast[p] = nowSeconds();
                     bpos = at;
@@ -19371,11 +21191,21 @@ static void drawWorld(App& a, int pass) {
                     // the palm and its radius 10: the owner, 2026-12-18, "the ball seems to clip through the gauntlets".
                     // Drawn pushed out of the palm by kOnGlove, resting on the fingers; the game holds it where it did,
                     // and thrown or dropped it eases onto its way as the cradle's does)
-                    const float kOnGlove = 0.045f - (1.f - a.shutK) * g.ballRadius(p);   // (a smaller closed ball: nearer the palm)
+                    const float kOnGlove = onGlove(a, g.ballRadius(p));   // (a smaller closed ball: nearer the palm)
                     const Vec3 hl = g.holdLocal(hh);
                     const float n = length(hl);
                     if (n > 1e-3f) {
-                        const Vec3 off = vin.hand[hh].grip.q.rotate(hl * (kOnGlove * (1.f - a.ballOpen[p]) / n));
+                        Vec3 to = hl * (kOnGlove * (1.f - a.ballOpen[p]) / n);
+                        {   // (THE FINGERS ROUND THE BALL: a ball too big for the hand, further out)
+                            const Vec3 u = hl * (1.f / n), c = hl + to, mu{hh == 0 ? -u.x : u.x, u.y, u.z};
+                            to = to + u * (holdPush(a, p, hh, {hh == 0 ? -c.x : c.x, c.y, c.z}, mu, g.ballRadius(p) * a.shutK) *
+                                           (1.f - a.ballOpen[p]));
+                        }
+                        // (and clear of that hand's shield: a grown ball stood through its pane, CLASSIC's from 9 cm drawn;
+                        // the owner, 2026-12-25: "is the ball placed through the shield on some of the modes, it needs to be
+                        // fixed". Moved straight off the pane, only as far as it takes; drawn only, as the rest of this)
+                        to = to + shieldClear(g.shieldLocal(hh), hl + to, g.ballRadius(p) * a.shutK);
+                        const Vec3 off = vin.hand[hh].grip.q.rotate(floated(hl + to) - hl);
                         a.cradleOff[p] = off;
                         a.cradleLast[p] = nowSeconds();
                         bpos = bpos + off;
@@ -19468,9 +21298,14 @@ static void drawWorld(App& a, int pass) {
                 float tc[4] = {teamCol[p][0] * 1.2f, teamCol[p][1] * 1.2f, teamCol[p][2] * 1.2f, 1};
                 a.gfx.drawRibbon(tr.core + t0, tn, g.ballRadius(p) * 0.7f, tc);
                 if (length(b.spin) > 3.0f || b.state == BallState::Spawning) {   // twisting tracers: spin, or the spawn rise
+                    // (CLASSIC, 2026-12-22: the reference's, two fine lines of the side's light close behind the ball, about
+                    // 0.4 s of its way; ours, white, wider than the ball, longer, made the same spin look far more)
+                    const bool fine = g.tun.classicThrowNow();
+                    const int hn = fine ? std::min(tn, 36) : tn, h0 = t0 + tn - hn;
                     float hc[4] = {0.9f, 0.9f, 0.9f, 1};
-                    a.gfx.drawRibbon(tr.helixA + t0, tn, 0.012f, hc);
-                    a.gfx.drawRibbon(tr.helixB + t0, tn, 0.012f, hc);
+                    if (fine) for (int c = 0; c < 3; ++c) hc[c] = 0.25f + 0.75f * teamCol[p][c];
+                    a.gfx.drawRibbon(tr.helixA + h0, hn, fine ? 0.006f : 0.012f, hc);
+                    a.gfx.drawRibbon(tr.helixB + h0, hn, fine ? 0.006f : 0.012f, hc);
                 }
             }
             if (pass == 1 && b.state != BallState::Spawning) {
@@ -19535,7 +21370,9 @@ static void drawWorld(App& a, int pass) {
                 drawHeldFlare(a, bpos, g.ballRadius(p) * vis, teamCol[p], p);
         }
     }
-    if (oct && only < 0 && !drop(PROF_BALLS)) drawFireballs(a, pass, teamCol);
+    if (oct && only < 0 && !drop(PROF_BALLS) && (!a.builderOpen || a.rpPass || a.rttPass)) {
+        drawFireballs(a, pass, teamCol);
+    }
     if (only < 0 && !a.rttPass && !drop(PROF_BALLS)) drawToyBall(a, pass);   // (THE FUSHIGI BALL: with the balls, in their depth)
     if (oct && only < 0 && !a.rttPass) drawBlitzHelp(a, pass);
     if (pass == 1 && only < 0)
@@ -19570,10 +21407,7 @@ static void drawWorld(App& a, int pass) {
     a.gfx.setKeeper(false);
     if (a.keepRedraw) return;   // (PEEK: KEEP BALL, drawn again over the fade: nothing else)
     if (!minimal && !drop(PROF_REST) && !a.rpPass) drawRoomPeople(a, pass);   // (a replay: only who played in it)
-    if (pass == 1 && a.shotQueue >= 0) {   // (--scene queue: a waiting spot's kiosk and queue screen, sample names)
-        const std::string next[2] = {"YOU", "SPARKY"};
-        drawQueueStation(a, 0, 2, next);
-    }
+    if (pass == 1 && a.shotQueue >= 0) drawQueueStation(a, 0, 2);   // (--scene queue: a waiting spot's kiosk)
     if (pass == 1 && !a.rpPass && !a.rttPass && dugoutPanelShown(a)) drawDugoutPanel(a);   // (THE DUGOUT'S VIEWS)
     if (!minimal && !drop(PROF_REST) && !a.rpPass) drawLobby(a, pass);
     if (!minimal && !drop(PROF_REST) && !a.rpPass) drawTraining(a, pass);
@@ -19610,13 +21444,16 @@ static void drawWorld(App& a, int pass) {
         if (a.spectating || inLobby(a)) {   // above the roof, facing the gallery seat / lobby
             faceP0 = Quat{}; c0 = {0, 4.75f, 0.2f};
             if (cornersRoom(a)) { faceP0 = yawToward(normalize(Vec3{1, 0, -1})); c0 = {0, 4.75f, 0}; }
-        } else if (a.net.localWaiting()) {   // facing the holding area
+        } else if (a.net.localWaiting() || a.shotQueue >= 0) {   // facing the holding area
             faceP0 = Quat::axisAngle({0, 1, 0}, kPi); c0 = {0, 4.75f, -0.2f};
             if (cornersRoom(a)) { faceP0 = yawToward(normalize(Vec3{1, 0, 1})); c0 = {0, 4.75f, 0}; }
         }
         auto at = [&](float u, float v, float w = 0.f) { return c0 + faceP0.rotate({u, v, w}); };
         auto txt = [&](const char* t, float u, float v, float h, const float* c) { a.gfx.drawText(t, {faceP0, at(u, v, 0.004f)}, h, c); };
-        if (!noBoard) {   // (the PC spectator: only as its SCOREBOARD choice)
+        // (waiting for your turn: the jumbotron alone, with the queue on it; the owner, 2026-12-23, this board crossed out in
+        // her picture. Where there is no jumbotron, FOUR CORNERS, FIREBALL BLITZ and your own room round you, it stays)
+        const bool waitingHere = a.net.localWaiting() || a.shotQueue >= 0;
+        if (!noBoard && !(waitingHere && hasJumbo)) {   // (the PC spectator: only as its SCOREBOARD choice)
         const float board[4] = {0.004f, 0.008f, 0.018f, 0.72f};
         a.gfx.drawPanel(Mat4::fromPose({faceP0, at(0, 0, -0.01f)}, {2.4f, 0.66f, 1}), board);
         const float edgeL[4] = {myCol[0], myCol[1], myCol[2], 0.95f}, edgeR[4] = {opCol[0], opCol[1], opCol[2], 0.95f};
@@ -19688,6 +21525,15 @@ static void drawWorld(App& a, int pass) {
         txt(g.pl[L].ball.charged ? "BALL CHARGED" : "NO CHARGE", 0, -0.24f, 0.045f, g.pl[L].ball.charged ? myC : grey);
         snprintf(buf, sizeof buf, "%s  -  %s", a.net.status(), rulesLine(g.tun, a.usUnits).c_str());
         txt(buf, 0, -0.42f, 0.045f, grey);
+        if (waitingHere) {   // THE QUEUE over it (no jumbotron to say it)
+            bool mine = false;
+            const std::string q = queueLine(a, &mine);
+            if (!q.empty()) {
+                const float gold[4] = {1.0f, 0.85f, 0.3f, 1};
+                a.gfx.drawPanel(Mat4::fromPose({faceP0, at(0, 0.46f, -0.01f)}, {2.4f, 0.20f, 1}), board);
+                txt(q.c_str(), 0, 0.46f, std::min(0.12f, 2.3f / (0.75f * (float)q.size())), mine ? gold : white);
+            }
+        }
         }
         const char* banner = nullptr;
         switch (g.match) {
@@ -20157,18 +22003,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
     a.foulFlash = std::max(0.f, a.foulFlash - dt);
     a.octMsgT = std::max(0.f, a.octMsgT - dt);
     a.fireDanger = 0;
-    {   // FIREBALL BLITZ: knocked out, a blink to the dugout; the next match, a blink back to your place
-        const Game& g = a.game;
-        const bool out = g.octagon() && !a.spectating && !a.viewing && !a.net.localWaiting() && !g.alive(L) &&
-                         ((g.startMask >> L) & 1) && g.match != MatchState::WaitingForPlayers;
-        if (out != a.wasOut || (out && a.outView != a.outViewWas)) {   // (THE DUGOUT'S VIEWS: a view chosen, there too)
-            a.wasOut = out;
-            a.outViewWas = a.outView;
-            Vec3 pos, fwd;
-            viewTarget(a, L, pos, fwd);
-            startBlink(a, {yawToward(fwd), pos + Vec3{0, a.viewHead.p.y, 0}});
-        }
-    }
+    blitzPlace(a, L);
     if (a.game.octagon() && !a.spectating && !a.viewing && a.game.alive(L) && a.game.match == MatchState::InProgress)
         for (int o = 0; o < a.game.np; ++o)
             for (int k = 0; k < Game::kMaxFire; ++k) {
@@ -20182,22 +22017,6 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
     for (App::Puff& u : a.puffs) u.t += dt;
     a.puffs.erase(std::remove_if(a.puffs.begin(), a.puffs.end(), [](const App::Puff& u) { return u.t > 0.6f; }), a.puffs.end());
     stepRopeFx(a, dt, false);
-    if (a.game.octagon()) {   // FIREBALL BLITZ: the room closed in: a blink to your new place, where you stood in yours
-        const Game& g = a.game;
-        if (g.ringMask != a.ringSeen) {
-            const Vec3 o = a.ringStartSeen[L], n = g.tun.start[L];
-            if (a.ringSeen && !a.spectating && !a.viewing && !a.net.localWaiting() && ((g.ringMask >> L) & 1) && length(n - o) > 0.05f) {
-                auto yaw = [](const Vec3& v) { return std::atan2(v.x, v.z); };
-                const Quat turn = Quat::axisAngle({0, 1, 0}, yaw(Vec3{-n.x, 0, -n.z}) - yaw(Vec3{-o.x, 0, -o.z}));
-                const Pose h = a.viewHead;
-                startBlink(a, {turn * h.q, n + turn.rotate(h.p - o)});
-            }
-            a.ringSeen = g.ringMask;
-        }
-        for (int p = 0; p < kMaxPlayers; ++p) a.ringStartSeen[p] = g.tun.start[p];
-    } else {
-        a.ringSeen = 0;
-    }
     {   // BLOCKS ONLINE in the session log: each late block counted, each wait that ended in a hit (the host's game)
         static int seenBlocks = 0, seenHits = 0;
         const Game& g = a.game;
@@ -20238,7 +22057,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
             t.throwPower = a.ownRules.throwPower; t.knuckleReturns = a.ownRules.knuckleReturns;   // (0.3.25)
             t.gutter = a.ownRules.gutter;   // (THE GUTTER, 0.3.27)
             t.wallsClassic = a.ownRules.wallsClassic; t.curveAssist = a.ownRules.curveAssist;   // (0.3.27)
-            t.aimOffWalls = a.ownRules.aimOffWalls;
+            t.aimOffWalls = a.ownRules.aimOffWalls; t.aimSharp = a.ownRules.aimSharp;
             t.returnsHoming = a.ownRules.returnsHoming;   // (RETURNS, 0.3.32: the host's snapshots set it)
             t.pickupOldWay = false;   // (THE PICKUP, 0.3.29: an older host's way stays in its room)
             a.guestRules = false;
@@ -20360,6 +22179,10 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
             }
         }
         const PlayerInput mine = in[L];
+        // (the last frame's, handled then. Only a step of the game cleared them, so with none, a practice or a lesson paused
+        // by its menu or a tank just emptied, they were handled again each frame: a bounce's sound became a buzz as the
+        // menu opened; the owner on Steam, 2026-12-26)
+        a.game.events.clear();
         // FAIR MATCHES: hosting, an option an older player's game lacks plays at regulation this match (offline and
         // as a guest: everything; a guest gets the host's rules as they play)
         a.game.tun.matchVersion = a.net.matchVersion();
@@ -20400,7 +22223,6 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
             using training::Phase;
             a.net.service(a.game, dt);   // (the relay session kept alive: the lesson's result goes, its leaderboard answers)
             in[0] = mine;
-            const bool mid = a.trainer.phase == Phase::Play || a.trainer.phase == Phase::Countdown;
             const Phase before = a.trainer.phase;
             if (a.trainMenuAt > 0 && nowSeconds() > a.trainMenuAt && a.recentered) {   // the card, now you are on the court
                 a.trainMenuAt = 0;
@@ -20420,11 +22242,11 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
             }
             // (SOUND STUDIO: its moment plays on with its page open beside you, to change a sound and hear it at once;
             // owner's test 2026-11-06: having to close the menu to play and open it to choose wasn't something to guess)
-            if (!(a.builderOpen || a.tuneOpen || (a.menuOpen && mid && !a.studioOn))) a.trainer.step(a.game, dt, in);
+            if (!gameHeld(a)) a.trainer.step(a.game, dt, in);
             trainingFeedback(a, dt, before);
-        } else if (a.net.exchange(waitSent(a, mine), in, a.game, dt)) {   // (VIEWS WHILE WAITING: the room sees you at your spot)
+        } else if (sendToy(a, mine), a.net.exchange(waitSent(a, mine), in, a.game, dt)) {   // (VIEWS WHILE WAITING: the room sees you at your spot)
             // practice is paused while you customize your avatar (the builder only opens offline)
-            const bool paused = (a.builderOpen || a.tuneOpen || (a.menuOpen && a.titleOpen)) && a.net.mode() != Net::Mode::Host && !inLobby(a);
+            const bool paused = gameHeld(a);
             a.game.octCap = a.net.mode() == Net::Mode::Offline ? a.game.tun.octPlayers : 4;   // (FIREBALL BLITZ: practice's PLAYERS)
             if (!paused) a.game.step(dt, in);
             a.net.sendState(a.game);
@@ -20450,12 +22272,14 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
     teeNudgeTick(a, dt);   // (THE TEE NUDGE)
     {   // the last 10 seconds of a timed match or round: a very soft tick each second (owner, 2026-10-27)
         const Game& g = a.game;
-        const int left = g.match == MatchState::InProgress && g.tun.timed() && !g.overtime && g.roundClock > 0.f && !inLobby(a)
+        bool clocked = !g.overtime;
+        const int left = g.match == MatchState::InProgress && g.tun.timed() && clocked && g.roundClock > 0.f && !inLobby(a)
                              ? (int)std::ceil(g.roundClock) : 0;
         if (left >= 1 && left <= 10 && left != a.clockTick) a.audio.play("oa_ClockTick", 0.6f);
         a.clockTick = left;
     }
     smoothPlayers(a, dt);
+    stepHeldTrails(a, dt);
     replayStep(a);
     scoreCardStep(a);   // (SCORE CARD: a match that ends here)
     replayViewStep(a, dt);
@@ -20475,7 +22299,7 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
         tr.spinAngle += sl * dt;
         Vec3 axis = rising ? Vec3{0, 1, 0} : sl > 1e-3f ? b.spin / sl : Vec3{0, 1, 0};
         Vec3 perp = normalize(cross(axis, std::fabs(axis.y) < 0.9f ? Vec3{0, 1, 0} : Vec3{1, 0, 0}));
-        float hr = a.game.ballRadius(p) * 1.3f;
+        float hr = a.game.ballRadius(p) * (a.game.tun.classicThrowNow() ? 0.75f : 1.3f);   // (CLASSIC: 7.5 cm out on a 10 cm ball, as the reference's)
         // (someone waiting or watching gets the host's picture 30 times a second, the headset draws 72-90: the ball
         // stood still for frames while its spiral turned on the spot, then jumped, drawn as arrows (owner, 2026-11-12,
         // in the queue). A point only when it has moved, the frames between filled along the way, as smooth and as
@@ -20536,6 +22360,59 @@ static void stepFrame(App& a, PlayerInput* in, int L, double t, float dt) {
 // rest of it, the game's own work on the CPU; frames that drop with the work well under the display's period wait on
 // the GPU)
 static thread_local double g_frameWait = 0;
+// (dev mode, a Quest: the graphics chip's own time a frame and its use, as the headset counts them (XR_META_performance_metrics),
+// read ten times a second: at a steady 90 the frame rate can't show how much room is left. Elsewhere nothing is asked)
+struct GpuTimes { double ms = 0, worst = 0, use = 0; int n = 0, nUse = 0; };
+static void gpuTimes(App& a, double t, GpuTimes& g) {
+#if defined(__ANDROID__) && defined(XR_META_performance_metrics)
+    if (!a.devMode || !a.hasPerfMetrics || a.session == XR_NULL_HANDLE) return;
+    if (a.perfSession != a.session) {
+        a.perfSession = a.session;
+        a.gpuTimePath = a.gpuUsePath = XR_NULL_PATH;
+        a.xrQueryPerfCounter = nullptr;
+        PFN_xrEnumeratePerformanceMetricsCounterPathsMETA list = nullptr;
+        PFN_xrSetPerformanceMetricsStateMETA set = nullptr;
+        xrGetInstanceProcAddr(a.instance, "xrEnumeratePerformanceMetricsCounterPathsMETA", (PFN_xrVoidFunction*)&list);
+        xrGetInstanceProcAddr(a.instance, "xrSetPerformanceMetricsStateMETA", (PFN_xrVoidFunction*)&set);
+        xrGetInstanceProcAddr(a.instance, "xrQueryPerformanceMetricsCounterMETA", (PFN_xrVoidFunction*)&a.xrQueryPerfCounter);
+        uint32_t n = 0;
+        if (!list || !set || !a.xrQueryPerfCounter || XR_FAILED(list(a.instance, 0, &n, nullptr)) || !n) return;
+        std::vector<XrPath> paths(n);
+        if (XR_FAILED(list(a.instance, n, &n, paths.data()))) return;
+        std::string all;
+        for (uint32_t k = 0; k < n; ++k) {
+            char name[XR_MAX_PATH_LENGTH] = "";
+            uint32_t len = 0;
+            if (XR_FAILED(xrPathToString(a.instance, paths[k], sizeof name, &len, name))) continue;
+            all += std::string(" ") + name;
+            if (std::strstr(name, "app/gpu_frametime")) a.gpuTimePath = paths[k];
+            if (std::strstr(name, "device/gpu_utilization")) a.gpuUsePath = paths[k];
+        }
+        XrPerformanceMetricsStateMETA on{XR_TYPE_PERFORMANCE_METRICS_STATE_META};
+        on.enabled = XR_TRUE;
+        const XrResult r = set(a.session, &on);
+        LOGI("perf: the headset's own counters (%d):%s", (int)r, all.c_str());
+        if (XR_FAILED(r)) a.gpuTimePath = a.gpuUsePath = XR_NULL_PATH;
+    }
+    static double next = 0;
+    if (t < next && next - t < 1.0) return;
+    next = t + 0.1;
+    auto read = [&](XrPath p, double& v) {
+        if (p == XR_NULL_PATH) return false;
+        XrPerformanceMetricsCounterMETA c{XR_TYPE_PERFORMANCE_METRICS_COUNTER_META};
+        if (XR_FAILED(a.xrQueryPerfCounter(a.session, p, &c))) return false;
+        if (c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_FLOAT_VALUE_VALID_BIT_META) v = c.floatValue;
+        else if (c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_UINT_VALUE_VALID_BIT_META) v = c.uintValue;
+        else return false;
+        return true;
+    };
+    double v = 0;
+    if (read(a.gpuTimePath, v) && v < 1000.0) { g.ms += v; g.worst = std::max(g.worst, v); ++g.n; if (g_profCount) { g_prof.gpu += v; ++g_prof.nGpu; } }
+    if (read(a.gpuUsePath, v)) { g.use += v; ++g.nUse; if (g_profCount) { g_prof.use += v; ++g_prof.nUse; } }
+#else
+    (void)a; (void)t; (void)g;
+#endif
+}
 static thread_local double g_frameStep = 0, g_frameDraw = 0, g_framePost = 0;   // (the work: the game's step, drawing, bloom)
 static bool renderFrame(App& a) {
     XrFrameWaitInfo fw{XR_TYPE_FRAME_WAIT_INFO};
@@ -20598,12 +22475,15 @@ static bool renderFrame(App& a) {
         a.ptReveal += (target - a.ptReveal) * std::min(1.f, dt * (target > a.ptReveal ? 10.f : 4.f));
         if (a.ptReveal < 0.003f) a.ptReveal = 0.f;
     }
+#ifdef _WIN32
+    watchSteamVR(a);
+#endif
     updatePassthrough(a);
     a.mrView = a.ptRunning && a.ptMode != PT_OFF && !(a.menuOpen && a.settingsOpen && a.gfxPage);   // (GRAPHICS: the arena)
     updateDepth(a, predicted);
     XrCompositionLayerPassthroughFB ptl{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
     const bool ptOn = a.ptRunning;
-    if (ptOn) {   // your room first; the game over it where its image is opaque
+    if (ptOn && !ptByBlend(a)) {   // your room first; the game over it where its image is opaque
         ptl.layerHandle = a.ptLayer;
         ptl.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         layers.push_back((XrCompositionLayerBaseHeader*)&ptl);
@@ -20656,7 +22536,8 @@ static bool renderFrame(App& a) {
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, img, 0);
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, s.depth);
             msBind(s.ms, s.fbo, img, s.w, s.h, useSamples(a));   // (SMOOTH EDGES: its own buffers bound, or s.fbo)
-            const bool bloomNow = useBloom(a);
+            const bool bloomNow = useBloom(a) && a.profSkip != PROF_BLOOM;
+            a.gfx.setBloomReloads(a.profSkip == PROF_BLOOMLOAD);
             glViewport(0, 0, s.w, s.h);
             glEnable(GL_DEPTH_TEST);
             glDepthFunc(GL_LEQUAL);
@@ -20681,6 +22562,7 @@ static bool renderFrame(App& a) {
             if (bloomNow) {   // BLOOM over the world as drawn (under the fades and blinks below)
                 if (s.ms.samples < 2) dropDepth();
                 msResolve(s.ms, s.fbo, s.w, s.h, false);
+                if (a.profSkip != PROF_BLOOMLOAD) dropDepth();   // (s.fbo's own depth isn't read in for bloom's last pass)
                 a.gfx.bloom(img, s.w, s.h, s.fbo, g_fx.bloomThr, g_fx.bloomStr, a.mrView);
                 g_framePost += nowSeconds() - postFrom;
             }
@@ -20718,6 +22600,11 @@ static bool renderFrame(App& a) {
             }
 #ifndef __ANDROID__
             if (i == 0) mirrorToWindow(a, s);
+            if (ptOn && ptByBlend(a)) {   // (last: neither the window nor the picture kept for a fade has it)
+                glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+                glViewport(0, 0, s.w, s.h);
+                roomBehind(a);
+            }
 #endif
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -20736,6 +22623,9 @@ static bool renderFrame(App& a) {
     XrFrameEndInfo fe{XR_TYPE_FRAME_END_INFO};
     fe.displayTime = predicted;
     fe.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+#ifdef _WIN32
+    if (ptOn && a.ptBlend) fe.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
+#endif
     fe.layerCount = (uint32_t)layers.size();
     fe.layers = layers.data();
     const double work = nowSeconds() - workFrom - (g_frameWait - (workFrom - waitFrom));   // (the eye images' waits out)
@@ -20744,15 +22634,19 @@ static bool renderFrame(App& a) {
         // frame (its average and slowest) and the wait on the headset, triangles per frame
         static double since = 0, worst = 0, workSum = 0, workMax = 0, waitSum = 0, stepSum = 0, drawSum = 0, postSum = 0;
         static int frames = 0;
-        static uint64_t tris0 = 0, lean0 = 0;
+        static uint64_t tris0 = 0, lean0 = 0, calls0 = 0;
+        static unsigned long long rigs0 = 0, solves0 = 0;
         // (begun again for a new App: after QUIT GAME and a launch in the same process its triangles counted from 0
         // again and the line showed 25443784926943609 a frame, 2026-11-25)
         if (since == 0 || t < since || a.gfx.trisDrawn < tris0) {
-            since = t; tris0 = a.gfx.trisDrawn; lean0 = a.gfx.leanDrawn; frames = 0; worst = workSum = workMax = waitSum = stepSum = drawSum = postSum = 0;
+            since = t; tris0 = a.gfx.trisDrawn; lean0 = a.gfx.leanDrawn; calls0 = a.gfx.drawCalls; rigs0 = avatar::rigSteps; solves0 = g_rigSolves; frames = 0; worst = workSum = workMax = waitSum = stepSum = drawSum = postSum = 0;
         }
         ++frames;
         avSwitchWatch(a, dt, work, g_frameWait);   // (AVATAR LIGHT's switch, measured)
+        static GpuTimes gpu;
+        gpuTimes(a, t, gpu);
         worst = std::max(worst, (double)dt);
+        if (g_profCount) { g_prof.cpu += work; ++g_prof.nCpu; }
         workSum += work; workMax = std::max(workMax, work); waitSum += g_frameWait;
         stepSum += g_frameStep; drawSum += g_frameDraw; postSum += g_framePost;
         if (t - since >= 10.0) {
@@ -20761,9 +22655,15 @@ static bool renderFrame(App& a) {
             if (a.gfx.leanEnvironment())
                 std::snprintf(lean, sizeof lean, ", %llu of them lean", (unsigned long long)((a.gfx.leanDrawn - lean0) / (uint64_t)std::max(1, frames)));
             LOGI("perf: %.1f fps, slowest frame %.1f ms, CPU %.1f ms a frame (step %.1f, drawing %.1f, bloom %.1f; slowest %.1f), "
-                 "waited %.1f, %llu triangles per frame (both eyes)%s",
+                 "waited %.1f, %llu triangles per frame (both eyes)%s, %llu draws, %.1f postures, %.1f solves",
                  frames / (t - since), worst * 1000.0, workSum * k, stepSum * k, drawSum * k, postSum * k, workMax * 1000.0, waitSum * k,
-                 (unsigned long long)((a.gfx.trisDrawn - tris0) / (uint64_t)std::max(1, frames)), lean);
+                 (unsigned long long)((a.gfx.trisDrawn - tris0) / (uint64_t)std::max(1, frames)), lean,
+                 (unsigned long long)((a.gfx.drawCalls - calls0) / (uint64_t)std::max(1, frames)),
+                 double(avatar::rigSteps - rigs0) / std::max(1, frames), double(g_rigSolves - solves0) / std::max(1, frames));
+            if (gpu.n || gpu.nUse)
+                LOGI("perf: the graphics chip %.1f ms a frame (slowest %.1f), %.0f%% used", gpu.ms / std::max(1, gpu.n), gpu.worst, gpu.use / std::max(1, gpu.nUse));
+            gpu = GpuTimes();
+            calls0 = a.gfx.drawCalls; rigs0 = avatar::rigSteps; solves0 = g_rigSolves;
             since = t; frames = 0; worst = workSum = workMax = waitSum = stepSum = drawSum = postSum = 0; tris0 = a.gfx.trisDrawn; lean0 = a.gfx.leanDrawn;
         }
     }
@@ -20781,6 +22681,8 @@ static void headsetControllers(App& a) {
     const double now = nowSeconds();
     if (now < a.ctlNextAsk) return;
     a.ctlNextAsk = now + 3.0;
+    // (developer mode, a file ctl_none in the game's folder: as a headset whose controller isn't known, Quest 2 or PICO)
+    if (a.devMode && dataDir(a) && fileExists(std::string(dataDir(a)) + "/ctl_none")) return;
     // The functions found and the paths listed again in each session: the game relaunched from the headset's library
     // can run in the process the last one ran in, with a new instance and session; asked for without the list, every
     // model was XR_ERROR_CALL_ORDER_INVALID and the hands round the controller the plain fists (the owner, 2026-12-03:
@@ -20851,10 +22753,58 @@ static void headsetControllers(App& a) {
         ctlPosedHandFor(a, pr.modelName);
         avatar::setControllerWrist(h, ctlWrist(a, h));
         setRoundWrist(a, h);
+        myCtlNow(a);
         LOGI("controller model %s: %d moving parts, at the grip pose, the glove %s", side, a.ctlRig[h].count,
              a.ctlFix[h].m[14] != 0.f ? "fitted round it" : "round it as round the stand-in");
     }
 }
+
+#ifdef _WIN32
+// ...and on PC VR through SteamVR, which has no XR_FB_render_model: asked for off the frame loop (pc/ctl_model_ext.cpp),
+// taken in here a hand a frame once in. Only a controller known by its shape comes; without one the hands stay as they are
+static void steamControllers(App& a) {
+    if (!a.hasSteamModels || (a.ctlModel[0].valid() && a.ctlModel[1].valid())) return;
+    ctlext::begin(a.instance, a.session);
+    std::vector<uint8_t> glb;
+    for (int h = 0; h < 2; ++h) {
+        if (a.ctlModel[h].valid() || !ctlext::take(h, glb)) continue;
+        const double t0 = nowSeconds();
+        const char* const name = "Touch Plus Controller";   // (as Quest's own is named: the frame, the hand and the casters go by it)
+        std::string err;
+        if (!gltfToModel(a.gfx, glb.data(), glb.size(), a.ctlModel[h], h ? "controller right" : "controller left", &err, &a.ctlRig[h])) {
+            LOGW("controller model %s: unreadable (%s)", h ? "right" : "left", err.c_str());
+            return;
+        }
+        a.ctlSteam[h] = true;
+        a.ctlSteamFor[h] = a.handProfile[h] == a.simplePath || a.handProfile[h] == a.handIxPath ? XR_NULL_PATH : a.handProfile[h];
+        a.ctlFix[h] = ctlFit(name, h);
+        ctlPosedHandFor(a, name);
+        avatar::setControllerWrist(h, ctlWrist(a, h));
+        setRoundWrist(a, h);
+        myCtlNow(a);
+        LOGI("controller model %s: SteamVR's, %d moving parts, the glove fitted round it, box %.3f %.3f %.3f to %.3f %.3f %.3f, %.0f ms", h ? "right" : "left",
+             a.ctlRig[h].count, a.ctlModel[h].bmin.x, a.ctlModel[h].bmin.y, a.ctlModel[h].bmin.z, a.ctlModel[h].bmax.x,
+             a.ctlModel[h].bmax.y, a.ctlModel[h].bmax.z, 1000 * (nowSeconds() - t0));
+        return;
+    }
+}
+// hand h's profile has changed to `now` (a held controller's): one of another kind drops the model, and is asked for in
+// its turn. Put down for a bare hand and picked up again it is the same one, and kept
+static void steamControllerNow(App& a, int h, XrPath now) {
+    if (!a.ctlSteam[h] || now == XR_NULL_PATH || now == a.ctlSteamFor[h]) return;
+    if (a.ctlSteamFor[h] == XR_NULL_PATH) { a.ctlSteamFor[h] = now; return; }
+    a.gfx.freeModel(a.ctlModel[h]);
+    a.ctlRig[h] = GltfRig{};
+    a.ctlFix[h] = Mat4::identity();
+    a.ctlSteam[h] = false;
+    a.ctlSteamFor[h] = XR_NULL_PATH;
+    avatar::setControllerWrist(h, ctlWrist(a, h));
+    setRoundWrist(a, h);
+    myCtlNow(a);
+    ctlext::again(h);
+    LOGI("controller model %s: another controller in the hand, asked for again", h ? "right" : "left");
+}
+#endif
 
 static void pollXrEvents(App& a) {
     XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
@@ -20935,6 +22885,9 @@ static void pollXrEvents(App& a) {
                 a.handProfile[h] = st.interactionProfile;
                 const bool bareOne = st.interactionProfile != XR_NULL_PATH &&
                                      (st.interactionProfile == a.simplePath || st.interactionProfile == a.handIxPath);
+#ifdef _WIN32
+                if (!bareOne) steamControllerNow(a, h, st.interactionProfile);
+#endif
                 if (h == 0) left = name;
                 if (name[0] && !bareOne && held.empty()) held = name;
             }
@@ -20944,6 +22897,8 @@ static void pollXrEvents(App& a) {
                 a.ctlKind = p.find("htc/vive") != std::string::npos ? K_VIVE : p.find("microsoft/motion") != std::string::npos ? K_WMR
                           : p.find("valve/index") != std::string::npos ? K_INDEX : p.find("oculus/touch") != std::string::npos ? K_TOUCH
                           : K_UNKNOWN;
+                a.ctlProfile = p;
+                myCtlNow(a);
                 LOGI("controllers: %s (push to talk: %s)", p.c_str(), jobButtons(a, J_TALK, false).c_str());
             }
             break;
@@ -20955,7 +22910,11 @@ static void pollXrEvents(App& a) {
         }
         ev = {XR_TYPE_EVENT_DATA_BUFFER};
     }
+    ctlArtTick(a);   // (EVERYONE'S OWN CONTROLLER)
     if (a.running) headsetControllers(a);   // (THE CONTROLLER IN YOUR HAND: until both are in)
+#ifdef _WIN32
+    if (a.running) steamControllers(a);
+#endif
 }
 
 #ifdef __ANDROID__
@@ -20963,7 +22922,8 @@ static void onAppCmd(android_app* app, int32_t cmd) {
     App& a = *(App*)app->userData;
     switch (cmd) {
     case APP_CMD_RESUME: a.resumed = true; a.audio.resume(); break;
-    case APP_CMD_PAUSE: a.resumed = false; a.audio.pause(); a.lastTime = 0; saveEffort(a); break;
+    case APP_CMD_PAUSE:
+        a.resumed = false; a.audio.pause(); a.lastTime = 0; saveEffort(a); break;
     case APP_CMD_DESTROY: a.quit = true; break;
     default: break;
     }
@@ -21105,19 +23065,24 @@ static void saveSettings(App& a) {
         fprintf(fp, "strikespeed=%d\n", R.strikeSpeed >= 3 ? 0 : R.strikeSpeed);   // (RETURNS ONLY: its own line, below)
         fprintf(fp, "foulline=%d\n", R.foulShift);
         fprintf(fp, "maiden=%d\naimassist=%d\nstrikezone=%d\nballgrowth=%d\nroundswin=%d\nbotplay=%d\n", R.maiden ? 1 : 0, R.aimAssist,
-                R.strikeZone, std::min(3, R.ballGrowth), R.advancedRoundsToWin, R.botPlay);   // (ROOMS AND THEIR OPTIONS, BOT STYLE)
+                olderZone(R), std::min(3, R.ballGrowth), R.advancedRoundsToWin, R.botPlay);   // (ROOMS AND THEIR OPTIONS, BOT STYLE; CLASSIC's zone: below)
         fprintf(fp, "shieldsize=%d\n", R.shieldSize);   // (SHIELD SIZE)
         fprintf(fp, "ballfeel=%d\n", R.ballFeel & BALL_FEEL_ALL);   // (BALL FEEL, the room's)
         fprintf(fp, "wallslively=%d\nwallgrip=%d\nbankassist=%d\n", R.wallsLively ? 1 : 0, R.wallGrip ? 1 : 0, R.bankAssist);   // (BOUNCES)
-        fprintf(fp, "throwpower=%d\nknucklereturns=%d\n", std::max(0, std::min(3, R.throwPower)), std::max(0, std::min(3, R.knuckleReturns)));   // (0.3.25; 2: FULL EFFORT, 0.3.26)
+        fprintf(fp, "throwpower=%d\nknucklereturns=%d\n", R.throwPower >= 4 ? 0 : std::max(0, std::min(3, R.throwPower)), std::max(0, olderReturns(R)));   // (0.3.25; 2: FULL EFFORT, 0.3.26)
         fprintf(fp, "gutter=%d\n", std::max(0, std::min(3, R.gutter)));   // (THE GUTTER, 0.3.27)
         fprintf(fp, "wallsclassic=%d\ncurveassist=%d\n", R.wallsClassic ? 1 : 0, R.curveAssist ? 1 : 0);   // (CLASSIC, CURVE ASSIST, 0.3.27)
-        fprintf(fp, "aimoffwalls=%d\n", R.aimOffWalls ? 1 : 0);   // (AIM OFF WALLS, 0.3.27)
+        fprintf(fp, "aimoffwalls=%d\n", R.aimOffWalls ? (R.aimSharp ? 2 : 1) : 0);   // (AIM OFF WALLS, 0.3.27)
         // (THE CLASSIC BALL, 0.3.32: after strikespeed and ballgrowth, which hold REGULATION for an older game to read)
         // (returnsstraight, 2026-12-17: homing returns are the rule, so only a host's chosen STRAIGHT is saved; the old
         // returnshoming line, 0 by default before then, is not read: it turned homing off on MOJO, the owner's report)
-        fprintf(fp, "classicgrowth=%d\nstrikereturns=%d\nreturnsstraight=%d\n", R.ballGrowth >= 4 ? 1 : 0, R.strikeSpeed >= 3 ? 1 : 0,
-                R.returnsHoming ? 0 : 1);
+        // (classicreturns, 2026-12-21: STRAIGHT as THE EFFORT CARD's CLASSIC sets it; returnsstraight is written 0, passed over)
+        fprintf(fp, "classicgrowth=%d\nstrikereturns=%d\nreturnsstraight=0\nclassicreturns=%d\n", R.ballGrowth >= 4 ? 1 : 0,
+                R.strikeSpeed >= 3 ? 1 : 0, R.returnsHoming ? 0 : 1);
+        // (THE CLASSIC THROW, 0.3.33: after throwpower and strikereturns, which hold REGULATION and RETURNS ONLY)
+        fprintf(fp, "classicthrow=%d\nstrikeboth=%d\n", R.throwPower == 4 ? 1 : 0, R.strikeSpeed >= 4 ? 1 : 0);
+        // (CLASSIC's strike zone and knuckle returns, 0.3.33: after strikezone and knucklereturns, which hold REGULATION)
+        fprintf(fp, "classiczone=%d\nclassicknuckles=%d\n", R.strikeZone >= 3 ? 1 : 0, R.knuckleReturns >= 4 ? 1 : 0);
         fprintf(fp, "ctltilt=%d\nctltwist=%d\nctlturn=%d\n", a.ctlTilt, a.ctlTwist, a.ctlTurn);   // (CONTROLLER ANGLE)
         fprintf(fp, "barehands=%d\nhandmixed=%d\nfasthands=%d\nbarerelease=%d\n", a.bareHands, a.bareMixed, a.fastHands,
                 a.bareRelease);   // (BARE HANDS)
@@ -21126,6 +23091,7 @@ static void saveSettings(App& a) {
         fprintf(fp, "buzzbysize=%d\n", a.buzzBySize ? 1 : 0);   // (BUZZ BY BALL SIZE, 0.3.30)
         fprintf(fp, "buzzclassic=%d\n", a.buzzClassic ? 1 : 0);   // (BUZZ: CLASSIC, 0.3.32)
         fprintf(fp, "ballsize=%d\n", a.ballSoundSize ? 1 : 0);   // (BALL SOUND BY SIZE, 0.3.30)
+        fprintf(fp, "ballclassic=%d\n", a.ballSoundClassic ? 1 : 0);   // (BALL SOUND: CLASSIC DEEP, 0.3.33)
         fprintf(fp, "musicmenu=%d\nmusicgame=%d\nmusicvol=%d\n", a.musicMenu ? 1 : 0, a.musicGame ? 1 : 0, a.musicVolume);   // (MUSIC)
         fprintf(fp, "sounds=%d\n", a.soundsVolume);   // (GAME SOUNDS, 0.3.27)
         fprintf(fp, "botnew=%d\n", a.botEveryMatch ? 1 : 0);   // (NEW BOT, 0.3.23: EVERY MATCH or ON PUSH; the bot itself never)
@@ -21174,8 +23140,10 @@ static int defaultMsaa() {
     char model[92] = "";
     __system_property_get("ro.product.model", model);
     if (std::strstr(model, "Quest 3")) return 2;
-#endif
     return 0;
+#else
+    return 2;   // (PC VR: 4X as on Quest 3, from 0.3.33; the owner, 2026-12-26. The watching window has its own, dcMsaa)
+#endif
 }
 
 static void loadSettings(App& a) {
@@ -21291,7 +23259,7 @@ static void loadSettings(App& a) {
         else if (k == "ballsound") a.ballSound = v != 0;
         else if (k == "buzzbysize") a.buzzBySize = v != 0;   // (BUZZ BY BALL SIZE, 0.3.30)
         else if (k == "buzzclassic") a.buzzClassic = v != 0;   // (BUZZ: CLASSIC, 0.3.32)
-        else if (k == "ballsize") a.ballSoundSize = v != 0;   // (BALL SOUND BY SIZE)
+        else if (k == "ballsize" || k == "ballclassic") (k == "ballsize" ? a.ballSoundSize : a.ballSoundClassic) = v != 0;   // (BALL SOUND BY SIZE; CLASSIC DEEP, 0.3.33: one branch, MSVC's nesting limit)
         else if (k == "musicmenu") a.musicMenu = v != 0;   // (MUSIC)
         else if (k == "musicgame") a.musicGame = v != 0;
         else if (k == "musicvol") a.musicVolume = std::max(0, std::min(10, (int)v));
@@ -21315,7 +23283,7 @@ static void loadSettings(App& a) {
         else if (k == "foulline") a.game.tun.foulShift = std::max(-2, std::min(2, (int)v));
         else if (k == "maiden") a.game.tun.maiden = v != 0;
         else if (k == "aimassist") a.game.tun.aimAssist = std::max(-1, std::min(3, (int)v));
-        else if (k == "strikezone") a.game.tun.strikeZone = std::max(0, std::min(2, (int)v));
+        else if (k == "strikezone") a.game.tun.strikeZone = std::max(0, std::min(3, (int)v));
         else if (k == "ballgrowth") a.game.tun.ballGrowth = std::max(0, std::min(3, (int)v));
         else if (k == "roundswin") a.game.tun.advancedRoundsToWin = std::max(1, std::min(5, (int)v));
         else if (k == "botplay") a.game.tun.botPlay = ((int)v) & 1;
@@ -21326,13 +23294,19 @@ static void loadSettings(App& a) {
         else if (k == "gutter") a.game.tun.gutter = std::max(0, std::min(3, (int)v));   // (THE GUTTER, 0.3.27)
         else if (k == "wallsclassic") a.game.tun.wallsClassic = v != 0;   // (CLASSIC, 0.3.27)
         else if (k == "curveassist") a.game.tun.curveAssist = v != 0;     // (CURVE ASSIST, 0.3.27)
-        else if (k == "aimoffwalls") a.game.tun.aimOffWalls = v != 0;     // (AIM OFF WALLS, 0.3.27)
+        else if (k == "aimoffwalls") { a.game.tun.aimOffWalls = v != 0; a.game.tun.aimSharp = v == 2; }   // (2: SHARP, 0.3.33)    // (AIM OFF WALLS, 0.3.27)
         else if (k == "classicgrowth") { if (v != 0) a.game.tun.ballGrowth = 4; }   // (THE CLASSIC BALL, 0.3.32)
         else if (k == "strikereturns") { if (v != 0) a.game.tun.strikeSpeed = 3; }
-        else if (k == "returnsstraight") {}   // (no longer a choice, 2026-12-19: read and passed over)
+        else if (k == "returnsstraight" || k == "classicreturns" || k == "classicthrow" || k == "strikeboth" || k == "classiczone" || k == "classicknuckles") {   // (returnsstraight no longer a choice, 2026-12-19: passed
+            if (k == "classicreturns") a.game.tun.returnsHoming = v == 0;   // over; CLASSIC's STRAIGHT, 2026-12-21; one branch: MSVC's nesting)
+            if (k == "classicthrow" && v != 0) a.game.tun.throwPower = 4;   // (THE CLASSIC THROW, 0.3.33)
+            if (k == "strikeboth" && v != 0) a.game.tun.strikeSpeed = 4;
+            if (k == "classiczone" && v != 0) a.game.tun.strikeZone = 3;           // (0.3.33: their old lines REGULATION)
+            if (k == "classicknuckles" && v != 0) a.game.tun.knuckleReturns = 4;
+        }
         else if (k == "throwpower") a.game.tun.throwPower = std::max(0, std::min(3, (int)v));   // (THROW POWER, 0.3.25; 2 FULL EFFORT)
         else if (k == "customsetup") { a.customSetup = v != 0; a.customSetupRead = true; }   // (SIMPLE SETUP, 0.3.26)
-        else if (k == "knucklereturns") a.game.tun.knuckleReturns = std::max(0, std::min(3, (int)v));
+        else if (k == "knucklereturns") a.game.tun.knuckleReturns = std::max(0, std::min(4, (int)v));
         else if (k == "ctltilt") a.ctlTilt = std::max(-kCtlMax, std::min(kCtlMax, (int)v));
         else if (k == "ballfeel") a.game.tun.ballFeel = (int)v & BALL_FEEL_ALL;   // (BALL FEEL, the room's; the test's
                                                                               // own keys left behind: the owner's pick for all)
@@ -21534,6 +23508,8 @@ static void startUp(App& a) {
     loadTraining(a);
     if (const char* ext = dataDir(a)) a.firstHelp = !fileExists(std::string(ext) + "/help_seen");
     if (const char* ext = dataDir(a)) a.devMode = fileExists(std::string(ext) + "/dev_mode");
+    for (int h = 0; h < 2; ++h) setRoundWrist(a, h);   // (by this player's own hand settings, read above: with no controller
+                                                       // model to come, nothing else sets it again)
     LOGI("developer mode %s", a.devMode ? "on" : "off");
     loadTuning(a);   // developer mode only
     LOGI("initialised; entering main loop");
@@ -21546,6 +23522,9 @@ static void shutDown(App& a) {
         if (a.handTracker[h] != XR_NULL_HANDLE) { a.xrDestroyHandTrackerEXT_(a.handTracker[h]); a.handTracker[h] = XR_NULL_HANDLE; }
         if (a.bareTracker[h] != XR_NULL_HANDLE) { a.xrDestroyHandTrackerEXT_(a.bareTracker[h]); a.bareTracker[h] = XR_NULL_HANDLE; }
     }
+#ifdef _WIN32
+    ctlext::end();   // (its thread uses the session)
+#endif
     if (a.session) xrDestroySession(a.session);
     if (a.instance) xrDestroyInstance(a.instance);
 }
@@ -21627,7 +23606,7 @@ struct ShotView {
     int dcview = -1;          // --dcview N: that preset camera (1 side .. 7, kDcViewName) for the broadcast moment's picture
     float glass = -1;         // --glass 0.35: the PC spectator's ARENA GLASS in the picture
     std::string names;        // --names A,B: PLAYERS' NAMES on, with these names for blue and orange (the FAQ's pictures)
-    int queue = -1;           // --queue SPOT: that waiting spot's kiosk and queue screen (sample queue)
+    int queue = -1;           // --queue SPOT: that waiting spot's kiosk (sample queue)
     int waitView = 0;         // --waitview V: with --queue, watching from that view (VIEWS WHILE WAITING)
     int foul = 0;             // --foul N: the FOUL LINE option (-2 .. 2) in the picture
     int selfie = -1;          // --selfie N: the SELFIE overlay with a test card (N: corner 0-3, + 4 square, + 8 small, + 16 large)
@@ -21720,6 +23699,7 @@ struct ShotView {
     float ropeOut = -1.f;       // --ropeout M: THE ROPE's hands wider behind it (Tunables ropeBackOut)
     bool ropeGrips = false;     // --ropegrips: THE ROPE's grips as the players held them (Tunables ropeOwnWrists off)
     int motionTake = 1;
+    bool motionEye0 = false;   // (--motioneye0: the camera where the take began, the mirror kept in view)
     float motionT = 0;
 };
 
@@ -21762,6 +23742,11 @@ static Pose dcPipPose(App& a, int p, float dt);
 static int selfTest(App& a, const char* out, const ShotView& v) {
     if (!initGraphics(a) || !initContent(a)) return 2;
     for (int i = 0; i < 500 && !a.handShapesReady.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));   // (HANDS APART)
+    for (int i = 0; i < 500 && g_ctlShot && a.ctlArt[g_ctlShot].state.load() < 3; ++i) {   // (--ctlown)
+        ctlArtAsk(a, g_ctlShot);
+        ctlArtTick(a);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     a.noOnline = true;
     a.shotShowcaseDetail = v.showcaseDetail;
     if (v.fresh) a.dataPath.clear();   // (--fresh: nothing of this PC's read, nothing written)
@@ -21841,7 +23826,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
     a.shotRainT = v.rainT >= 0.f ? v.rainT : 2.0f;   // (CODE RAIN: a picture's clock held, 2 s in unless --raintime)
     if (v.noRain) a.codeRain = false;
     a.game.tun.foulShift = std::max(-2, std::min(2, v.foul));         // (--foul: the FOUL LINE moved)
-    if (v.queue >= 0) a.shotQueue = v.queue & 7;   // (--queue: the queue screen)
+    if (v.queue >= 0) a.shotQueue = v.queue & 7;   // (--queue: the kiosk)
     if (!v.names.empty()) {   // (--names: the name tags on, and the names given; the big screen shows them too)
         a.showNames = true;
         const size_t c = v.names.find(',');
@@ -22286,11 +24271,19 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         b1.pos = g.launcherPoint(1, 1);
         g.pl[1].hands[1].shieldUp = true;
         if (v.shieldUp >= 0) g.pl[0].hands[v.shieldUp & 1].shieldUp = true;
+        a.shotWings = v.shieldUp >= 0;
         if (v.heldBall >= 0) {   // (--heldball: blue holds its ball)
+            if (v.opts.find("classic") != std::string::npos) g.tun.setEffort(Tunables::EFFORT_CLASSIC);   // (THE CLASSIC HOLD: before it's placed)
             b0.state = BallState::Held;
             b0.heldHand = v.heldBall & 1;
             b0.scale = 1.f;
             b0.pos = g.pl[0].in.hand[v.heldBall & 1].grip.transform(g.holdLocal(v.heldBall & 1));   // (in the palm, as held)
+            if (const char* e = std::getenv("PA_SHOTTRAIL")) {   // (THE CLASSIC HOLD'S FLOAT: that hand on the move, m/s down the court)
+                const float vx = (float)atof(e);
+                Pose gp = g.pl[0].in.hand[v.heldBall & 1].grip;
+                gp.p.x -= vx * 0.5f;
+                for (int i = 0; i < 45; ++i) { gp.p.x += vx / 90.f; a.heldTrail[0].step(gp, g.holdLocal(v.heldBall & 1), v.heldBall & 1, 1 / 90.f); }
+            }
             if (v.glideT >= 0.f) {   // (--glide: caught 30 cm out in front of the fist, T s ago)
                 a.glideAt[0] = 1.0;
                 a.glideFrom[0] = g.pl[0].in.hand[v.heldBall & 1].grip.transform({0.f, 0.f, -0.30f});
@@ -22484,6 +24477,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         if (has("round2")) { t.advancedRoundTime = 120; a.game.roundClock = 83.f; }
         if (has("kg0")) t.knuckleMode = 0;
         if (has("kg1")) t.knuckleMode = 1;
+        if (has("classic")) t.setEffort(Tunables::EFFORT_CLASSIC);   // (CLASSIC: its held ball, THE CLASSIC HOLD)
         if (has("sudden")) a.game.overtime = true;
         if (has("clock")) { a.game.pl[0].shotClock = 4.f; a.game.pl[1].shotClock = 0.f; }   // the SHOT CLOCK rings: building, run out
     }
@@ -22617,8 +24611,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 if (mo) std::fclose(mo);
                 a.localIn = inputAt(last);
                 a.myAvatar = a.localIn.avatar;
-                if (!v.custom) {   // (through the player's eyes, as the headset's own video)
-                    eye = a.localIn.head;
+                if (!v.custom) {   // (through the player's eyes, as the headset's own video; --motioneye0: from where they
+                    eye = v.motionEye0 ? first.head : a.localIn.head;   // stood at the take's start, looking as then)
                     a.gfx.beginEye(Mat4::viewFromPose(eye), Mat4::projection(-std::atan(tx), std::atan(tx), std::atan(ty), -std::atan(ty), 0.05f, 2000.f), eye.p);
                 }
                 a.viewHead = eye;
@@ -22666,7 +24660,8 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             a.selfieSize = (v.selfie & 8) ? 0 : (v.selfie & 16) ? 2 : 1;
         }
 #endif
-        if (v.dcshot == "hub") {   // the hub of live miniatures, this match among them
+        if (v.dcshot == "nohead") a.dcNoVrUntil = 1e18;   // (the hub with NO HEADSET FOUND over it)
+        if (v.dcshot == "hub" || v.dcshot == "nohead") {   // the hub of live miniatures, this match among them
             a.desktop = true;      // (as the PC window draws it: no headset's sign in the arena)
             a.net.matches().back().game = g;
             a.net.matches().back().room.botMask = 0xF;   // (its players shown: bots, here)
@@ -22725,6 +24720,22 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             if (a.game.np == 2) a.game.pl[1].strikesAgainst = n; else a.game.pl[0].strikesFor = n;
             a.game.pl[0].ball.scale = a.game.strikeScale(n);
         }
+        if (std::getenv("PA_SHOTEYES")) { a.viewing = false; a.game.pl[0].isBot = false; }   // (--scene action as player 1 sees it: their own hands)
+        if (std::getenv("PA_SHOTHAND")) a.myAvatar = a.game.pl[0].in.avatar;   // (--look's, on your own hands)
+        if (const char* e = std::getenv("PA_SHOTHAND"))   // (PA_SHOTHAND=0..1: your own index from the trigger to pointing, as
+            for (int h = 0; h < 2; ++h) {                 // Quest moves it; kept behind the guard, or with PA_SHOTTHROUGH not)
+                for (int j = 0; j < livehand::kJoints; ++j) a.liveJoint[h][j] = refJoint(h, j);
+                poseIndex(h, 118.f - 94.f * (float)atof(e), a.liveJoint[h]);
+#ifdef _WIN32
+                if (const char* pc = std::getenv("PA_SHOTPCHAND")) {   // (index pull thumb [its four angles]: as drawn on a PC)
+                    float i = 0, p = 0, u = 0;
+                    sscanf(pc, "%f %f %f %f %f %f %f", &i, &p, &u, &g_thumbUp[0], &g_thumbUp[1], &g_thumbUp[2], &g_thumbUp[3]);
+                    handRoundController(h, i, p, u, a.liveJoint[h]);
+                }
+#endif
+                if (!std::getenv("PA_SHOTTHROUGH")) fingersInsideGuard(a, h, a.liveJoint[h]);
+                a.liveOk[h] = true;
+            }
         if (std::getenv("PA_SHOTOPEN"))
             for (int p = 0; p < kMaxPlayers; ++p) { a.ballOpen[p] = 1.f; a.ballOpenAt[p] = nowSeconds(); }
         if (const char* e = std::getenv("PA_SHOTSPARK")) {   // (PA_SHOTSPARK=0..1: THE FLUBBER striking, caught for the picture)
@@ -22739,19 +24750,73 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         }
         if (const char* e = std::getenv("PA_SHOTLIFE"))   // (PA_SHOTLIFE=0..1: THE BALL'S LIFE, held for the picture)
             for (int p = 0; p < kMaxPlayers; ++p) { a.ballLife[p] = (float)atof(e); a.ballOpenAt[p] = nowSeconds(); }
+        if (std::getenv("PA_SHOTFIRE")) {   // (--scene blitzrapid with every fireball in the air: what a full court costs)
+            g_shotFire = true;
+            for (int p = 0; p < a.game.np; ++p)
+                for (int k = 0; k < Game::kMaxFire; ++k) {
+                    Ball& f = a.game.fire[p][k];
+                    const float an = 0.52f * (p * Game::kMaxFire + k);
+                    f = Ball{};
+                    f.state = BallState::Flying; f.instigator = p; f.scale = 1.f;
+                    f.pos = {2.6f * std::cos(an), 1.0f + 0.25f * k, 2.6f * std::sin(an)};
+                    f.vel = {-9.f * std::sin(an), 0.5f, 9.f * std::cos(an)};
+                }
+        }
+        if (std::getenv("PA_SHOTPLAY")) {   // (PA_SHOTPLAY=1: a match on, no banner, nobody on the court: the balls alone)
+            a.game.match = MatchState::InProgress;
+            for (int p = 0; p < kMaxPlayers; ++p) {
+                PlayerInput* ins[2] = {&a.game.pl[p].in, &a.viewIn[p]};
+                for (PlayerInput* q : ins) { q->head.p.y = -50.f; for (int h = 0; h < 2; ++h) q->hand[h].grip.p.y = -50.f; }
+            }
+        }
         drawWorld(a, 0);
         drawWorld(a, 1);
+        if (std::getenv("PA_INSTCHECK")) {   // (developer: MANY AT ONCE against one by one, the same moment, pixel by pixel)
+            const double clockWas = g_clockOverride;
+            g_clockOverride = nowSeconds();
+            std::vector<uint8_t> px[3];
+            uint64_t calls[3] = {};
+            for (int k = 0; k < 3; ++k) {   // (one by one twice: how much two pictures of it differ anyway)
+                a.gfx.instOff = k != 1;
+                const uint64_t c0 = a.gfx.drawCalls;
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                drawWorld(a, 0);
+                drawWorld(a, 1);
+                calls[k] = a.gfx.drawCalls - c0;
+                px[k].resize(size_t(W) * H * 4);
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px[k].data());
+            }
+            a.gfx.instOff = false;
+            g_clockOverride = clockWas;
+            for (int k = 1; k < 3; ++k) {
+                int worst = 0; size_t off = 0;
+                for (size_t i = 0; i < px[0].size(); ++i) { const int d = std::abs(int(px[k][i]) - int(px[0][i])); worst = std::max(worst, d); off += d > 1; }
+                LOGI("instcheck: %s: worst %d of 255, %zu values over 1, %llu draws against %llu", k == 1 ? "many at once" : "one by one again", worst, off,
+                     (unsigned long long)calls[k], (unsigned long long)calls[0]);
+            }
+        }
         if (std::getenv("PA_BENCH")) {   // (developer: the CPU's cost of drawing this picture's world, a part at a time)
             auto bench = [&](const char* what) {
                 glFinish();
                 const int n = 200;
-                const uint64_t tris0 = a.gfx.trisDrawn;
+                const uint64_t tris0 = a.gfx.trisDrawn, calls0 = a.gfx.drawCalls;
                 const double t0 = nowSeconds();
-                for (int k = 0; k < n; ++k) { drawWorld(a, 0); drawWorld(a, 1); }
-                const double cpu = nowSeconds() - t0;
-                glFinish();
-                LOGI("bench: %-28s %.3f ms a draw on the CPU (%.3f with the GPU's), %llu triangles", what, cpu * 1000.0 / n,
-                     (nowSeconds() - t0) * 1000.0 / n, (unsigned long long)((a.gfx.trisDrawn - tris0) / n));
+                const double lastWas = a.lastTime;
+                const unsigned long long solves0 = g_rigSolves; const unsigned long long rigs0 = avatar::rigSteps;
+                double cpu = 0;   // (the GPU let finish between two, outside the clock: left queued, the CPU's time was
+                for (int k = 0; k < n; ++k) {   // its wait for the GPU, 2026-12-24)
+                    const double t1 = nowSeconds();
+                    a.lastTime = t1;   // (a frame of its own, as the game's: the rigs step)
+                    drawWorld(a, 0);
+                    if (std::getenv("PA_BENCH_SLOW")) while (nowSeconds() - t1 < 0.004) {}   // (a headset's pace between the eyes)
+                    drawWorld(a, 1);
+                    cpu += nowSeconds() - t1;
+                    glFinish();
+                }
+                a.lastTime = lastWas;
+                LOGI("bench: %-28s %.3f ms a draw on the CPU (%.3f with the GPU's), %llu triangles, %llu draws, %.2f postures, %.2f solves", what, cpu * 1000.0 / n,
+                     (nowSeconds() - t0) * 1000.0 / n, (unsigned long long)((a.gfx.trisDrawn - tris0) / n), (unsigned long long)((a.gfx.drawCalls - calls0) / n), double(avatar::rigSteps - rigs0) / n, double(g_rigSolves - solves0) / n);
             };
             bench("all");
             for (int part = 1; part < PROF_COUNT; ++part) {
@@ -22761,6 +24826,13 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 bench(w);
             }
             a.profSkip = 0;
+            for (int k = 0; k <= (int)std::min<size_t>(64, a.arena.sections.size()); ++k) {   // (the arena's own parts)
+                g_benchArena = k < (int)std::min<size_t>(64, a.arena.sections.size()) ? k : 1000;
+                char w[64];
+                std::snprintf(w, sizeof w, g_benchArena == 1000 ? "without THE GUTTER" : "without arena section %d", k);
+                bench(w);
+            }
+            g_benchArena = -1;
             {   // a line of text, a panel quad: each one's cost
                 const int n = 2000;
                 const Pose at{Quat{}, a.viewHead.transform({0, 0, -1})};
@@ -22812,6 +24884,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             a.optExpRoom = v.menu == "simpleblitz" ? ROOM_BLITZ : ROOM_CORNERS;
             if (v.menu == "simpleblitz") { a.optShields = false; a.optKnuckle = 1; }
             if (v.menu == "simpleown") { a.optWallGrip = false; a.optThrowPower = 2; }   // (none of the presets: your own)
+            if (v.menu == "simpleclassic") { Tunables t; optionsInto(a, t); t.setEffort(Tunables::EFFORT_CLASSIC); optionsFrom(a, t); }   // (CLASSIC lit, 2026-12-21)
             if (v.menu == "simplecorners") a.optTeams = TEAMS_2V2;
             if (v.menu == "simplerounds") a.optAdvanced = true;   // (ROUNDS, all else standard: ALL STANDARD still lit, for the TIMER)
             if (v.menu == "roomsaves") {
@@ -22893,6 +24966,16 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
             a.fastHands = 1;
             a.bareRelease = 1;
         }
+#ifdef _WIN32
+        if (v.menu == "handspc") { a.settingsOpen = a.ctlPage = a.handsPage = a.hasHandTracking = true; }   // (... as over SteamVR)
+        if (v.menu == "ptsetup") { a.settingsOpen = a.ptPage = a.ptKeyOffer = true; a.hasPassthrough = false; }
+        if (v.menu == "ptkey" || v.menu == "ptblend") {   // (Steam Link's colour key on; the blend mode)
+            a.settingsOpen = a.ptPage = a.hasPassthrough = true;
+            a.ptMode = PT_WINDOW;
+            a.ptKey = v.menu == "ptkey";
+            a.ptBlend = v.menu == "ptblend";
+        }
+#endif
         a.gfxPage = v.menu == "graphics";
         if (a.gfxPage) a.roomFeel = 2;
         if (v.menu == "passthrough") {   // (--passthrough MODE too: that mode picked, PORTAL's sizes shown; 2026-12-14)
@@ -23188,7 +25271,7 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
                 hs.fastestHand = 12.6f;
             }
         }
-        if (v.menu == "bug") { a.bugOpen = true; a.bugCat = 1; a.bugNote = "BALL WENT THROUGH THE WALL"; }
+        if (v.menu == "bug") { a.bugOpen = true; a.bugCat = 1; a.bugNote = "BALL WENT THROUGH THE WALL"; } if (v.menu == "bugnew") a.bugOpen = true;   // (bugnew: nothing picked yet)
         if (v.menu == "update") a.updateOpen = true;   // UPDATE NOW's page (as this copy would update)
         if (v.menu == "rules") { a.rulesOpen = true; a.rulesForHost = true; a.game.tun.advanced = true; }
         if (v.menu == "rulesprac") { a.rulesOpen = true; a.rulesForHost = false; a.game.tun.advanced = false; a.game.tun.experimental = true; }
@@ -23312,6 +25395,15 @@ static int selfTest(App& a, const char* out, const ShotView& v) {
         if (FILE* fd = fopen((std::string(out) + ".depth").c_str(), "wb")) { fwrite(dz.data(), sizeof(float), dz.size(), fd); fclose(fd); }
     }
     std::vector<uint8_t> px((size_t)W * H * 4);
+#ifdef _WIN32
+    if (const char* e = std::getenv("PA_SHOTKEY")) {   // ("5" SteamVR's key colour behind; "0 0.4" the blend mode, the room's brightness)
+        float room = 1.f;
+        std::sscanf(e, "%d %f", &a.ptKey, &room);
+        a.ptBlend = a.ptKey == 0;
+        a.ptRoom = room;
+        roomBehind(a);
+    }
+#endif
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     const GLenum err = glGetError();
     LOGI("selftest: %llu triangles drawn, %llu of them lean", (unsigned long long)a.gfx.trisDrawn, (unsigned long long)a.gfx.leanDrawn);   // (what the picture cost)
@@ -23994,7 +26086,8 @@ static void desktopPanel(App& a) {
     // only the Windows region's choice: the code review, 2026-12-06)
     button(L"Units: metric / standard (MPH, feet, inches)", 0, 1, y, DC_UNITS); y += B + 10;
     heading(L"Updates", y); y += 22;
-    button(L"Update now / restart to update", 0, 1, y, DC_UPDATE); y += B + 6;
+    std::string why;
+    button(updater::how(why) == 1 ? L"Updates come from Steam" : L"Update now / restart to update", 0, 1, y, DC_UPDATE); y += B + 6;
     int pageEnd = y;
     // ---- AUTO: AUTO ROTATION (owner, 2026-11-12; its own page: on SETUP the window grew taller than a 1080 screen)
     page = 1;
@@ -24233,6 +26326,7 @@ static Pose desktopControls(App& a, double t, float dt) {
         if (cmd == DC_MYCLEAR) { a.warps.clear(); a.dcMy = -1; if (a.dcView == kDcMine) a.dcView = 1; saveWarps(a); LOGI("desktop: my cameras cleared"); }
     }
     if (a.dcView == kDcMine && (a.dcMy < 0 || a.dcMy >= (int)a.warps.size())) a.dcView = 1;   // (cleared, or cleared in the headset)
+    if (cmd) a.dcNoVrUntil = 0;   // (whoever uses the window knows what it is)
     if (cmd == DC_HELP) a.dcHelp = !a.dcHelp;
     if (cmd == DC_SELFIE) {   // SELFIE: your webcam over the broadcast (read only on this PC)
         a.selfieOn = !a.selfieOn;
@@ -24657,14 +26751,17 @@ static void desktopHud(App& a, const Pose& eye, float ty, float tx) {
         txt("PROJECT ARENA  -  SPECTATOR", 0, 0.88f, 0.07f, cyan);
         if (const char* v = updateAvailable(a)) {
             const updater::State us = updater::state();
-            if (us == updater::DOWNLOADING) snprintf(buf, sizeof buf, "UPDATE %s: DOWNLOADING %d%%", v, (int)(updater::progress() * 100));
+            std::string why;
+            if (updater::how(why) == 1) snprintf(buf, sizeof buf, "UPDATE AVAILABLE: %s  -  STEAM UPDATES THIS COPY", v);
+            else if (us == updater::DOWNLOADING) snprintf(buf, sizeof buf, "UPDATE %s: DOWNLOADING %d%%", v, (int)(updater::progress() * 100));
             else if (us == updater::READY) snprintf(buf, sizeof buf, "UPDATE %s READY: SETUP > RESTART TO UPDATE", v);
             else if (us == updater::FAILED) snprintf(buf, sizeof buf, "UPDATE %s: %s", v, updater::error().c_str());
             else snprintf(buf, sizeof buf, "UPDATE AVAILABLE: %s  -  SETUP > UPDATE NOW", v);
             txt(buf, 0, 0.72f, 0.03f, orange);
         }
         {
-            snprintf(buf, sizeof buf, "VERSION %s", kAppVersion);
+            std::string why;
+            snprintf(buf, sizeof buf, "VERSION %s%s", kAppVersion, updater::how(why) == 1 ? " STEAM" : "");
             txt(buf, 0.85f, -0.85f, 0.024f, grey);
         }
         if (!a.net.online()) txt("ON YOUR HOME NETWORK", 0, 0.79f, 0.035f, grey);
@@ -24685,6 +26782,13 @@ static void desktopHud(App& a, const Pose& eye, float ty, float tx) {
     drawSelfie(a, eye, ty, tx);
 #endif
     if (!a.dcHelp && nowSeconds() < a.dcHintUntil) txt("F1: CONTROLS", 0.82f, 0.93f, 0.028f, grey);
+    if (nowSeconds() < a.dcNoVrUntil) {
+        panel(0, 0.02f, 1.50f, 0.42f);
+        panel(0, 0.02f, 1.50f, 0.42f);   // (twice: darker, over the hub's courts)
+        txt(a.system == XR_NULL_SYSTEM_ID ? "NO HEADSET FOUND" : "VR DID NOT START", 0, 0.13f, 0.075f, orange);
+        txt("TO PLAY: CONNECT YOUR HEADSET, START STEAMVR OR LINK, THEN OPEN THE GAME AGAIN", 0, 0.02f, 0.034f, white);
+        txt("THIS WINDOW ONLY WATCHES MATCHES", 0, -0.09f, 0.034f, grey);
+    }
     if (a.dcHelp) {
         panel(0, -0.80f, 1.96f, 0.13f);
         txt("1-9 CAMERAS   T B U P FOLLOW   I PLAYER CAMS   CTRL+1-8 SAVE   SHIFT+1-8 MINE   A AUTO   F FREE (RMB + WASD / Q E)   WHEEL ZOOM   V LAYERS   TAB NEXT   H HUB   F11 FULL   F2 HIDE",
@@ -25090,6 +27194,7 @@ static int desktopMain(App& a, bool asked) {
     GetCursorPos(&a.dcMouse);
     desktopPanel(a);
     a.dcHintUntil = nowSeconds() + 8.0;
+    if (!asked && a.viewLayer < 3) a.dcNoVrUntil = nowSeconds() + 30.0;   // (--layer 3: a stream's own set-up, kept clean)
     if (a.selfieOn) { webcam::setRound(a.selfieRound); webcam::start(a.selfieCam); }   // (left on last time)
     keepCrashFilter();
     while (!a.quit) {
@@ -25332,6 +27437,174 @@ static int releaseCheck(App& a) {
             if (!onOk || !offOk) { std::printf("release check: point to talk's timing: FAILED\n"); ++fails; }
         }
         a.pointTalk = false; a.pointSince = -1; a.pointLast = -1e9; a.pointSeenAt = -1e9; a.pointSeenOut = false;
+    }
+    {   // FIREBALL BLITZ'S NEXT MATCH after a knockout in the closed ring, from the dugout and each of its views: back in
+        // your place (blitzPlace); a new place's recenter drops a blink on its way; PLACE CHECK's limits
+        auto wp = std::make_unique<App>();
+        App& w = *wp;
+        Game& g = w.game;
+        auto land = [&](const Pose& head) {   // (what the frames after a blink's start do)
+            if (w.darkOut > 0) { w.darkOut = 0; w.fadePending = true; }
+            if (w.fadePending) { w.fadePending = false; placeFade(w, head); w.fadeDark = false; }
+            w.viewHead = w.trackToWorld * head;
+        };
+        w.lobby = false;
+        g.tun.experimental = true; g.tun.expRoom = ROOM_BLITZ; g.tun.players = 4;
+        g.useArena(ARENA_OCTAGON, a.classicCol);
+        bool ok = true;
+        const Pose head{Quat{}, {0.2f, 1.6f, 0.1f}};
+        for (int v = 0; v < kWaitViews; ++v) {
+            g.resetWithBots(14);
+            g.match = MatchState::InProgress;
+            w.outView = 0;
+            blitzPlace(w, 0); land(head);
+            recenter(w, head, 0); w.viewHead = w.trackToWorld * head;
+            g.ringMask = 7; g.layoutRing(7);   // (the fourth out: the ring closes in)
+            blitzPlace(w, 0); land(head);
+            ok = ok && !farFromPlace(w, head, 0);
+            g.pl[0].health = 0;
+            blitzPlace(w, 0); land(head);
+            w.outView = v;
+            blitzPlace(w, 0); land(head);
+            ok = ok && !g.alive(0) && !farFromPlace(w, head, 0);
+            g.resetWithBots(14);
+            g.match = MatchState::Countdown;
+            blitzPlace(w, 0); land(head);
+            const Vec3 at = w.trackToWorld.transform(head.p);
+            ok = ok && std::fabs(at.x - g.tun.start[0].x) < 0.01f && std::fabs(at.z - g.tun.start[0].z) < 0.01f;
+        }
+        startBlink(w, {Quat{}, {9, 0, 9}}, 0);
+        recenter(w, head, 0); land(head);
+        ok = ok && !farFromPlace(w, head, 0);
+        w.recentered = true; w.viewKey = 5;
+        ok = ok && !placeCheck(w, head, 0, 10.0) && !placeCheck(w, head, 0, 11.1);   // (in place: left alone)
+        w.trackToWorld.p.x += 3.f; g.match = MatchState::InProgress;
+        ok = ok && !placeCheck(w, head, 0, 12.0) && !placeCheck(w, head, 0, 13.1);   // (3 m across the room: left alone)
+        w.trackToWorld.p.x += 6.f;
+        ok = ok && !placeCheck(w, head, 0, 14.0);                                    // (not in the middle of a round)
+        g.match = MatchState::Countdown;
+        ok = ok && !placeCheck(w, head, 0, 15.0) && placeCheck(w, head, 0, 16.1) && !placeCheck(w, head, 0, 17.0);
+        std::printf("release check: the player's own place (FIREBALL BLITZ's next match, a late blink, the place check): %s\n", ok ? "as expected" : "FAILED");
+        if (!ok) ++fails;
+    }
+    {   // THE SPIN'S AXIS ON PC: a hand turning at 30 rad/s about an axis across the throw, at 72 to 144 Hz, with the
+        // runtime's reading in the court's axes, in the controller's own, or missing: the axis within 3 degrees, the size kept
+        bool ok = true;
+        float worst = 0, off = 0;
+        for (int hz : {72, 90, 120, 144})
+            for (int kind = 0; kind < 3; ++kind) {
+                PoseTurn pt;
+                const Vec3 axis = normalize(Vec3{0.2f, 1.f, 0.3f});
+                const Quat start = Quat::axisAngle(normalize(Vec3{1.f, 0.4f, -0.2f}), 1.3f);
+                Vec3 got{};
+                for (int i = 0; i < 12; ++i) {
+                    const Quat q = Quat::axisAngle(axis, 30.f * i / hz) * start;
+                    const Vec3 given = kind == 0 ? axis * 30.f : kind == 1 ? q.conj().rotate(axis * 30.f) : Vec3{};
+                    got = PoseTurn::spin(given, kind != 2, pt.turn(q, 5.0 + double(i) / hz));
+                }
+                worst = std::max(worst, rad2deg(std::acos(clampf(dot(normalize(got), axis), -1.f, 1.f))));
+                off = std::max(off, std::fabs(length(got) - 30.f));
+            }
+        ok = worst < 3.f && off < 0.5f;
+        std::printf("release check: the spin's axis on PC, from the hand's own turn (worst %.2f degrees, %.2f rad/s off 30): %s\n", worst, off, ok ? "as expected" : "FAILED");
+        if (!ok) ++fails;
+    }
+    {   // A PAUSED PRACTICE IS QUIET: FIREBALL BLITZ with you knocked out, the title page opened on a frame with a bounce,
+        // at eight moments: no sound asked for and no mark made while it is up, and the match goes on after it
+        auto wp = std::make_unique<App>();
+        App& w = *wp;
+        Game& g = w.game;
+        w.lobby = false; w.recentered = true;
+        g.tun.experimental = true; g.tun.expRoom = ROOM_BLITZ; g.tun.players = 4;
+        g.useArena(ARENA_OCTAGON, a.classicCol);
+        g.resetWithBots(14);
+        g.match = MatchState::InProgress;
+        g.pl[0].health = 0;
+        PlayerInput in[kMaxPlayers];
+        in[0].headTracked = true; in[0].head = {Quat{}, {0, 1.6f, 0}};
+        double t = 100;
+        auto frame = [&] { stepFrame(w, in, 0, t += 1.0 / 90, 1.f / 90); };
+        int moments = 0;
+        uint32_t quiet = 0, loud = 0;
+        for (int k = 0; k < 8; ++k) {
+            for (int i = 0; i < 15; ++i) frame();
+            GameEvent e{};
+            e.type = EventType::Bounce; e.player = 1; e.value = 1.f; e.pos = {0, 1, 0};
+            g.events.assign(1, e);   // (as the frame before the menu left them)
+            const uint32_t before = w.audio.asked;
+            handleEvents(w);
+            loud += w.audio.asked > before;
+            w.menuOpen = w.titleOpen = true;
+            const uint32_t from = w.audio.asked;
+            for (int i = 0; i < 30; ++i) frame();
+            quiet += w.audio.asked - from;
+            w.menuOpen = w.titleOpen = false;
+            ++moments;
+        }
+        const bool ok = quiet == 0 && loud == (uint32_t)moments;
+        std::printf("release check: a paused practice is quiet (%u sounds in %d pauses of a third of a second; the bounce itself heard %u times): %s\n",
+                    quiet, moments, loud, ok ? "as expected" : "FAILED");
+        if (!ok) ++fails;
+    }
+    {   // A PAUSED PRACTICE'S BALLS ARE SILENT (BALL IN FLIGHT): FIREBALL BLITZ, a fireball 2 m from your head and coming, then
+        // the avatar builder, TUNING or the title page opened: no ball is heard while it is up, and it is again after
+        auto wp = std::make_unique<App>();
+        App& w = *wp;
+        Game& g = w.game;
+        w.lobby = false; w.recentered = true;
+        g.tun.experimental = true; g.tun.expRoom = ROOM_BLITZ; g.tun.players = 4;
+        g.useArena(ARENA_OCTAGON, a.classicCol);
+        g.resetWithBots(14);
+        g.match = MatchState::InProgress;
+        PlayerInput in[kMaxPlayers];
+        in[0].headTracked = true;
+        in[0].head = {Quat{}, {g.pl[0].in.head.p.x, 1.6f, g.pl[0].in.head.p.z}};
+        double t = 100;
+        auto frame = [&] { stepFrame(w, in, 0, t += 1.0 / 90, 1.f / 90); };
+        auto heard = [&] { int n = 0; for (int k : w.flightKey) n += k >= 0; return n; };
+        auto throwOne = [&] {   // (put there afresh: where the game has you now)
+            Ball& f = g.fire[1][0];
+            f = Ball{};
+            f.state = BallState::Flying; f.instigator = 1;
+            f.pos = in[0].head.p + Vec3{2.f, 0, 0}; f.vel = {-4.f, 0, 0};
+        };
+        int before = 0, during = 0, after = 0;
+        bool* const page[3] = {&w.builderOpen, &w.tuneOpen, &w.titleOpen};
+        frame();
+        for (bool* open : page) {
+            throwOne(); frame(); frame();
+            before += heard() > 0;
+            *open = true; w.menuOpen = open == &w.titleOpen;
+            frame();
+            for (int i = 0; i < 30; ++i) { frame(); during += heard(); }
+            *open = false; w.menuOpen = false;
+            throwOne(); frame(); frame();
+            after += heard() > 0;
+        }
+        const bool ok = before == 3 && during == 0 && after == 3;
+        std::printf("release check: a paused practice's balls are silent (heard before %d of 3, in 90 paused frames %d, after %d of 3): %s\n",
+                    before, during, after, ok ? "as expected" : "FAILED");
+        if (!ok) ++fails;
+    }
+    {   // A BLINK'S HEIGHT (CHANGE VIEW, the dugout and back): ten moves between high and low places, the head going up and
+        // down meanwhile: always the headset's own height over that place's floor (and the floor guard's lift kept)
+        const Pose hadT = a.trackToWorld;
+        const float hadFix = a.floorFix;
+        const bool hadDark = a.fadeDark;
+        bool ok = true;
+        for (int k = 0; k < 10; ++k) {
+            a.floorFix = k < 5 ? 0.f : 0.6f;
+            const Vec3 to{(float)k, k == 9 ? 0.f : 1.2f + 0.7f * (k % 4), -2.f};
+            const Pose head{Quat::axisAngle({0, 1, 0}, 0.4f * k), {0.3f, 1.5f + 0.02f * k, 0.1f}};
+            startBlink(a, {Quat::axisAngle({0, 1, 0}, 0.7f), to}, to.y);
+            placeFade(a, head);
+            const Vec3 at = a.trackToWorld.transform(head.p);
+            ok = ok && std::fabs(at.y - (to.y + head.p.y + a.floorFix)) < 1e-3f && std::fabs(at.x - to.x) < 1e-3f && std::fabs(at.z - to.z) < 1e-3f;
+        }
+        std::printf("release check: a blink's height, ten views in a row: %s\n", ok ? "as expected" : "FAILED");
+        if (!ok) ++fails;
+        a.trackToWorld = hadT; a.floorFix = hadFix; a.fadeDark = hadDark;
+        a.darkOut = a.darkIn = 0;
     }
     // THE CONTROLLER IN YOUR HAND through the headset's switching (steadyControllers): MOJO's 18:19:40 frames (a still
     // right controller holding the ball, HAND + CONTROLLER switched: 4 m away with its trigger let go, then unseen and
@@ -25682,6 +27955,7 @@ int main(int argc, char** argv) {
     signal(SIGABRT, logAbort);
     std::set_terminate([] { logCrashLine("crash: an uncaught C++ exception (std::terminate)"); std::abort(); });
     std::atexit(logExit);
+    controls::g_menuIsJob = true;   // (PC VR, Touch controllers: Y held opens the menu, controls.h)
     App a;
     const char* selftestOut = nullptr;
     const char* probeAddr = nullptr;
@@ -25698,7 +27972,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         // (CODE RAIN's: --raintime T its clock, --norain off; apart from the chain below, which is at the compiler's limit)
         if (!strcmp(argv[i], "--raintime") && i + 1 < argc) { view.rainT = (float)atof(argv[++i]); continue; }
+        if (!strcmp(argv[i], "--ctldump") && i + 1 < argc) return ctlDump(argv[i + 1]);
         if (!strcmp(argv[i], "--norain")) { view.noRain = true; continue; }
+        if (!strcmp(argv[i], "--motioneye0")) { view.motionEye0 = true; continue; }   // (before the chain: MSVC's nesting)
         if (!strcmp(argv[i], "--glide") && i + 1 < argc) { view.glideT = (float)atof(argv[++i]); continue; }
         if (!strcmp(argv[i], "--selftest") && i + 1 < argc) selftestOut = argv[++i];
         else if (!strcmp(argv[i], "--barecheck")) return bareCheck(a);   // (BARE HANDS: the grip's arithmetic)
@@ -25774,7 +28050,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--dcview") && i + 1 < argc) view.dcview = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--glass") && i + 1 < argc) view.glass = (float)atof(argv[++i]);   // ARENA GLASS in the picture
         else if (!strcmp(argv[i], "--names") && i + 1 < argc) view.names = argv[++i];   // name tags on, these names
-        else if (!strcmp(argv[i], "--queue") && i + 1 < argc) view.queue = atoi(argv[++i]);   // a waiting spot's queue screen
+        else if (!strcmp(argv[i], "--queue") && i + 1 < argc) view.queue = atoi(argv[++i]);   // a waiting spot's kiosk
         else if (!strcmp(argv[i], "--waitview") && i + 1 < argc) view.waitView = atoi(argv[++i]);   // ... seen from a view
         else if (!strcmp(argv[i], "--foul") && i + 1 < argc) view.foul = atoi(argv[++i]);     // the FOUL LINE option
         else if (!strcmp(argv[i], "--selfie") && i + 1 < argc) view.selfie = atoi(argv[++i]);
@@ -25782,7 +28058,10 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--layer") && i + 1 < argc) view.layer = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--keycol") && i + 1 < argc) view.keyCol = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--nations") && i + 2 < argc) { view.nations[0] = argv[++i]; view.nations[1] = argv[++i]; }
-        else if (!strcmp(argv[i], "--ctlglb") && i + 1 < argc) g_ctlGlb = argv[++i];   // (a controller's models, for pictures)
+        else if ((!strcmp(argv[i], "--ctlglb") || !strcmp(argv[i], "--ctlown")) && i + 1 < argc) {   // (a controller's models, for pictures: the headset's, or one of ctl_kinds.h's; one branch: the chain's depth)
+            if (!strcmp(argv[i], "--ctlown")) g_ctlShot = ctlkind::byName(argv[++i]);
+            else g_ctlGlb = argv[++i];
+        }
         else if (!strcmp(argv[i], "--ctlpose") && i + 2 < argc) {   // (the CONTROLLER gloves' trigger and grip, for pictures)
             g_ctlPose[0] = (float)std::atof(argv[++i]);
             g_ctlPose[1] = (float)std::atof(argv[++i]);

@@ -38,9 +38,9 @@ const char* regionName(int r);   // "LEFT ARM", "RIGHT ARM", "SHOULDERS", "CHEST
 float regionMuscleShare(int r);
 
 // THE EFFORT CARD's levels, as game.h's Tunables numbers them (EFFORT_LESSER 0, EFFORT_STANDARD 1, EFFORT_HARDER 2,
-// EFFORT_CUSTOM 3: any other options)
-constexpr int kLevels = 4;
-const char* levelName(int lv);   // "LESSER", "STANDARD", "HARDER", "CUSTOM"
+// EFFORT_CUSTOM 3: any other options, EFFORT_CLASSIC 4: 2026-12-21)
+constexpr int kLevels = 5;
+const char* levelName(int lv);   // "LESSER", "STANDARD", "HARDER", "CUSTOM", "CLASSIC"
 
 // a hand's speed, counted only as held (0.3.30): over at least this long of frames (and 3 of them), and never past
 // the ceiling (the hardest real throw measured on the owner's headset: about 16 m/s)

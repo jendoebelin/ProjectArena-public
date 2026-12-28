@@ -21,10 +21,10 @@ BT="${ANDROID_HOME:-/c/Android/sdk}/build-tools/34.0.0"
 APK="$ROOT/build/ProjectArena-release-open.apk"              # GitHub / SideQuest: no entitlement check
 STOREAPK="$ROOT/build/ProjectArena-release-open-store.apk"    # the Meta store: with it
 # (review, 2026-12-03:) a release is never built with a developer's switches left on (raw textures: PICO's emulator; a
-# wrong app ID: the store's failure page), never with the game saying another version than its manifest, and never
+# wrong app ID: the store's failure page; the shield casters left out), never with the game saying another version than its manifest, and never
 # over a version already released (the version not raised: its GitHub files there, SHA256SUMS last of all; again on
 # purpose: PA_RELEASE_AGAIN=1)
-unset PA_RAW_TEXTURES PROJECTARENA_STORE_FAILTEST
+unset PA_RAW_TEXTURES PROJECTARENA_STORE_FAILTEST PA_ASTER_QUEST_PORT
 CODEVER=$(sed -n 's/^static const char\* kAppVersion = "\([^"]*\)".*/\1/p' "$ROOT/app/src/main.cpp")
 if [ "$CODEVER" != "$VER" ]; then
   echo "the manifest says $VER but the game says ${CODEVER:-nothing} (kAppVersion, app/src/main.cpp): raise both" >&2; exit 1
@@ -102,12 +102,14 @@ cp "$ROOT/docs/INSTALL.md" "$OUT/INSTALL.md"
 cp "$ROOT/docs/PC_README.txt" "$OUT/README-PC.txt"
 sed "s/<version>/$VER/g" "$ROOT/docs/QUEST_README.txt" > "$OUT/README-Quest.txt"
 # PC VR build (Windows): ProjectArena-<ver>-PC.zip
-# (from the public form of the source, as the APKs: tools/public_source.py; the owner, 2026-11-18)
-python -I "$ROOT/tools/public_source.py" "$ROOT/build/pc_src"
-PA_SRC="$(cygpath -w "$ROOT/build/pc_src")" cmd.exe //c "$(cygpath -w "$ROOT/tools/build_pc.bat")" | tail -1
+# (as the APKs: a build for players, without the developers' own test page; build.sh says more)
+PA_PLAYERS=1 cmd.exe //c "$(cygpath -w "$ROOT/tools/build_pc.bat")" | tail -1
 python -I "$ROOT/tools/check_release_binary.py" "$ROOT/build/pc/ProjectArena/ProjectArena.exe"
 python -I "$ROOT/tools/check_pc_icon.py" "$(cygpath -w "$ROOT/build/pc/ProjectArena/ProjectArena.exe")" || exit 1   # every release has its icon
 rm -rf "$ROOT/build/pc/ProjectArena/streaming" && cp -r "$ROOT/streaming" "$ROOT/build/pc/ProjectArena/streaming"   # backgrounds + OBS guide
+# (only the game's own files go in: an old test copy, ProjectArena_rc.exe, went out in 0.3.30 to 0.3.32's zips; 2026-12-27)
+EXTRA="$(ls -A "$ROOT/build/pc/ProjectArena" | grep -vxE 'ProjectArena\.exe|assets|streaming|LICENSE\.txt|NOTICE\.txt|README\.txt' || true)"
+if [ -n "$EXTRA" ]; then echo "not the game's own, in build/pc/ProjectArena (move it out, then run this again): $EXTRA" >&2; exit 1; fi
 (cd "$ROOT/build/pc" && rm -f "$OUT/ProjectArena-$VER-PC.zip" && powershell.exe -NoProfile -Command \
   "Compress-Archive -Path ProjectArena -DestinationPath '$(cygpath -w "$OUT")\ProjectArena-$VER-PC.zip'")
 # the streaming kit (OBS backgrounds and guide) as its own download, as in every release since 0.3.8

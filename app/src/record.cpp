@@ -2,6 +2,7 @@
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS   // (fopen, strncpy: plain C, on every platform)
 #endif
+#include "ctl_kinds.h"
 #include "record.h"
 #include "avatar.h"
 #include "net.h"
@@ -68,7 +69,7 @@ void Recorder::frame(const Game& g, float dt) {
             putPose(fp_, h.grip);
             put<float>(fp_, h.trigger);
             put<float>(fp_, h.squeeze);
-            put<uint8_t>(fp_, h.tracked ? (h.bare ? 3 : 1) : 0);   // (BARE HANDS, 0.3.29: 3; older builds read it as 1)
+            put<uint8_t>(fp_, h.tracked ? (h.bare ? 3 : (uint8_t)(1 | ctlkind::valid(h.ctl) << 3)) : 0);   // (BARE HANDS, 0.3.29: 3; older builds read it as 1. Bits 3-6: the controller, 0.3.33)
         }
     }
     for (int p = 0; p < 2; ++p) {
@@ -140,6 +141,7 @@ bool Replay::load(const uint8_t* d, size_t n) {
                     hi.grip = pose(); hi.trigger = f32(); hi.squeeze = f32();
                     const uint8_t tr = u8();
                     hi.tracked = tr != 0; hi.bare = hi.tracked && (tr & 2) != 0;
+                    hi.ctl = hi.tracked && !hi.bare ? ctlkind::valid((tr >> 3) & 15) : 0;
                 }
             }
             for (int p = 0; p < 2; ++p) {
@@ -200,6 +202,7 @@ PlayerInput KeptMatch::input(size_t frame, int p) const {
         in.hand[h].squeeze = k.squeeze[h];
         in.hand[h].tracked = k.tracked[h];
         in.hand[h].bare = k.tracked[h] && k.bare[h];
+        in.hand[h].ctl = k.tracked[h] && !k.bare[h] ? k.ctl : 0;
     }
     in.avatar = look[p];
     return in;
@@ -273,12 +276,14 @@ void Keeper::step(const Game& g, bool on, bool keep, int local, const PlayerInpu
             const PlayerInput& in = drawn ? drawn[p] : g.pl[p].in;
             KeptPlayer& k = f.pl[p];
             k.head = in.head;
+            k.ctl = 0;
             for (int h = 0; h < 2; ++h) {
                 k.grip[h] = in.hand[h].grip;
                 k.trigger[h] = in.hand[h].trigger;
                 k.squeeze[h] = in.hand[h].squeeze;
                 k.tracked[h] = in.hand[h].tracked;
                 k.bare[h] = in.hand[h].tracked && in.hand[h].bare;
+                if (k.tracked[h] && !k.bare[h] && in.hand[h].ctl) k.ctl = in.hand[h].ctl;
             }
             k.prop = (uint8_t)std::lround(std::min(1.f, std::max(0.f, g.pl[p].botProp)) * 255.f);
             k.rope = (uint8_t)std::lround(std::min(1.f, std::max(0.f, g.pl[p].botRope)) * 255.f);
@@ -387,7 +392,8 @@ bool saveMatch(const std::string& path, const KeptMatch& m, int64_t savedAt, con
             put<uint8_t>(f, x.score[p]);
             putPose(f, k.head);
             for (int h = 0; h < 2; ++h) { putPose(f, k.grip[h]); put<float>(f, k.trigger[h]); put<float>(f, k.squeeze[h]); }
-            put<uint8_t>(f, (uint8_t)((k.tracked[0] ? 1 : 0) | (k.tracked[1] ? 2 : 0) | (k.bare[0] ? 4 : 0) | (k.bare[1] ? 8 : 0)));
+            put<uint8_t>(f, (uint8_t)((k.tracked[0] ? 1 : 0) | (k.tracked[1] ? 2 : 0) | (k.bare[0] ? 4 : 0) | (k.bare[1] ? 8 : 0) |
+                                    ctlkind::valid(k.ctl) << 4));
             put<uint8_t>(f, k.prop);
             put<uint8_t>(f, k.rope);
             const Replay::BallAt& b = x.ball[p];
@@ -476,6 +482,7 @@ bool loadMatch(const std::string& path, KeptMatch& m, SavedRoom& room, SavedInfo
                 const uint8_t tr = r.get<uint8_t>();
                 k.tracked[0] = tr & 1; k.tracked[1] = (tr & 2) != 0;
                 k.bare[0] = k.tracked[0] && (tr & 4) != 0; k.bare[1] = k.tracked[1] && (tr & 8) != 0;   // (BARE HANDS)
+                k.ctl = ctlkind::valid(tr >> 4);
                 k.prop = r.get<uint8_t>();
                 k.rope = r.get<uint8_t>();
                 Replay::BallAt& b = x.ball[p];

@@ -523,8 +523,7 @@ def design(name, b, X, dom, at, phi):
         G += lines([(0.0, sy + 0.06), (0.0, sy - 0.10)], back=True)
         G += lines([(0.0, sy - 0.10), (0.065, sy - 0.17), (0.10, wy + 0.06)], back=True, mirror=False)
         G += lines([(0.0, sy - 0.10), (-0.065, sy - 0.17), (-0.10, wy + 0.06)], back=True)
-        for c in (0.09, 0.03):
-            G += smooth_line(np.abs(y - (wy + 0.015)), 0.004) * (np.abs(au - c) < 0.014) * torso
+        G += smooth_line(np.abs(y - (wy + 0.015)), 0.004) * torso   # (whole round the waist, as the LIVE one's)
         R += (np.abs(au - 0.25) < 0.035) * (y < ay) * (y > wy + 0.03) * torso   # side panels in the trim colour
         G += smooth_line(np.abs(y - 0.052), W) * neck
         G += smooth_line(np.abs(np.abs(u) - 0.06), 0.004) * neck * (y < 0.05)
@@ -1259,9 +1258,9 @@ def live_paths(name, b):
         tor([(0.0, sy + 0.06), (0.0, sy - 0.10)], back=True)
         T.append([(0.5, sy - 0.10), (0.5 - 0.065, sy - 0.17), (0.5 - 0.10, wy + 0.06)])     # the back fork, both ways
         T.append([(-0.5, sy - 0.10), (-0.5 + 0.065, sy - 0.17), (-0.5 + 0.10, wy + 0.06)])
-        for c in (0.09, 0.03):
-            tor([(c - 0.014, wy + 0.015), (c + 0.014, wy + 0.015)], mirror=True)
-        R += [('neck', 0.052)]
+        # (the waist's line whole and the collar's along the collar's own edge: the owner's picture, 2026-12-24. They were
+        # four dashes, and a level ring that broke off wherever the collar dips under the jaw)
+        R += [('collar', 0.052), ('torso', wy + 0.015)]
     elif name == 'echo':
         tor([(-0.18, sy + 0.05), (0.0, sy - 0.17), (0.18, sy + 0.05)])
         tor([(-0.11, sy - 0.17), (0.0, sy - 0.30), (0.11, sy - 0.17)])
@@ -1343,7 +1342,19 @@ def surface_paths(b, shell, T, A=(), R=(), step=0.015):
         sm.append((o, d, (TORSO, NECK)))
         paths += runs(sm)
     for kind, val in R:
-        if kind in ('torso', 'neck'):
+        if kind == 'collar':   # at `val`, or as high as the cloth reaches there, smoothly round and closed
+            us = np.linspace(-0.5, 0.5, 61)
+            ys = np.full(61, val)
+            for i, u in enumerate(us):
+                while ys[i] > 0.0 and cast(*([q] for q in torso_ray(u, ys[i] + 0.004)), (NECK, TORSO))[0] is None:
+                    ys[i] -= 0.002
+            r = ys[:-1]
+            r = np.min([np.roll(r, k) for k in range(-2, 3)], 0)
+            for _ in range(4):
+                r = (np.roll(r, 1) + 2 * r + np.roll(r, -1)) / 4
+            ys = np.append(r, r[0])
+            paths += runs([torso_ray(u, y) + ((NECK, TORSO),) for u, y in zip(us, ys)])
+        elif kind in ('torso', 'neck'):
             sm = [torso_ray(u, val) + ((TORSO,) if kind == 'torso' else (NECK, TORSO),) for u in np.linspace(-0.5, 0.5, 61)]
             paths += runs(sm)
         else:

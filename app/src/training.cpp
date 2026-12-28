@@ -354,6 +354,7 @@ void lessonOptions(Tunables& t, const Tunables& own, bool custom) {
     t.throwPower = o.throwPower; t.knuckleReturns = o.knuckleReturns;   // (THROW POWER, KNUCKLE RETURNS, 0.3.25)
     t.gutter = 0;   // (THE GUTTER, 0.3.27: not in the lessons)
     t.wallsClassic = o.wallsClassic; t.curveAssist = o.curveAssist;   // (CLASSIC, CURVE ASSIST, 0.3.27: MY OPTIONS)
+    t.aimSharp = o.aimSharp;   // (SHARP, 0.3.33)
     t.aimOffWalls = o.aimOffWalls;   // (AIM OFF WALLS, 0.3.27: MY OPTIONS)
     t.returnsHoming = true;   // (RETURNS: HOMING in the lessons too, as in every 0.3.32 match: the owner, 2026-12-17)
 }

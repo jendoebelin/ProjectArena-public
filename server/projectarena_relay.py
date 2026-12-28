@@ -44,7 +44,7 @@ Player statistics (2026-10-20; relays and games from 0.3.6 on, older ones never 
   on target can exceed their throws in a real match: it is capped at the throws (accuracy never above 100 %), not
   refused; their hits must still be <= on target. STATS then ends with each slot's points from returns (2 x u32).
   MATCH from 0.3.30 hosts has one more byte (39 in all): the mode with THE EFFORT CARD's levels (MODE_NAMES: 0 STANDARD,
-  1 HOTDOG, 2 custom, 3 LESSER, 4 HARDER). Byte 33 stays the mode as relays before 0.3.30 know it (0 the standard as it
+  1 HOTDOG, 2 custom, 3 LESSER, 4 HARDER, 5 CLASSIC from 2026-12-21). Byte 33 stays the mode as relays before 0.3.30 know it (0 the standard as it
   was to 0.3.29, which is LESSER now; 2 anything else, the new STANDARD included). The owner, 2026-12-12: LESSER is
   the standard as it was, so the standard's records so far are LESSER's and STANDARD's start with 0.3.30: an older
   host's standard (byte 33 = 0, or no mode byte) is filed as LESSER, and the table's standard rows became LESSER's
@@ -74,7 +74,7 @@ The Crowd (2026-10-21; games from 0.3.7 on): fans follow live matches on their p
                                 EFFORT CARD's level + 1 (u8; 187 bytes). Two players (games from 0.3.32, 88 bytes):
                                 after the 82, 2 (u8), the room (u8: 0 SQUARE, 1 DIAMOND), the rounds to win (u8; 0
                                 a TIMED MATCH), THE EFFORT CARD's level + 1 (u8: 1 LESSER, 2 STANDARD, 3 HARDER, 4
-                                YOUR OWN; 0 not said), the match's or a round's time (u16 s, 0 none)
+                                YOUR OWN, 5 CLASSIC (2026-12-21); 0 not said), the match's or a round's time (u16 s, 0 none)
   CROWD   17  server -> host    body (twice a second while anyone watches): fans watching (u16), cheers for end 0
                                 and end 1 in the last half second (2 x u16), hype 0 and 1 (2 x u8, 0..100), fans
                                 waving each end's flag (2 x u16)
@@ -209,7 +209,7 @@ LESSONS = {1: (1, 5, 15), 2: (1, 8, 22), 3: (1, 5, 15), 4: (1, 4, 16), 5: (1, 4,
            21: (0, 7, 10), 22: (0, 7, 10), 23: (0, 7, 10), 24: (0, 9, 12), 25: (1, 3, 15),
            41: (0, 7, 10), 42: (0, 7, 10), 43: (0, 7, 10), 44: (0, 8, 12)}
 DEFENSE_TRIES = (8, 21, 22, 23, 24, 41, 42, 43, 44)   # every try counts: attempts are the lesson's tries
-MODE_NAMES = ('standard', 'hotdog', 'custom', 'lesser', 'harder')   # MATCH's mode (0.3.8; LESSER and HARDER: 0.3.30)
+MODE_NAMES = ('standard', 'hotdog', 'custom', 'lesser', 'harder', 'classic')   # MATCH's mode (0.3.8; LESSER and HARDER: 0.3.30; CLASSIC: 2026-12-21, a relay without it files it custom)
 MODE_LESSER = 3
 MODE_CUSTOM = 2
 STANDARD_FROM = (0, 3, 31)   # the STANDARD as it is now (the owner's save of 2026-12-13): a host before it meant another
@@ -660,6 +660,8 @@ class Bans:
 
     def banned(self, ip, name):
         return ip in self.ips or name in self.names
+
+
 
 
 class Relay(asyncio.DatagramProtocol):
@@ -1818,7 +1820,7 @@ WEBHOOK_RE = re.compile(r'^https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/(
 
 
 ROOM_NAMES = ('THE SQUARE', 'THE DIAMOND', 'FOUR CORNERS', 'FIREBALL BLITZ')   # (the game's kRoomTitle, as players say them)
-EFFORT_SHOWN = {1: 'LESSER EFFORT', 3: 'HARDER EFFORT'}   # (as the game's rules line: STANDARD and YOUR OWN say nothing)
+EFFORT_SHOWN = {1: 'LESSER EFFORT', 3: 'HARDER EFFORT', 5: 'CLASSIC RULES'}   # (as the game's rules line: STANDARD and YOUR OWN say nothing)
 
 
 def alerts_view(crowd, relay):

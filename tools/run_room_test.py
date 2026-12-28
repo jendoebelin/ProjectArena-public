@@ -42,7 +42,8 @@ relay_log = os.path.join(ROOT, 'build', 'tests', 'room_test_relay.log')
 relay = subprocess.Popen([sys.executable, '-I', os.path.join(ROOT, 'server', 'projectarena_relay.py'), '--port', '47781',
                           '--bind', '127.0.0.1', '--latest', latest,
                           '--stats', os.path.join(ROOT, 'build', 'tests', 'room_test_stats.db'),
-                          '--crowd', '127.0.0.1:47782'], stdout=open(relay_log, 'w'), stderr=subprocess.STDOUT)
+                          '--crowd', '127.0.0.1:47782'] + os.environ.get('PA_ROOM_RELAY_ARGS', '').split(),   # (more options for the test's relay)
+                         stdout=open(relay_log, 'w'), stderr=subprocess.STDOUT)
 try:
     listening = False   # (its 'listening on UDP' line, flushed as it binds; or it stops, the port taken)
     for _ in range(100):

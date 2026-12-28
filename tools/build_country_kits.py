@@ -9,7 +9,7 @@ these instead (avatar.cpp drawList, av_top_19c_* / av_top_20c_*), the same shape
   - the silk / the felt in MAIN (the flag's main colour): its texture made neutral (its shading kept, as grey);
   - the qipao's gold (the dragon, its clouds, the lines at the hem: a design mask's R) and its frog buttons in TRIM
     (the flag's second colour), its dark piping a dark MAIN;
-  - the poodle skirt's neck scarf in TRIM; the poodle, its leash, the belt and the petticoat stay black and the blouse
+  - the poodle skirt's neck scarf in TRIM; the poodle, its leash (edged in TRIM), the belt and the petticoat stay black and the blouse
     white (the poodle's white collar and eye: the design mask's B, white accents).
 Their own look, the textures as made, is unchanged. --preview writes the textures as PNGs for a look.
 Then: cd app/assets_open && ../../build/tools/make_lods.exe av_top_19c_m.mdl av_top_19c_f.mdl av_top_20c_m.mdl av_top_20c_f.mdl
@@ -20,7 +20,7 @@ import struct
 import sys
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, 'app', 'assets_open')
@@ -105,6 +105,11 @@ def poodle(preview):
     black = 1 - smooth(0.18, 0.40, v)   # (the poodle and its leash: black on any colour)
     tex, ref = neutral(px, felt, black)
     mask = np.zeros(px.shape[:2] + (4,), np.uint8)
+    # (a stitched edge in TRIM round the poodle and its leash: black on a dark MAIN, the picture was lost; the owner's
+    # MOJO picture, 2026-12-24)
+    solid = Image.fromarray(np.uint8(255 * (black > 0.5)))
+    edge = np.array(solid.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(0.8))) / 255.0 * (1 - black)
+    mask[..., 0] = np.round(255 * edge * (1 - white))
     mask[..., 2] = np.round(255 * white)
     mask[..., 3] = 255
     write_tex('poodle_felt_kit', tex)

@@ -285,11 +285,13 @@ static bool readFile(const char* p, std::vector<uint8_t>& d) {
 int main(int argc, char** argv) {
     double ratio = 0.25, maxErr = 0.004;
     bool preserveUV = false;
+    size_t whole = 0;   // (--whole N: a section of at most N triangles kept as it is: a thin glowing line)
     int done = 0;
     size_t trisIn = 0, trisOut = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--ratio") && i + 1 < argc) { ratio = std::atof(argv[++i]); continue; }
         if (!std::strcmp(argv[i], "--error") && i + 1 < argc) { maxErr = std::atof(argv[++i]); continue; }
+        if (!std::strcmp(argv[i], "--whole") && i + 1 < argc) { whole = (size_t)std::atoi(argv[++i]); continue; }
         if (!std::strcmp(argv[i], "--preserve-uv")) { preserveUV = true; continue; }
         std::vector<uint8_t> d;
         if (!readFile(argv[i], d) || d.size() < 24 || std::memcmp(d.data(), "SMDL", 4)) { std::fprintf(stderr, "%s: not a model\n", argv[i]); return 1; }
@@ -340,6 +342,20 @@ int main(int argc, char** argv) {
                 else if (it->second != (int)s) shared.insert(M.canonOf[vi]);
             }
         }
+        // (--whole: the surface beside a line kept whole stays as it is within 8 mm, or it rises over the line)
+        std::vector<uint32_t> onLine;
+        for (uint32_t s = 0; whole && s < ns; ++s)
+            if (count[s] / 3 <= whole)
+                for (uint32_t k = first[s]; k < first[s] + count[s] && k < ni; ++k) {
+                    uint32_t vi;
+                    std::memcpy(&vi, idx + size_t(k) * 4, 4);
+                    if (vi < nv) onLine.push_back(M.canonOf[vi]);
+                }
+        std::sort(onLine.begin(), onLine.end());
+        onLine.erase(std::unique(onLine.begin(), onLine.end()), onLine.end());
+        for (uint32_t c = 0; !onLine.empty() && c < M.cpos.size(); ++c)
+            for (uint32_t l : onLine)
+                if (len(M.cpos[c] - M.cpos[l]) < 0.008) { shared.insert(c); break; }
         std::vector<uint32_t> outIdx, outFirst(ns), outCount(ns);
         for (uint32_t s = 0; s < ns; ++s) {
             std::vector<uint32_t> tris;
@@ -349,7 +365,7 @@ int main(int argc, char** argv) {
                 if (tri[0] >= nv || tri[1] >= nv || tri[2] >= nv) continue;
                 tris.insert(tris.end(), tri, tri + 3);
             }
-            const std::vector<uint32_t> o = simplify(tris, M, shared, ratio, maxErr, preserveUV);
+            const std::vector<uint32_t> o = tris.size() / 3 <= whole ? tris : simplify(tris, M, shared, ratio, maxErr, preserveUV);
             outFirst[s] = (uint32_t)outIdx.size();
             outCount[s] = (uint32_t)o.size();
             outIdx.insert(outIdx.end(), o.begin(), o.end());

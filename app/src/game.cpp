@@ -18,7 +18,7 @@ Pose Game::handPose(int p, int h) const {
     if (s.isBot && s.botHandSet) g.q = s.botPhysQ[h];   // (a bot through a throw: its arm drawn turned, its rules as before)
     return g;
 }
-Vec3 Game::launcherPoint(int p, int h) const { return handPose(p, h).transform(tun.launcherOffset); }
+Vec3 Game::launcherPoint(int p, int h) const { return handPose(p, h).transform(launcherLocal(h)); }
 Vec3 Game::catcherPoint(int p, int h) const { return handPose(p, h).transform(tun.catcherOffset); }
 // how far from the catcher a ball is caught: its half height and the ball's size (HANDS: further on hands)
 float Game::catchReach(int p) const { return tun.catchHalfHeight * (pl[p].onHands ? tun.handsReach : 1.f) + ballRadius(p); }
@@ -145,9 +145,53 @@ void Game::deflectMoving(Ball& b, const Vec3& n, const Vec3& vs, int deflector, 
     b.timer = 0;   // (the self-hit grace, after a block as after a throw)
     b.progX = b.pos.x; b.progZ = b.pos.z; b.progT = 0;
 }
+void Game::classicDeflect(Ball& b, int owner, int q, bool knuckle, const Vec3& n, const Vec3& vs, const Vec3& from) {
+    const Vec3 vin = b.vel;
+    const float sIn = length(vin), hs = length(vs);
+    const bool own = knuckle && owner == q;   // (your own ball off your guard: JUGGLING)
+    Vec3 rel = vin - vs;
+    const float vn = dot(rel, n);
+    if (vn < 0.f) rel -= n * (2.f * vn);   // (off the plane, its speed against the hand's)
+    const Vec3 dr = length(rel) > 1e-4f ? normalize(rel) : n;
+    float t = std::min(1.f, hs / tun.classicFullHand);
+    if (!knuckle && dot(vs, vin) > 0.f) t = 0.f;   // (a shield moving away with the ball: a plain bounce)
+    const Vec3 dv = hs > 1e-4f ? vs / hs : dr;
+    Vec3 out = lerp(dr, dv, t) * (sIn + tun.classicDeflectAdd * t);   // (not made whole again, as the reference's)
+    if (!knuckle) {   // (a shield's glance: the ball's slide across its face spins it)
+        const Vec3 slide = (vin - vs) - n * dot(vin - vs, n);
+        b.spin += cross(n, slide) * (tun.classicFriction * ballRadius(owner));
+        const float w = length(b.spin);
+        if (w > tun.classicMaxSpin) b.spin *= tun.classicMaxSpin / w;
+    }
+    const float cap = tun.projectileMaxSpeed + tun.classicCapExtra + tun.speedIncreasePerStrike * strikesHeld(q);
+    const float sp = clampf(length(out), tun.minSpeed, cap);
+    Vec3 dir = length(out) > 1e-4f ? normalize(out) : dr;
+    if (!own && sp > tun.classicTossSpeed) {
+        if (!knuckle && tun.curveAssistNow() && q < np && !pl[q].isBot && !octagon())   // (CURVE ASSIST, as a throw's)
+            b.spin = curveAssistSpin(q, from, dir, sp, b.spin);
+        const float deg = knuckle ? tun.classicKnuckleAssistDeg : tun.classicShieldAssistDeg;   // (the reference's pro, either format)
+        const Vec3 tgt = assistDir(q, from, dir);
+        const float ang = std::acos(clampf(dot(dir, tgt), -1.f, 1.f));
+        if (ang > 1e-4f) dir = normalize(lerp(dir, tgt, std::min(1.f, deg2rad(deg) / ang)));
+    }
+    b.vel = dir * sp;
+    b.speedLimit = sp;
+    b.instigator = q;
+    b.bankAimPending = false;
+    b.bankTurn = {};
+    b.rechargePending = false;
+    b.scored = false;
+    b.timer = 0;
+    b.progX = b.pos.x; b.progZ = b.pos.z; b.progT = 0;
+    b.quietUntil = now + tun.classicQuiet;
+    b.juggling = own;
+    if (own) { b.state = BallState::Flying; b.homing = b.fouled = false; }
+}
 Pose Game::shieldLocal(int h) const {
     // Candidate placements (grip space: +X right, +Y up/thumb, -Z forward). side = +1 right hand, -1 left hand.
     float side = h == 1 ? 1.f : -1.f;
+    if (tun.classicThrowNow())   // (THE CLASSIC HOLD: the original's own place, the held ball before it)
+        return {gripEuler(tun.classicShieldRot, h == 0), {side * tun.classicShieldPos.x, tun.classicShieldPos.y, tun.classicShieldPos.z}};
     switch (tun.shieldPlacement & 3) {
     default:
     case 0: return {Quat{}, tun.shieldOffset};                                                // above, ahead (ShieldTransform)
@@ -191,6 +235,30 @@ Vec3 Game::peakAngVel(int p, int h, float t) const {
         if (length2(hs.angHist[k]) > length2(best)) best = hs.angHist[k];
     }
     return best;
+}
+// THE CLASSIC THROW's spin: the hand's turn from classicSpinHalf before the release to its newest sample (classicSpinHalf
+// after), as the original's (Tunables::classicSpinHalf)
+Vec3 Game::classicSpin(int p, int h, float releaseT) const {
+    const HandState& hs = pl[p].hands[h];
+    if (hs.histN < 2 || releaseT < 0) return {};
+    const int newest = (hs.histHead + 63) & 63;
+    const float want = releaseT - tun.classicSpinHalf;
+    int k0 = newest;
+    float best = 1e9f;
+    for (int i = 0; i < hs.histN; ++i) {
+        const int k = (newest - i + 64) & 63;
+        const float d = std::fabs(hs.histT[k] - want);
+        if (d < best) { best = d; k0 = k; }
+        if (hs.histT[k] < want - 0.05f) break;
+    }
+    const float dt = hs.histT[newest] - hs.histT[k0];
+    if (dt < 0.01f) return {};
+    Quat q = hs.gripHist[newest].q * hs.gripHist[k0].q.conj();
+    if (q.w < 0) q = {-q.x, -q.y, -q.z, -q.w};   // (the shorter way round)
+    const float s = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
+    if (s < 1e-6f) return {};
+    const float rate = std::min(2.f * std::atan2(s, q.w) / dt, tun.maxSpin);
+    return Vec3{q.x, q.y, q.z} * (rate / s);
 }
 Vec3 Game::chestPoint(int p) const { return pl[p].in.head.p - Vec3{0, 0.35f, 0}; }
 int Game::team(int p) const {
@@ -272,7 +340,10 @@ Vec3 Game::handVelocity(int p, int h, float t) const {
     int oldest = newest, seen = 1;
     const bool hands = pl[p].onHands;
     // (HANDS: a bare hand on RELEASE: SWING over its own window: Tunables::swingThrowWindow)
-    const float window = hands && pl[p].in.hand[h].bare && pl[p].in.hand[h].swing ? tun.swingThrowWindow : tun.throwVelocityWindow;
+    float window = hands && pl[p].in.hand[h].bare && pl[p].in.hand[h].swing ? tun.swingThrowWindow : tun.throwVelocityWindow;
+    // (THE CLASSIC THROW, on controllers: a SLAP SHOT's hand counts since the catch only, Tunables::classicSlapMin)
+    if (tun.classicThrowNow() && !pl[p].in.hand[h].bare && hs.heldT >= 0 && hs.heldT <= hs.histT[newest])
+        window = std::min(window, std::max(tun.classicSlapMin, hs.histT[newest] - hs.heldT));
     for (int i = 1; i < hs.histN; ++i) {
         int k = (newest - i + 64) & 63;
         // (HANDS: only from samples where the hand was seen, once there are enough of them: on hands, one lost behind the
@@ -291,6 +362,8 @@ Vec3 Game::handVelocity(int p, int h, float t) const {
     }
     float dt = hs.histT[newest] - hs.histT[oldest];
     if (dt <= 1e-4f) return {};
+    // (THROW POWER: CLASSIC, 0.3.33: the controller's own speed, as the original's, not the launcher point's)
+    if (tun.classicThrowNow()) return (hs.gripHist[newest].p - hs.gripHist[oldest].p) / dt;
     return (hs.hist[newest] - hs.hist[oldest]) / dt;
 }
 
@@ -348,16 +421,25 @@ void Game::setArena(const std::vector<CollisionTri>& tris) {
             A->first.assign(cells + 1, 0);
             for (size_t c = 0; c < cells; ++c) A->first[c + 1] = A->first[c] + count[c];
             A->items.resize(A->first[cells]);
+            A->planes.resize(A->items.size());
             std::fill(count.begin(), count.end(), 0);
         }
         for (size_t k = 0; k < A->tris.size(); ++k) {
             int c0[3], c1[3];
             range(A->tris[k], c0, c1);
+            const CollisionTri& tk = A->tris[k];
+            Vec3 pn = cross(tk.b - tk.a, tk.c - tk.a);
+            const float area = length(pn);
+            pn = area > 1e-6f ? pn / area : Vec3{};
+            const ArenaData::Plane pl1{pn, dot(pn, tk.a)};
             for (int z = c0[2]; z <= c1[2]; ++z)
                 for (int y = c0[1]; y <= c1[1]; ++y)
                     for (int x = c0[0]; x <= c1[0]; ++x) {
                         const size_t c = (size_t(z) * A->n[1] + y) * A->n[0] + x;
-                        if (pass == 1) A->items[A->first[c] + count[c]] = (uint16_t)k;
+                        if (pass == 1) {
+                            A->items[A->first[c] + count[c]] = (uint16_t)k;
+                            A->planes[A->first[c] + count[c]] = pl1;
+                        }
                         ++count[c];
                     }
         }
@@ -481,9 +563,20 @@ void Game::spawnBall(int p) {
     b.scale = strikeScale(strikesHeld(p));
 }
 
+// A ball that hit someone comes home up from the floor as every other does (the owner, 2026-12-23, the 0.3.33 match with
+// astrobleem: "the ball appeared in front of you not spinning. It didn't spawn from the floor like normal"): from the
+// first version it was out of sight 0.7 s, then on its pad at once. Hidden respawnDelay + postSpawnDelay (0.2 s), then
+// the whole rise, to be taken from its start (grabbable), so nobody waits longer for it. Its charge stays as it was
+void Game::riseAfterHit(Ball& b) {
+    b.state = BallState::Spawning;
+    b.timer = tun.respawnDelay + tun.postSpawnDelay + tun.spawnRiseTime;
+    b.spin = {};
+}
+
 float Game::strikeScale(int n) const {
     // (BALL GROWTH: CLASSIC, 0.3.32: the reference's, its volume a quarter more a strike; within the cap all the same)
-    if (tun.ballGrowthNow() == 4) return std::min(tun.maxBallScaleNow(), std::cbrt(1.f + tun.scaleIncreasePerStrike * (float)std::max(0, n)));
+    // (no cap but the reference's last strike: the owner, 2026-12-21, "the same values they remember"; 22.6 cm at 42)
+    if (tun.ballGrowthNow() == 4) return std::cbrt(1.f + tun.scaleIncreasePerStrike * (float)std::max(0, std::min(n, tun.classicMaxStrikes)));
     int early = std::min(n, tun.fullScaleSteps), late = std::max(0, n - tun.fullScaleSteps);
     const float full = std::min(tun.maxBallScaleNow(), 1.f + tun.scaleIncreasePerStrike * early + tun.lateScaleIncreasePerStrike * late);
     return 1.f + (full - 1.f) * tun.growthShare();   // (BALL GROWTH: that share of the regulation growth)
@@ -493,7 +586,8 @@ void Game::launch(int p, int h, Vec3 dir, float speed, Vec3 spin, bool assist) {
     Ball& b = pl[p].ball;
     // (CURVE ASSIST, 0.3.27: a person's throw with spin, before AIM ASSIST, as the reference game's)
     if (assist && !octagon() && tun.curveAssistNow() && p < np && !pl[p].isBot && aimAt[p].empty())
-        spin = curveAssistSpin(p, b.pos, normalize(dir), speed, spin);
+        spin = tun.classicThrowNow() ? classicCurveSpin(p, b.pos, normalize(dir), speed, spin)
+                                     : curveAssistSpin(p, b.pos, normalize(dir), speed, spin);
     if (assist && !octagon()) {   // (FIREBALL BLITZ: none; a fireball's drop is part of the aim)
         const Vec3 raw = dir, to = assistDir(p, b.pos, dir);
         const float deg = tun.aimAssistDeg();   // (AIM ASSIST: the rules' own, Basic MEDIUM and Advanced LOW, or the room's)
@@ -523,6 +617,10 @@ void Game::launch(int p, int h, Vec3 dir, float speed, Vec3 spin, bool assist) {
     b.fouled = b.homing = false;
     b.hitWaitAt = b.blockWaitAt = -1;
     b.progX = b.pos.x; b.progZ = b.pos.z; b.progT = 0;
+    // (THROW POWER: CLASSIC, 0.3.33: a person's throw at or under classicTossSpeed is the original's slow toss: the same
+    // fields as juggling (re/knuckle/Knuckle_Returns_Research.md: small, the fixed speed off, its spawner's spring home);
+    // the owner, 2026-12-22: her first throws in the original "almost fall to the ground")
+    b.juggling = tun.classicThrowNow() && p >= 0 && p < np && !pl[p].isBot && speed <= tun.classicTossSpeed;
     emit(EventType::Throw, p, h, b.pos, b.speedLimit);
     if (octagon()) toFire(p);
 }
@@ -635,15 +733,54 @@ bool Game::sweepArena(const Vec3& from, const Vec3& to, float r, Vec3& hitPos, V
             if (c[i] < 0 || c[i] >= A.n[i]) return false;   // (outside the grid: nothing within kPad)
         }
         const size_t cell = (size_t(c[2]) * A.n[1] + c[1]) * A.n[0] + c[0];
-        for (uint32_t k = A.first[cell]; k < A.first[cell + 1]; ++k) test(A.tris[A.items[k]]);
+        const float near_ = r + 1e-3f;   // (1 mm to spare for rounding: the exact test below decides as ever)
+        for (uint32_t k = A.first[cell]; k < A.first[cell + 1]; ++k) {
+            const ArenaData::Plane& P = A.planes[k];
+            if (std::fabs(dot(P.n, to) - P.d) > near_) continue;
+            test(A.tris[A.items[k]]);
+        }
     } else {
         for (const CollisionTri& t : A.tris) test(t);
     }
     return hit;
 }
 
-bool Game::hitsBody(int v, const Vec3& pos, float r) const { return bodyTouches(pl[v].in.head.p, pos, r); }
+// CLASSIC's body, as the original's (0.3.33): two shapes only, a head and a torso; hips and arms are never hit. Their
+// sizes are its own (the owner's copy, 2026-12-23): the head 22.7 cm deep, 17.9 wide, 25.3 high, at the eyes and turning
+// with them; the torso 26.2 deep and 40.2 wide, from 7 cm over the neck to 60.5 under it, its top and bottom edges cut at 45
+// degrees (the steps below); the neck 18.3 cm under the eyes and 4.9 behind them (astrobleem's test 6, 7,017 poses). His
+// eight hits there lie on it: the lowest 60.5 cm under the neck, one 17 cm out at the shoulder. Ours: a ball 24 cm across
+// and a capsule 33 across, down to a metre under the eyes
+Pose Game::facingMiddle(const Vec3& head) { return {Quat::axisAngle({0, 1, 0}, head.x > 0 ? kPi * 0.5f : -kPi * 0.5f), head}; }
+bool Game::classicBodyTouches(const Pose& head, const Vec3& pos, float r) {
+    const auto near2 = [](const Vec3& q, const Vec3& c, const Vec3& half) {   // (squared, from a box)
+        const float x = std::max(std::fabs(q.x - c.x) - half.x, 0.f), y = std::max(std::fabs(q.y - c.y) - half.y, 0.f),
+                    z = std::max(std::fabs(q.z - c.z) - half.z, 0.f);
+        return x * x + y * y + z * z;
+    };
+    if (length2(pos - head.p) > (1.f + r) * (1.f + r)) return false;
+    if (near2(head.q.conj().rotate(pos - head.p), {0, 0, 0.0146f}, {0.0893f, 0.1267f, 0.1134f}) < r * r) return true;
+    Vec3 f = head.q.rotate({0, 0, -1});
+    f.y = 0;
+    if (length2(f) < 1e-4f) f = facingMiddle(head.p).q.rotate({0, 0, -1});   // (looking straight up or down)
+    f = normalize(f);
+    const Vec3 right{-f.z, 0, f.x};
+    const Vec3 d = pos - (head.p - f * 0.049f - Vec3{0, 0.183f, 0});   // (from the neck)
+    const Vec3 q{dot(d, right), d.y, -dot(d, f)};
+    static const float kStep[][4] = {   // under the neck: from, to; half its width, half its depth
+        {-0.451f, -0.023f, 0.201f, 0.131f}, {-0.490f, -0.451f, 0.182f, 0.131f}, {-0.530f, -0.490f, 0.142f, 0.126f},
+        {-0.570f, -0.530f, 0.102f, 0.100f}, {-0.605f, -0.570f, 0.064f, 0.062f}, {-0.023f, 0.023f, 0.178f, 0.108f},
+        {0.023f, 0.070f, 0.132f, 0.062f}};
+    for (const auto& s : kStep)
+        if (near2(q, {0, (s[0] + s[1]) * 0.5f, 0.012f}, {s[2], (s[1] - s[0]) * 0.5f, s[3]}) < r * r) return true;
+    return false;
+}
+bool Game::hitsBody(int v, const Vec3& pos, float r) const {
+    if (noBodies) return false;
+    return tun.classicThrowNow() ? classicBodyTouches(pl[v].in.head, pos, r) : bodyTouches(pl[v].in.head.p, pos, r);
+}
 bool Game::bodyTouches(const Vec3& head, const Vec3& pos, float r) const {
+    if (tun.classicThrowNow()) return classicBodyTouches(facingMiddle(head), pos, r);
     if (length(pos - head) < tun.headRadius + r) return true;
     Vec3 a = head - Vec3{0, tun.torsoTop, 0};
     Vec3 b = head - Vec3{0, tun.torsoBottom, 0};
@@ -659,6 +796,13 @@ bool Game::bodyTouches(const Vec3& head, const Vec3& pos, float r) const {
 }
 
 bool Game::bodyTouchesPath(const Vec3& head, const Vec3& from, const Vec3& to, float r) const {
+    if (tun.classicThrowNow()) {
+        const Pose h = facingMiddle(head);
+        const int n = std::max(1, (int)std::ceil(length(to - from) / 0.04f));
+        for (int i = 0; i <= n; ++i)
+            if (classicBodyTouches(h, from + (to - from) * (float(i) / n), r)) return true;
+        return false;
+    }
     if (segSegDist(from, to, head, head) < tun.headRadius + r) return true;
     Vec3 a = head - Vec3{0, tun.torsoTop, 0}, b = head - Vec3{0, tun.torsoBottom, 0};
     if (b.y < 0.3f) b.y = 0.3f;
@@ -777,8 +921,9 @@ Vec3 Game::curveAssistSpin(int p, const Vec3& from, const Vec3& dir, float speed
     Vec3 flat{target.x - from.x, 0, target.z - from.z};
     if (length2(flat) < 1e-4f) return spin;
     flat = normalize(flat);
-    const float deg = tun.advanced ? tun.curveAssistDegAdvanced : tun.curveAssistDegBasic;
-    const float pct = tun.advanced ? tun.curveAssistPctAdvanced : tun.curveAssistPctBasic;
+    const bool pro = tun.advanced || tun.effortNow() == Tunables::EFFORT_CLASSIC;   // (CLASSIC: the pro numbers, either format)
+    const float deg = pro ? tun.curveAssistDegAdvanced : tun.curveAssistDegBasic;
+    const float pct = pro ? tun.curveAssistPctAdvanced : tun.curveAssistPctBasic;
     const float r = ballRadius(p), step = 1.f / 60.f;
     auto miss = [&](const Vec3& s) {
         Ball f;
@@ -814,6 +959,75 @@ Vec3 Game::curveAssistSpin(int p, const Vec3& from, const Vec3& dir, float speed
     return best;
 }
 
+// THE CLASSIC THROW's curve help (0.3.33), as the reference's rooms play it: the throw flown on a copy of the game
+// (everyone out of the way), its bounces counted, up to 5 s, in two passes; each tries the spin as it is, its axis turned
+// about the throw (30 degrees in the first pass, 15 in the second, the one way only), its rate cut by curveAssistPctBasic
+// and its rate raised as much (past maxSpin: halfway to it instead), and keeps the one passing nearest a rival's body.
+// From the owner's own 49 throws there (2026-12-13 and 12-22, both ends of each known): the axis turned by 0, 15, 30 or
+// 45 degrees in all, the rate cut once or twice in a third of the hard-spun ones, nothing changed after the launch
+Vec3 Game::classicCurveSpin(int p, const Vec3& from, const Vec3& dir, float speed, Vec3 spin) const {
+    const float rate0 = length(spin);
+    if (rate0 < 1e-3f || speed <= tun.classicTossSpeed) return spin;   // (a slow toss: none)
+    float rate = std::min(rate0, tun.maxSpin);
+    Vec3 axis = spin / rate0;
+    Vec3 body[kMaxPlayers * 4];
+    int nt = 0;
+    for (int q = 0; q < np; ++q)
+        if (q != p && rivals(p, q))
+            for (int i = 0; i < 4; ++i) body[nt++] = pl[q].in.head.p - Vec3{0, 0.3f * i, 0};
+    if (nt == 0) return axis * rate;
+    const auto t0 = std::chrono::steady_clock::now();
+    Game g = *this;
+    for (int q = 0; q < np; ++q) {   // (everyone out of the way, as aimOffWallsDir)
+        g.pl[q].in.head.p = {0, -50, 0};
+        g.pl[q].in.headTracked = false;
+        for (HandState& hs : g.pl[q].hands) hs.shieldUp = hs.knuckleUp = false;
+    }
+    g.noBodies = tun.aimSharpNow();   // (SHARP: none left in the middle of the court)
+    g.tun.flightSubstep = tun.aimOffWallsSubstep;
+    const Ball keep = pl[p].ball;
+    const float step = 1.f / 60.f;
+    auto miss = [&](const Vec3& s) {
+        g.pl[p].ball = keep;
+        g.pl[p].ball.pos = from;
+        if (g.noBodies)   // (SHARP: each try at the strikes as they are)
+            for (int q = 0; q < np; ++q) { g.pl[q].strikesAgainst = pl[q].strikesAgainst; g.pl[q].strikesFor = pl[q].strikesFor; }
+        g.now = now;
+        g.events.clear();
+        g.launch(p, -1, dir, speed, s, false);
+        const Ball& f = g.pl[p].ball;
+        float best = 1e9f;
+        for (float t = 0; t < 5.f; t += step) {
+            const Vec3 was = f.pos;
+            g.now += step;
+            g.events.clear();
+            g.stepBall(p, step);
+            const Vec3 seg = f.pos - was;
+            const float l2 = length2(seg);
+            for (int i = 0; i < nt; ++i) {
+                const float u = l2 > 1e-9f ? clampf(dot(body[i] - was, seg) / l2, 0.f, 1.f) : 0.f;
+                best = std::min(best, length(was + seg * u - body[i]));
+            }
+            if (f.state != BallState::Flying || f.fouled || f.homing) break;
+            if ((f.pos.x - body[0].x) * dir.x > 1.f) break;   // (a metre past them: on its way out, done)
+        }
+        return best;
+    };
+    float best = miss(axis * rate);
+    for (int pass = 0; pass < 2; ++pass) {
+        const float more = rate * (1.f + tun.curveAssistPctBasic);
+        const Vec3 turned = Quat::axisAngle(dir, -deg2rad(tun.curveAssistDegBasic * (pass ? 0.5f : 1.f))).rotate(axis);
+        const Vec3 ax[3] = {turned, axis, axis};
+        const float rt[3] = {rate, rate * (1.f - tun.curveAssistPctBasic), more <= tun.maxSpin ? more : (rate + tun.maxSpin) * 0.5f};
+        for (int i = 0; i < 3; ++i) {
+            const float m = miss(ax[i] * rt[i]);
+            if (m < best - 1e-4f) { best = m; axis = ax[i]; rate = rt[i]; }
+        }
+    }
+    curveHelpMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return axis * rate;
+}
+
 // AIM OFF WALLS (0.3.27): the throw flown on a copy of the game (everyone out of the way, as trialFlight), in the
 // game's own flight and bounces, aimOffWallsStep steps for up to aimOffWallsHorizon, through aimOffWallsBounces bounces at
 // most, until it stops flying, fouls or heads home. Tried: today's turn (`straight`) first, the throw as thrown, then
@@ -835,12 +1049,15 @@ Vec3 Game::aimOffWallsDir(int p, const Vec3& from, const Vec3& raw, const Vec3& 
         g.pl[q].in.headTracked = false;
         for (HandState& hs : g.pl[q].hands) hs.shieldUp = hs.knuckleUp = false;
     }
+    g.noBodies = tun.aimSharpNow();   // (SHARP: none left in the middle of the court)
     g.tun.flightSubstep = tun.aimOffWallsSubstep;   // (its tries in longer steps: a few cm off, a third of the time)
     const Ball keep = pl[p].ball;
     const float step = std::max(1.f / 240.f, tun.aimOffWallsStep);
     auto miss = [&](const Vec3& d) {
         g.pl[p].ball = keep;
         g.pl[p].ball.pos = from;
+        if (g.noBodies)   // (SHARP: each try at the strikes as they are)
+            for (int q = 0; q < np; ++q) { g.pl[q].strikesAgainst = pl[q].strikesAgainst; g.pl[q].strikesFor = pl[q].strikesFor; }
         g.now = now;
         g.events.clear();
         g.launch(p, -1, d, speed, spin, false);
@@ -967,6 +1184,7 @@ void Game::planBankAim(Ball& b, const Vec3& from, float radius) const {
 void Game::stepBall(int p, float dt, int ignoredPlayer) {
     PlayerState& s = pl[p];
     Ball& b = s.ball;
+    if (b.state != BallState::Flying) b.juggling = false;   // (JUGGLING: caught, home or gone)
     // stepped growth: ease toward the size for the current strike count
     {
         float tgt = strikeScale(strikesHeld(p));
@@ -993,6 +1211,7 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
         if (b.timer <= 0) {
             b.state = BallState::Idle;
             b.pos = idlePoint(p);
+            b.spin = {};   // (after a strike it had kept the throw's: turning on the pad; the owner, 2026-12-22)
             emit(EventType::Spawn, p, -1, b.pos);
         }
         return;
@@ -1040,8 +1259,7 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
         ++lateWaitHits; lateLastPlayer = v; lateLastKind = 2; lateLastRtt = v >= 0 && v < np ? seenLate[v] : 0.f;
         b.scored = true;
         scorePoint(b.instigator, v, b.pos, p);
-        b.state = BallState::Dead;
-        b.timer = tun.respawnDelay + tun.postSpawnDelay + 0.5f;
+        riseAfterHit(b);
         return;
     }
     if (b.hitWaitAt >= 0.f) {   // CATCHES ONLINE: it reached its owner; held there until their catch could have come
@@ -1052,8 +1270,7 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
         b.hitWaitAt = -1;   // no catch came: the hit, as it would have been
         b.scored = true;
         if (np == 2 && self >= 0 && self < 2) scorePoint(1 - self, self, b.pos, p);
-        b.state = BallState::Dead;
-        b.timer = tun.respawnDelay + tun.postSpawnDelay + 0.5f;
+        riseAfterHit(b);
         return;
     }
     b.timer += dt;
@@ -1072,6 +1289,7 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
     }
     auto goHome = [&]() {   // drawn home, harmless, by the same magnetic pull as a foul
         b.state = BallState::Returning;
+        b.juggling = false;
         b.heldHand = -1;
         b.instigator = p;
         b.spin = {};
@@ -1084,14 +1302,14 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
         emit(EventType::ThrowFail, p, -1, b.pos, length(b.vel));
     };
     // a short throw goes home: not yet past the owner's foul line, and slow, heading back, or taking too long
-    if (b.state == BallState::Flying && b.instigator == p && b.rechargePending) {
+    if (b.state == BallState::Flying && b.instigator == p && b.rechargePending && !tun.classicPlayNow()) {   // (CLASSIC: none)
         // (along the player's facing: two players, +X or -X exactly as it always was)
         const bool behind = dot(b.pos, facing(p)) < -foulLine();
         const float forward = dot(b.vel, facing(p));   // toward the opponent
         if (behind && (b.speedLimit < tun.recallSpeed || forward < 0 || b.timer > tun.recallTime)) { goHome(); return; }
     }
     // a stuck ball goes home: no headway along the court, or slowed to a crawl by its bounces (see Tunables)
-    if (b.state == BallState::Flying) {
+    if (b.state == BallState::Flying && !b.juggling && !tun.classicPlayNow()) {   // (JUGGLING: on its spring home; CLASSIC: its 16 bounces)
         // (headway: along the court; four players, across the room's floor plan)
         const float moved = np == 2 ? std::fabs(b.pos.x - b.progX) : length(Vec3{b.pos.x - b.progX, 0, b.pos.z - b.progZ});
         if (moved >= tun.stuckDistance) { b.progX = b.pos.x; b.progZ = b.pos.z; b.progT = b.timer; }
@@ -1108,6 +1326,24 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
     const int sub = std::max(1, int(std::ceil(length(b.vel) * dt / std::max(0.005f, tun.flightSubstep))));   // (2 cm; AIM OFF WALLS' tries longer)
     const float h = dt / sub;
     for (int i = 0; i < sub; ++i) {
+        if (b.juggling) {   // (KNUCKLE RETURNS: CLASSIC: the reference's damped spring to the spawner, overdamped)
+            const Vec3 d = b.pos - idlePoint(p);
+            const float dist = length(d);
+            if (dist < 0.2f) {   // (home: held there, as a ball always waits)
+                b.state = BallState::Idle;
+                b.juggling = false;
+                b.vel = b.spin = {};
+                return;
+            }
+            Vec3 acc = d * -(tun.juggleSpring + tun.juggleSquare * dist);
+            const Vec3 u = d / dist;
+            const float vr = dot(b.vel, u);
+            acc -= (b.vel - u * vr) * tun.juggleDamp;
+            if (vr < 0.f) acc -= u * (vr * tun.juggleDamp);   // (only as it comes in: no overshoot)
+            b.vel += acc * h;
+            b.speedLimit = std::max(0.01f, length(b.vel));
+            b.spin *= std::max(0.f, 1.f - tun.juggleSpinFade * h);
+        }
         advanceFlight(b, tun, h);   // (BANK ASSIST's turn, then the Magnus curve from spin)
         // (the seeking kept for later, off in every match: homingSeeks. A return turns toward its owner's head,
         // homingTurnRate degrees a second at most, its speed kept, all the while it is returning; not a fouled or short
@@ -1131,7 +1367,13 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
             pl[p].shotClock = tun.shotClockSeconds;                         // throw past the foul line resets it
             if (np == 2 && tun.useShotClock && pl[1 - p].shotClock <= 0) addStrike(1 - p, to);   // automatic strike (no ball's doing)
         }
-        bool handled = b.state == BallState::Returning;   // a returning ball can't be blocked / score
+        bool handled = false;
+        // (KNUCKLE RETURNS: CLASSIC: your own ball, flying or on its way back, off your own guard: JUGGLING; not as it
+        // leaves your hand)
+        if (tun.classicDeflectNow() && !b.homing && !b.fouled && b.timer > tun.classicQuiet)
+            for (int hh = 0; hh < 2 && !handled; ++hh)
+                if (pl[p].hands[hh].knuckleUp && tryBlock(b, p, p, hh, 1, from, to, r)) { to = from + b.vel * h; handled = true; }
+        handled = handled || b.state == BallState::Returning;   // a returning ball can't be blocked / score
         // shields and knuckle guards of the player who did NOT last touch the ball (four players: every rival of the
         // one who did; a teammate's ball passes through you)
         // shields take priority over the knuckle bumpers when both are in the ball's path
@@ -1141,6 +1383,7 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
         const int q = np == 2 ? 1 - by0 : qi;
         if (np == 2 ? qi > 0 : !rivals(by0, q)) continue;
         for (int hh = 0; hh < 2 && !handled; ++hh) {
+            if (!(pass == 0 ? pl[q].hands[hh].shieldUp : pl[q].hands[hh].knuckleUp)) continue;   // (nothing up there to meet it)
             if (tryBlock(b, p, q, hh, pass, from, to, r)) {
                 to = from + b.vel * h;
                 handled = true;
@@ -1167,9 +1410,12 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
             // should count where it was hitting and that is a user experience that holds true")
             // (and 10 cm more: from the far end a ball passing just outside the zone's edge looks as if it touched, the
             // zone a flat disc behind the player; the log showed misses 5-11 cm out, the owner: "yes add it")
-            const float strikeReach = tun.strikeRadius() + (tun.strikeTouchNow() ? ballRadius(p) + tun.strikeGrace : 0.f);
+            auto reachNow = [&] { return tun.strikeRadius() + (tun.strikeTouchNow() ? ballRadius(p) + tun.strikeGraceNow() : 0.f); };
             if (np == 2) {
-                if (crossesPlane(from.x - c.x, to.x - c.x)) {
+                // (STRIKE ZONE: CLASSIC: only from the front, as the original's (the researcher, 2026-12-22, answer 12))
+                if (crossesPlane(from.x - c.x, to.x - c.x) &&
+                    (tun.strikeZoneNow() != 3 || (from.x - c.x) * facing(victim).x > 0)) {
+                    const float strikeReach = reachNow();
                     float t = (c.x - from.x) / (to.x - from.x);
                     Vec3 x = from + (to - from) * t;
                     const float dist = length(Vec3{0, x.y - c.y, x.z - c.z});
@@ -1180,6 +1426,7 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
                 const Vec3 f = facing(victim);
                 const float a0 = dot(from - c, f), a1 = dot(to - c, f);
                 if (crossesPlane(a0, a1)) {
+                    const float strikeReach = reachNow();
                     const Vec3 x = from + (to - from) * (a0 / (a0 - a1));
                     const Vec3 off = x - c;
                     const float dist = length(off - f * dot(off, f));
@@ -1201,8 +1448,7 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
             }
             b.scored = true;
             scorePoint(b.instigator, victim, to, p);
-            b.state = BallState::Dead;
-            b.timer = tun.respawnDelay + tun.postSpawnDelay + 0.5f;
+            riseAfterHit(b);
             return;
         }
         }
@@ -1220,8 +1466,7 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
                 }
                 b.scored = true;
                 if (np == 2) scorePoint(1 - self, self, to, p);   // (four players: nobody's point, the ball is spent)
-                b.state = BallState::Dead;
-                b.timer = tun.respawnDelay + tun.postSpawnDelay + 0.5f;
+                riseAfterHit(b);
                 return;
             }
         }
@@ -1259,9 +1504,9 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
                         b.scored = false;
                         b.fouled = b.homing = false;
                         b.pos = hp + hn * 0.01f;
-                        b.vel = normalize(returnAim(p) - b.pos) * returnSpeedOf(p);   // (STRIKES: RETURNS ONLY, 0.3.32; HOMING: at the head)
+                        b.vel = normalize(returnAim(p, b.pos) - b.pos) * returnSpeedOf(p);   // (STRIKES: RETURNS ONLY, 0.3.32; HOMING: at the head)
                         b.speedLimit = returnSpeedOf(p);
-                        b.spin = tun.returnsHomingNow() ? Vec3{} : b.spin * 0.3f;   // (HOMING: no spin, straight at the head as aimed; the owner 2026-12-19: "the ball doesn't seem to be aiming for me at all". An older game's: its curve, as it plays)
+                        b.spin = tun.returnsHomingNow() || tun.returnsClassicNow() ? Vec3{} : b.spin * 0.3f;   // (CLASSIC too: the reference clears it, 2026-12-21)   // (HOMING: no spin, straight at the head as aimed; the owner 2026-12-19: "the ball doesn't seem to be aiming for me at all". An older game's: its curve, as it plays)
                         b.bounces = 0;
                         b.timer = 0;
                         return;
@@ -1315,13 +1560,13 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
                         emit(EventType::Returned, p, -1, hp, 0.f);
                         // initial trajectory toward where the owner is now; it does not keep seeking afterwards (RETURNS: HOMING,
                         // 0.3.32: toward their head, the owner 2026-12-19: then straight as ever)
-                        Vec3 aim = returnAim(p);   // (HOMING: the head, then straight; STRAIGHT: the chest)
+                        Vec3 aim = returnAim(p, hp);   // (HOMING: the head, then straight; CLASSIC: the reference's spot; an older game's STRAIGHT: the chest)
                         b.state = BallState::Returning;
                         b.instigator = p;
                         b.rechargePending = false;
                         b.vel = normalize(aim - hp) * returnSpeedOf(p);   // (STRIKES: RETURNS ONLY, 0.3.32)
                         b.speedLimit = returnSpeedOf(p);
-                        b.spin = tun.returnsHomingNow() ? Vec3{} : b.spin * 0.3f;   // (HOMING: no spin, straight at the head as aimed; the owner 2026-12-19: "the ball doesn't seem to be aiming for me at all". An older game's: its curve, as it plays)
+                        b.spin = tun.returnsHomingNow() || tun.returnsClassicNow() ? Vec3{} : b.spin * 0.3f;   // (CLASSIC too: the reference clears it, 2026-12-21)   // (HOMING: no spin, straight at the head as aimed; the owner 2026-12-19: "the ball doesn't seem to be aiming for me at all". An older game's: its curve, as it plays)
                         b.bounces = 0;
                         b.timer = 0;
                         b.pos = hp + hn * 0.01f;
@@ -1345,6 +1590,9 @@ void Game::stepBall(int p, float dt, int ignoredPlayer) {
                     if (w > 1e-4f) {
                         const Vec3 axis = b.spin / w;
                         v += cross(axis, hn) * (tun.classicSpinBounce * w * (1.f - std::fabs(dot(axis, hn))));
+                        // (the CLASSIC level, 0.3.33: the push changes the speed as well, topspin faster, backspin slower:
+                        //  the reference's bounces in the owner's recording of 2026-12-22, 5.96 m/s in, 8.01 out)
+                        if (tun.classicPlayNow()) b.speedLimit = std::max(tun.minSpeed, length(v));
                     }
                     b.vel = normalize(v) * b.speedLimit;
                 } else
@@ -1686,41 +1934,55 @@ void Game::stepPlayer(int p, float dt) {
     }
     for (int h = 0; h < 2; ++h) {
         HandState& hs = s.hands[h];
-        const HandInput& hi = s.in.hand[h];
+        HandInput hi = s.in.hand[h];   // (THE CLASSIC THROW: its trigger read the original's way, Tunables::classicTrigger)
+        if (tun.classicThrowNow() && !hi.bare) hi.trigger = tun.classicTrigger(hi.trigger);
         recordHand(p, h);
 
         bool pressed = hi.trigger > 0.55f && hs.prevTrigger <= 0.55f;
         bool released = hi.trigger < 0.35f;
         bool holding = (b.state == BallState::Held && b.heldHand == h);
-        if (!s.isBot && hi.tracked) {
-            if (holding && released) {
+        const bool clsThrow = tun.classicThrowNow() && !hi.bare;
+        if (!holding) hs.releaseT = -1;
+        const float handT = hs.histN ? hs.histT[(hs.histHead + 63) & 63] : now;
+        // (THE CLASSIC THROW: let go... and only a hand that is seen lets go: a controller that is away for a moment reads as
+        // trigger 0, and the ball flew off when it was back, its trigger still pulled; the 0.3.33 review, 2026-12-26. As
+        // a guest's own look-ahead, below)
+        if (!hi.tracked) hs.releaseT = -1;
+        else if (clsThrow && holding && released && hs.releaseT < 0) hs.releaseT = handT;
+        const bool waitClassic = clsThrow && holding && hs.releaseT >= 0 && handT - hs.releaseT < tun.classicSpinHalf;
+        if (!s.isBot && hi.tracked && !waitClassic) {   // (... and launched classicSpinHalf on, the ball in hand till then)
+            if (holding && (released || (clsThrow && hs.releaseT >= 0))) {
                 Vec3 v = handVelocity(p, h, now);
                 float sp = length(v);
+                if (clsThrow && sp < 1e-3f) v = facing(p) * 1e-3f;   // (THE CLASSIC THROW: every release launches)
                 // throws count in a match, and as warm-up while waiting for an opponent (scoring needs a match)
                 const bool canThrow = match == MatchState::InProgress || match == MatchState::WaitingForPlayers;
-                if (sp < tun.throwMinHandSpeed || !canThrow) {
+                if ((sp < tun.throwMinHandSpeed && !clsThrow) || !canThrow) {
                     // dropped: the spawner's damped spring pulls the ball back to its idle point
                     b.state = BallState::Idle;
                     b.heldHand = -1;
                     b.vel = v;
                     emit(EventType::ThrowFail, p, h, b.pos, sp);
                 } else {
-                    launch(p, h, normalize(v), throwSpeedFromHandSpeed(sp, p), peakAngVel(p, h, now));
+                    launch(p, h, normalize(v), throwSpeedFromHandSpeed(sp, p), clsThrow ? classicSpin(p, h, hs.releaseT) : peakAngVel(p, h, now));
+                    hs.releaseT = -1;
                 }
             } else if (grabbable(b) && pickupInReach(p, h, b.pos, pressed, hi.trigger)) {
                 // off the spawner: a trigger press at the ball, or a swing through it with the trigger already held
                 // (THE PICKUP, 0.3.29: either only near the palm)
                 b.state = BallState::Held; b.heldHand = h; b.vel = {};
+                hs.heldT = handT;
                 emit(EventType::Grab, p, h, b.pos);
             } else if (hi.trigger > 0.5f && (b.state == BallState::Flying || b.state == BallState::Returning) &&
                        (!s.onHands || now >= b.catchFrom) &&   // (HANDS: not straight back)
                        // (your own ball, whoever touched it last: owner, 2026-11-11, a player found a ball in their
                        // colour that the other player had blocked floating beside them, and it couldn't be caught)
                        (inReach(p, h, b.pos, catchReach(p)) || sawBallNear(p, catcherPoint(p, h), catchReach(p)) ||
-                        (tun.fistReachNow() && sawBallNear(p, fistPoint(p, h), catchReach(p))))) {
+                        (tun.fistReachNow() && !tun.classicPlayNow() && sawBallNear(p, fistPoint(p, h), catchReach(p))))) {
                 // catch your own ball ("You can't catch your opponent's ball!")
                 b.state = BallState::Held; b.heldHand = h; b.vel = {}; b.spin = {};
                 b.hitWaitAt = -1;   // (CATCHES ONLINE: a catch that came while the hit waited wins)
+                hs.heldT = handT;
                 emit(EventType::Caught, p, h, b.pos);
             }
         }
@@ -1800,6 +2062,20 @@ static void approach(Vec3& x, Vec3& v, const Vec3& target, float vmax, float ama
     x += v * dt;
     if (d < 0.003f && length(v) < 0.5f) { x = target; v = {}; }   // there: settled (not trembling about it)
 }
+// a bot's hands (the owner, 2026-12-26: "add the calmer hands to our practice bot"): as approach, but the last stretch
+// eased in (within amax / k^2 the speed falls with the distance, k a second), so a hand kept on a spot that itself moves
+// a little no longer overshoots it and turns back at full acceleration, frame after frame: that read as trembling
+static void approachCalm(Vec3& x, Vec3& v, const Vec3& target, float vmax, float amax, float dt, float k) {
+    const Vec3 e = target - x;
+    const float d = length(e), c = amax / k;
+    const Vec3 want = d > 1e-5f ? e / d * std::min(vmax, std::sqrt(c * c + 2.f * amax * d) - c) : Vec3{};
+    Vec3 dv = want - v;
+    const float l = length(dv), m = amax * dt;
+    if (l > m) dv *= m / l;
+    v += dv;
+    x += v * dt;
+}
+constexpr float kBotHandCalm = 36.f;
 static float moveTime(float d, float vmax, float amax) {   // from standing still to standing still, d metres away
     return d < vmax * vmax / amax ? 2.f * std::sqrt(d / amax) : d / vmax + vmax / amax;
 }
@@ -1862,16 +2138,56 @@ Vec3 Game::botInReach(int p, int h, const Pose& grip) const {
     return l > tun.botArm ? grip.p + d * (tun.botArm / l - 1.f) : grip.p;   // (the hand moves in with its wrist)
 }
 
-void Game::lookAhead(int L, float lead, float dt) {
+// What flying a ball on goes by and the snapshots don't say (2026-12-26, tools/run_lag_test.py's jumps): how long it has
+// flown, its headway, and whether its owner's throw has crossed their foul line. The copy's own were kept from frame to
+// frame, so its clock ran on by the whole lead each frame, some ten times too fast: a slow ball was soon taken for a stuck
+// one and drawn going home, and a throw into its owner's own foul zone drawn bouncing on to the wall (up to 1.5 m off)
+void Game::knowFlights(float lead) {
+    const float at = ahead.snapNow >= 0.f ? ahead.snapNow : now - lead;
+    for (int p = 0; p < np; ++p) {
+        Ball& b = pl[p].ball;
+        Ahead::Flight& f = ahead.flight[p];
+        const bool flies = b.state == BallState::Flying, back = b.state == BallState::Returning;
+        if (!flies && !back) { f.kind = 0; f.pending = false; continue; }
+        bool thrown = f.kind == 0;
+        for (const GameEvent& e : events) thrown |= e.type == EventType::Throw && e.player == p;   // (caught and thrown between two)
+        const int kind = 1 | (back ? 2 : 0) | (b.homing ? 4 : 0) | (b.fouled ? 8 : 0) | (b.juggling ? 16 : 0) | (b.instigator + 1) << 5;
+        if (thrown || kind != f.kind) {   // (each of these starts its clock again on the host: a throw, a block, the way back)
+            f.pending = thrown && flies && b.instigator == p;
+            f.kind = kind;
+            f.since = at;
+            f.progX = b.pos.x; f.progZ = b.pos.z; f.progT = 0;
+        }
+        b.timer = std::max(0.f, at - f.since);
+        if (dot(b.pos, facing(p)) > -foulLine()) f.pending = false;
+        const float moved = np == 2 ? std::fabs(b.pos.x - f.progX) : length(Vec3{b.pos.x - f.progX, 0, b.pos.z - f.progZ});
+        if (moved >= tun.stuckDistance) { f.progX = b.pos.x; f.progZ = b.pos.z; f.progT = b.timer; }
+        b.rechargePending = f.pending;
+        b.progX = f.progX; b.progZ = f.progZ; b.progT = f.progT;
+    }
+}
+
+void Game::guestFrame(int L, float dt) {
+    if (dt <= 0) return;
+    now += std::min(dt, 0.05f);
+    if (L < 0 || L >= np) return;
+    PlayerState& me = pl[L];
+    for (int h = 0; h < 2; ++h) recordHand(L, h);
+    Ball& mb = me.ball;
+    if (mb.state == BallState::Held && mb.heldHand >= 0 && mb.heldHand < 2)
+        mb.pos = me.in.hand[mb.heldHand].grip.transform(holdLocal(mb.heldHand));
+}
+bool Game::lookAhead(int L, float lead, float dt) {
     // (two players; four in FOUR CORNERS from hosts that send what it takes, 0.3.24: their clock with the balls' spin
     // and bounces, ahead.snapNow; FIREBALL BLITZ's fireballs from hosts that send their spin and bounces and the clock,
     // ahead.fireKnown, 0.3.24. An older host's four-player room or FIREBALL BLITZ: the snapshots as they come)
     const bool oct = octagon();
-    if (L < 0 || L >= np || dt <= 0) return;
-    if (oct ? !ahead.fireKnown : (np != 2 && !(np == 4 && ahead.snapNow >= 0.f))) return;
+    if (L < 0 || L >= np || dt <= 0) return false;
+    if (oct ? !ahead.fireKnown : (np != 2 && !(np == 4 && ahead.snapNow >= 0.f))) return false;
     dt = std::min(dt, 0.05f);
     lead = clampf(lead, 0.f, 0.4f);
     now += dt;   // (a client's game isn't stepped: its clock runs here, for the hands' history)
+    knowFlights(lead);
     PlayerState& me = pl[L];
     for (int h = 0; h < 2; ++h) recordHand(L, h);
     auto flying = [](const Ball& b) { return b.state == BallState::Flying || b.state == BallState::Returning; };
@@ -1884,8 +2200,9 @@ void Game::lookAhead(int L, float lead, float dt) {
     } else if (!ahead.mine && canThrow && mb.state != BallState::Held && lead > 0.02f) {
         const Vec3 drawn = ahead.valid[L] ? ahead.shown[L] : mb.pos;
         for (int h = 0; h < 2 && !ahead.held; ++h) {
-            const HandInput& hi = me.in.hand[h];
+            HandInput hi = me.in.hand[h];
             if (!hi.tracked) continue;
+            if (tun.classicThrowNow() && !hi.bare) hi.trigger = tun.classicTrigger(hi.trigger);   // (THE CLASSIC THROW)
             const bool pressed = hi.trigger > 0.55f && ahead.prevTrig[h] <= 0.55f;
             const float reach = catchReach(L);
             const bool grab = grabbable(mb) && pickupInReach(L, h, mb.pos, pressed, hi.trigger);   // (THE PICKUP, 0.3.29)
@@ -1894,8 +2211,14 @@ void Game::lookAhead(int L, float lead, float dt) {
             if (grab || caught) { ahead.held = true; ahead.heldHand = h; ahead.heldAt = now; }
         }
     }
-    for (int h = 0; h < 2; ++h) ahead.prevTrig[h] = me.in.hand[h].trigger;
+    for (int h = 0; h < 2; ++h)
+        ahead.prevTrig[h] = tun.classicThrowNow() && !me.in.hand[h].bare ? tun.classicTrigger(me.in.hand[h].trigger) : me.in.hand[h].trigger;
     if (ahead.held) { mb.state = BallState::Held; mb.heldHand = ahead.heldHand; mb.vel = mb.spin = {}; ahead.valid[L] = false; }
+    // (THE CLASSIC THROW: when it came to my hand, as the host's step has it: a slap shot's speed counts from there)
+    const int holds = mb.state == BallState::Held && !ahead.mine && mb.heldHand >= 0 && mb.heldHand < 2 ? mb.heldHand : -1;
+    if (holds >= 0 && holds != ahead.holds && me.hands[holds].histN)
+        me.hands[holds].heldT = me.hands[holds].histT[(me.hands[holds].histHead + 63) & 63];
+    ahead.holds = holds;
     // a ball in my hand is drawn in my hand as it is now (the snapshot has my hand as the host last heard of it), and
     // its shield is up at once
     if (mb.state == BallState::Held && mb.heldHand >= 0 && mb.heldHand < 2) mb.pos = me.in.hand[mb.heldHand].grip.transform(holdLocal(mb.heldHand));
@@ -1930,10 +2253,20 @@ void Game::lookAhead(int L, float lead, float dt) {
         }
     } else if (mb.state == BallState::Held && mb.heldHand >= 0 && mb.heldHand < 2 && canThrow && lead > 0.02f) {
         const int h = mb.heldHand;
-        const HandInput& hi = me.in.hand[h];
-        const Vec3 v = handVelocity(L, h, now);
-        const float sp = length(v);
-        if (hi.tracked && hi.trigger < 0.35f && sp >= tun.throwMinHandSpeed) {
+        HandInput hi = me.in.hand[h];
+        if (tun.classicThrowNow() && !hi.bare) hi.trigger = tun.classicTrigger(hi.trigger);   // (THE CLASSIC THROW)
+        Vec3 v = handVelocity(L, h, now);
+        float sp = length(v);
+        // (THE CLASSIC THROW: as the host's step: launched classicSpinHalf after the trigger let go, whatever the speed)
+        const bool clsThrow = tun.classicThrowNow() && !hi.bare;
+        const HandState& hsw = me.hands[h];
+        const float handT = hsw.histN ? hsw.histT[(hsw.histHead + 63) & 63] : now;
+        if (!clsThrow || !hi.tracked) ahead.relT[h] = -1;
+        else if (ahead.relT[h] < 0 && hi.trigger < 0.35f) ahead.relT[h] = handT;
+        if (clsThrow && sp < 1e-3f) { v = facing(L) * 1e-3f; sp = 1e-3f; }
+        const bool goes = clsThrow ? ahead.relT[h] >= 0 && handT - ahead.relT[h] >= tun.classicSpinHalf
+                                   : hi.trigger < 0.35f && sp >= tun.throwMinHandSpeed;
+        if (hi.tracked && goes) {
             const Ball keep = mb;
             const size_t ne = events.size();
             // (from where the host launches it: the ball in the fist, where the last step left it, not the
@@ -1943,7 +2276,8 @@ void Game::lookAhead(int L, float lead, float dt) {
             mb.pos = was.transform(holdLocal(h));
             Ball fireKeep[kMaxFire];
             for (int k = 0; k < kMaxFire; ++k) fireKeep[k] = fire[L][k];
-            launch(L, h, normalize(v), throwSpeedFromHandSpeed(sp, L), peakAngVel(L, h, now));
+            launch(L, h, normalize(v), throwSpeedFromHandSpeed(sp, L), clsThrow ? classicSpin(L, h, ahead.relT[h]) : peakAngVel(L, h, now));
+            ahead.relT[h] = -1;
             events.resize(ne);   // (the host's Throw comes with a snapshot: its sound plays once)
             ahead.mineBall = mb;   // (as launched: each frame flies it on from here)
             if (oct) {   // (FIREBALL BLITZ: the launch made it a fireball, in the first free slot, as the host's will)
@@ -2066,7 +2400,7 @@ void Game::lookAhead(int L, float lead, float dt) {
                                    ahead.fireValid[p][k], p == L);
             }
         if (ahead.mine) { mb.state = BallState::Dead; mb.heldHand = -1; }   // (out of my hand: the host's tee ball comes)
-        return;
+        return true;
     }
     // my block, once seen, is kept until the snapshots show the host's (owner's test, 2026-11-05: flown again from each
     // snapshot against my hand as it is now, gone on past the block, the ball flipped between two paths every other
@@ -2118,6 +2452,7 @@ void Game::lookAhead(int L, float lead, float dt) {
         }
         pl[p].ball = glide(b, ahead.shown[p], ahead.target[p], ahead.tvel[p], ahead.err[p], ahead.valid[p], p == L);
     }
+    return true;
 }
 
 
@@ -2125,10 +2460,13 @@ void Game::lookAhead(int L, float lead, float dt) {
 // deflected off it, the events emitted. (The step's own check and BLOCKS ONLINE's late one)
 bool Game::tryBlock(Ball& b, int ball, int q, int hh, int pass, const Vec3& from, const Vec3& to, float r) {
     Vec3 n;
+    const bool cls = tun.classicDeflectNow();   // (KNUCKLE RETURNS: CLASSIC, 0.3.33)
+    if (cls && now < b.quietUntil) return false;   // (just blocked: one swing, one hit)
     if (pass == 0 && hitsShield(q, hh, from, to, r, n)) {
         Vec3 vs = recentHandVel(q, hh, shieldLocal(hh).p, now);
         const float into = std::fabs(dot(b.vel - vs, n));   // (the ball's speed into the shield: the event's value, BUZZ: CLASSIC's)
-        deflectMoving(b, n, vs, q, tun.advanced ? tun.shieldAimAssistAdvancedDeg : tun.shieldAimAssistBasicDeg, from);
+        if (cls) classicDeflect(b, ball, q, false, n, vs, from);
+        else deflectMoving(b, n, vs, q, tun.advanced ? tun.shieldAimAssistAdvancedDeg : tun.shieldAimAssistBasicDeg, from);
         if (tun.maidenNow()) {   // SHIELDS: ALWAYS ON (MAIDEN): a block, and the shield stays
             emit(EventType::ShieldBlock, q, hh, from, into, ball);
             return true;
@@ -2154,6 +2492,11 @@ bool Game::tryBlock(Ball& b, int ball, int q, int hh, int pass, const Vec3& from
             lo += Vec3{clampf(at.x, -hf.x, hf.x), clampf(at.y, -hf.y, hf.y), clampf(at.z, -hf.z, hf.z)};
         }
         Vec3 vs = recentHandVel(q, hh, lo, now);
+        if (cls) {   // (off the plane the player faces, as the reference's)
+            classicDeflect(b, ball, q, true, facing(q), vs, from);
+            emit(EventType::KnuckleBlock, q, hh, from, length(b.vel), ball);
+            return true;
+        }
         // bounce off the guard's front face (fist forward), not whichever box face was entered first
         Vec3 face = guard.q.rotate({0, 0, -1});
         if (dot(face, b.vel - vs) > 0) face = -face;
@@ -2588,7 +2931,7 @@ void Game::botPlan(int p, int k, const BotSkill& sk) {
     // 15 cm or more between two.)
     std::vector<int> near;
     const Vec3 mid = tun.start[p] + Vec3{0, 1.2f, 0};
-    const float reach = length(tun.botBodyRange) + 0.5f * tun.torsoBottom + tun.torsoRadius + br + 0.1f;
+    const float reach = length(tun.botBodyRange) + 0.5f * tun.torsoBottomNow() + tun.torsoRadiusNow() + br + 0.1f;
     for (size_t i = 1; i < r.path.size(); ++i) {
         if (r.path[i].t < now) continue;
         if (segSegDist(r.path[i - 1].pos, r.path[i].pos, mid, mid) < reach) near.push_back((int)i);
@@ -2630,16 +2973,16 @@ void Game::botPlan(int p, int k, const BotSkill& sk) {
     const Vec3 stand = tun.start[p] + Vec3{0, 1.62f, 0};
     auto gap = [&](const Vec3& o) {
         const Vec3 hd = stand + o, a = hd - Vec3{0, tun.torsoTop, 0};
-        Vec3 b2 = hd - Vec3{0, tun.torsoBottom, 0};
+        Vec3 b2 = hd - Vec3{0, tun.torsoBottomNow(), 0};
         if (b2.y < 0.3f) b2.y = 0.3f;
         float g = 9.f;
         for (int i : near) {
             const Vec3 &x0 = r.path[i - 1].pos, &x1 = r.path[i].pos;
-            g = std::min(g, std::min(segSegDist(x0, x1, hd, hd) - tun.headRadius, segSegDist(x0, x1, a, b2) - tun.torsoRadius) - br);
+            g = std::min(g, std::min(segSegDist(x0, x1, hd, hd) - tun.headRadius, segSegDist(x0, x1, a, b2) - tun.torsoRadiusNow()) - br);
         }
         for (int i : nearOwn) {
             const Vec3 &x0 = ro.path[i - 1].pos, &x1 = ro.path[i].pos;
-            g = std::min(g, std::min(segSegDist(x0, x1, hd, hd) - tun.headRadius, segSegDist(x0, x1, a, b2) - tun.torsoRadius) - bro);
+            g = std::min(g, std::min(segSegDist(x0, x1, hd, hd) - tun.headRadius, segSegDist(x0, x1, a, b2) - tun.torsoRadiusNow()) - bro);
         }
         return g;
     };
@@ -2904,7 +3247,7 @@ Vec3 Game::botHuntAim(int p, int style, int j, Vec3& spin, float aimError) {
         // Advanced as before (276 -> 274). Margins of 6 and 14 cm: as many in Basic, fewer in Advanced, more throws missing)
         float out = 0.6f * tun.strikeRadius();
         if (tun.strikeTouchNow()) {
-            const float r = tun.strikeRadius() + ballRadius(p) + tun.strikeGrace - (0.22f + 0.5f * aimError);
+            const float r = tun.strikeRadius() + ballRadius(p) + tun.strikeGraceNow() - (0.22f + 0.5f * aimError);
             out = std::max(out, std::sqrt(std::max(0.f, r * r - dy * dy)));
         }
         at = strikeZoneCenter(opp) + across * (side * out) + Vec3{0, dy, 0};
@@ -3677,7 +4020,7 @@ void Game::stepBot(int p, float dt) {
         }
         if (s.coach.on && !handBusy(s.coach.hand)) h = s.coach.hand;
         if (h >= 0) {
-            want[h] = {restQ, b.pos - restQ.rotate(tun.launcherOffset)};
+            want[h] = {restQ, b.pos - restQ.rotate(launcherLocal(h))};
             if (length(launcherPoint(p, h) - b.pos) < 0.25f) {
                 b.state = BallState::Held; b.heldHand = h; b.vel = {};
                 emit(EventType::Grab, p, h, b.pos);
@@ -3716,7 +4059,9 @@ void Game::stepBot(int p, float dt) {
             const Ball& ob = pl[opp].ball;
             const bool patient = sk.guardsStrikes && tun.shields && !tun.knuckleGuards() && shieldCharged(b) &&
                                  (ob.state == BallState::Held || ob.state == BallState::Idle) && s.shotClock > 3.f &&
-                                 s.botTimer > -4.f;
+                                 s.botTimer > -4.f && (np == 2 && tun.useShotClock || s.botStall < 7.f);
+            // (no shot clock running: 7 s of them holding theirs at most. Its taunts put its timer back each time, and it
+            // waited for ever; no option of ours turns the clock off, the ReGenerator's bot plays without, 2026-12-23)
             // BOT STYLES, ADVANCED's duellist (the hunting levels): you without a shield (your ball away from you, or
             // uncharged): it throws now, at you (its shot tried out afresh for that)
             const bool exposed = duelist() && sk.hunts && tun.shields &&
@@ -3911,8 +4256,8 @@ void Game::stepBot(int p, float dt) {
     for (int h = 0; h < 2; ++h)   // the hands it holds still go with the body (in step with it, as its tryouts have them)
         if (carried[h].y < 1e8f) want[h].p = s.in.head.p + carried[h];
     for (int h = 0; h < 2; ++h) {
-        approach(s.botHand[h], s.botHandVel[h], botInReach(p, h, want[h]), speed[h],
-                 tun.botHandAccel * (speed[h] > sk.handSpeed ? 2.f : 1.f), dt);
+        approachCalm(s.botHand[h], s.botHandVel[h], botInReach(p, h, want[h]), speed[h],
+                     tun.botHandAccel * (speed[h] > sk.handSpeed ? 2.f : 1.f), dt, kBotHandCalm);
         s.botPhysQ[h] = nlerp(s.botPhysQ[h], want[h].q, std::min(1.f, dt * 18.f));
         s.botHandQ[h] = nlerp(s.botHandQ[h], turned[h] ? turnQ[h] : want[h].q, std::min(1.f, dt * 18.f));
         s.botHand[h] = botInReach(p, h, {s.botPhysQ[h], s.botHand[h]});   // (an arm comes along with the body)
@@ -4461,6 +4806,9 @@ void StatCounter::add(const GameEvent& e) {
         break;
     }
     case EventType::ShieldBlock: case EventType::KnuckleBlock:   // player = the blocker: the ball is now their return
+        // (KNUCKLE RETURNS: CLASSIC, 0.3.33: a ball they sent themselves, off their own guard: juggling, nobody's attack
+        // faced or blocked, and the throw stays the throw it was)
+        if (known && shot_[k].by == p) break;
         bump(s[p].blocks);
         bump(s[p].faced);
         attack(attacker());

@@ -81,7 +81,8 @@ void prune(const std::string& dir, int keep);
 // (bare: BARE HANDS, 0.3.29, a hand playing without its controller: the replay draws none in it. Saved in the hands
 // byte's bits 2-3, which older builds skip)
 struct KeptPlayer { Pose head; Pose grip[2]; float trigger[2] = {0, 0}, squeeze[2] = {0, 0}; bool tracked[2] = {false, false};
-                    bool bare[2] = {false, false}; uint8_t prop = 0, rope = 0; };
+                    bool bare[2] = {false, false}; uint8_t prop = 0, rope = 0;
+                    uint8_t ctl = 0; };   // (ctl: the kind of controller, ctl_kinds.h, in the hands byte's bits 4-7)
 struct KeptFrame {
     float t = 0;                                  // seconds from the match's start
     MatchState match = MatchState::InProgress;

@@ -75,6 +75,8 @@
     X(glUniformMatrix4fv, PFNGLUNIFORMMATRIX4FVPROC) \
     X(glUseProgram, PFNGLUSEPROGRAMPROC) \
     X(glVertexAttribPointer, PFNGLVERTEXATTRIBPOINTERPROC) \
+    X(glVertexAttribDivisor, PFNGLVERTEXATTRIBDIVISORPROC) \
+    X(glDrawElementsInstanced, PFNGLDRAWELEMENTSINSTANCEDPROC) \
     X(glViewport, PFNGLVIEWPORTPROC) \
     X(glGetError, PFNGLGETERRORPROC) \
     X(glGetIntegerv, PFNGLGETINTEGERVPROC) \

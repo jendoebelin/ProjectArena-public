@@ -29,7 +29,9 @@ Play together
 Controls
   Trigger        hold near your ball to grab it; swing and let go to throw
   Charged ball   holding one raises your shield; your fists punch balls away
-  Menu           Index: left B.  Vive / WMR: left menu button.  Quest (Link): left menu button.
+  Menu           Quest and Rift (Touch): hold Y, on the left controller.  Index: left B.  Vive / WMR: left menu button.
+                 PS VR2: hold Triangle.  Steam Frame: hold the left D-pad.  Bare hands: left palm to you, thumb on the
+                 middle fingertip, hold.
   Re-centre      Index: right B.  Vive / WMR: right menu button.  Quest: B.  Or click a thumbstick.
   Left grip      push to talk
 
@@ -46,6 +48,7 @@ Watching without a headset (spectator / streaming)
 --------------------------------------------------
   Run ProjectArena.exe with no headset connected (or with --spectate) and it opens a spectator window instead: it
   connects to the community server, finds a live match by itself and shows it with player names and the score.
+  If you wanted to play and see NO HEADSET FOUND: close it, connect the headset, start SteamVR or Link, open it again.
   A "Spectator Controls" window opens beside it with a button for everything below (F1 shows / hides it). The
   picture itself stays clean for streaming; F2 puts a help bar in the picture if you want one.
     1-5        cameras: side, high side, blue end, orange end, top          A   auto camera (cycles them)

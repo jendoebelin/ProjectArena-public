@@ -13,6 +13,9 @@
 #include "sound_levels.h"
 #include "sound_shape.h"
 #include "ima_adpcm.h"
+#ifdef PA_MUSIC_OPUS
+#include "arena_opus.h"
+#endif
 
 #ifdef __ANDROID__
 #include <aaudio/AAudio.h>
@@ -26,6 +29,7 @@ public:
     void resume();
     // duck: a crowd sound (the ambience, The Crowd's, the round and match ends), turned down while someone talks;
     // shape: THE BALL'S WEIGHT, HEARD (sound_shape.h: lower, softer, into the arena echo; {}: as recorded)
+    uint32_t asked = 0;   // (--releasecheck: how many sounds have been asked for, heard or not)
     void play(const std::string& clip, float gain = 1.f, float pan = 0.f, bool loop = false, bool duck = false,
               const SoundShape& shape = {});
     bool cue(const std::string& key, float gain = 1.f, float pan = 0.f, const SoundShape& shape = {});   // an events.txt sound by its name (false: none)
@@ -92,6 +96,12 @@ public:
 
 private:
     std::vector<uint8_t> musicFile_;          // the WAV, as read (musicWav_ points into it)
+#ifdef PA_MUSIC_OPUS
+    arena_music::OpusPlayer musicOpus_;       // (the same, as Opus: whichever of the two was read)
+    bool musicFrame(float& l, float& r) { return musicOpus_.ready() ? musicOpus_.frame(l, r) : musicPlay_.frame(l, r); }
+#else
+    bool musicFrame(float& l, float& r) { return musicPlay_.frame(l, r); }
+#endif
     ima::Wav musicWav_;
     std::atomic<bool> musicReady_{false};
     std::atomic<float> musicWant_{0.f};

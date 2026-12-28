@@ -11,9 +11,19 @@ python -I "%ROOT%\tools\analyze_play.py" --check "%TEMP%\projectarena_sample_mat
 rem AUTO ROTATION's list (the PC spectator)
 cl /nologo /std:c++17 /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fe"%ROOT%\build\tests\test_autorot.exe" /Fo"%ROOT%\build\tests\\" "%ROOT%\app\tests\test_autorot.cpp" || exit /b 1
 "%ROOT%\build\tests\test_autorot.exe" || exit /b 1
+rem BARE HANDS on a PC (pc\pc_hands.h)
+cl /nologo /std:c++17 /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fe"%ROOT%\build\tests\test_pchands.exe" /Fo"%ROOT%\build\tests\\" "%ROOT%\app\tests\test_pchands.cpp" || exit /b 1
+"%ROOT%\build\tests\test_pchands.exe" || exit /b 1
 rem the packed assets (0.3.28): the game's readers against the packing tools' own files and their Python copies
 python -I "%ROOT%\tools\make_pack_fixtures.py" "%ROOT%\build\tests\packed" || exit /b 1
 cl /nologo /std:c++17 /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fe"%ROOT%\build\tests\test_packed.exe" /Fo"%ROOT%\build\tests\\" "%ROOT%\app\tests\test_packed.cpp" || exit /b 1
 "%ROOT%\build\tests\test_packed.exe" "%ROOT%\build\tests\packed" || exit /b 1
+rem the menu music as Opus (0.3.33), where its decoder has been built (tools\build_music_opus.py)
+set "OPUSLIB=%ROOT%\third_party\arena_opus\pc"
+if not exist "%OPUSLIB%\lib\opus.lib" echo test_music: skipped, no decoder built & goto :music_done
+if not exist "%ROOT%\app\assets_music\assets\music\sc_LobbyBackground.opus" echo test_music: skipped, no track here & goto :music_done
+cl /nologo /std:c++17 /O2 /EHsc /W3 /MT /D_CRT_SECURE_NO_WARNINGS /I"%OPUSLIB%\include\opus" /Fe"%ROOT%\build\tests\test_music.exe" /Fo"%ROOT%\build\tests\\" "%ROOT%\app\tests\test_music.cpp" /link "%OPUSLIB%\lib\opus.lib" || exit /b 1
+"%ROOT%\build\tests\test_music.exe" "%ROOT%\app\assets_music\assets\music\sc_LobbyBackground.opus" || exit /b 1
+:music_done
 rem the floor's baked reflection (0.3.29, astrobleem): its shader's numbers still the court's, its cube whole
 python -I "%ROOT%\tools\check_arena_reflection.py" || exit /b 1

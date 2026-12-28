@@ -119,7 +119,12 @@ TEXTURES = [
     ('T11', 'open_font', 'Stroke font', 'Every letter on the scoreboard, the menus and the hub.'),
     ('T13', 'open_court_lm', 'Court lightmap', 'Baked light on the court and floor (from the neon, galleries and rig).'),
     ('T14', 'open_env_lm', 'Stadium lightmap', 'Baked light on the stands, dais and rig.'),
-    ('T15', 'open_fabric', 'Fabric knit', 'The knit every garment shows up close (repeated across the cloth).'),
+    ('T15', 'open_fabric', 'Fabric knit', 'The knit of the tank top, the tee and the ribs (repeated across the cloth).'),
+    ('T16', 'open_fabric_stretch', 'Fabric stretch', 'The suits, the bike shorts and the tennis skirt (astrobleem).'),
+    ('T17', 'open_fabric_plain', 'Fabric plain weave', 'The pilot suit, the vests, the wrap and the dress (astrobleem).'),
+    ('T18', 'open_fabric_fleece', 'Fabric fleece', 'The hoodie and the pilot collar.'),
+    ('T19', 'open_fabric_twill', 'Fabric twill', 'The street jacket, the tuxedo and the jungle field shirt.'),
+    ('T20', 'open_fabric_mesh', 'Fabric mesh', 'The arena jersey and the athletic shorts.'),
 ]
 CODE_FX = [
     ('C01', 'Hit plasma burst', 'Flash, shock ring, swirling plasma puffs, curling wisps and lingering sparks in the '

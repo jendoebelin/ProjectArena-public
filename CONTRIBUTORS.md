@@ -26,9 +26,23 @@ each is credited here, and as the author of a credit commit, so GitHub lists the
   shoulder straps and gilt clasps over the HOPLITE suits, their steel, leather and gilt colours, the upper arm's skin
   kept under the sleeve, and the PTERUGES lit across each strip and kept in step far away; built into
   tools/import_hoplite.py and tools/hoplite_plates.cpp.
+- **Everyone's own controller** (0.3.33, sent through the studio's shared folder): the package of controllers' models (the
+  WebXR Input Profiles', MIT) and the way each headset's is told apart; made lighter and fitted to the game's hand by
+  the studio, so each player's gauntlets hold the controller they really use.
 - **Three outfits redone** (0.3.32, sent through the studio's shared folder): the STREET JACKET (a clean collar and a
   zip to the top), the ARENA JERSEY (a clean hem) and the TRAINING TEE (its shoulder panels redrawn as clean yokes),
   both cuts of each, with their far models and designs.
+- **The Shieldcaster** (0.3.33, sent through the studio's shared folder): the mechanism on the gauntlet that opens and
+  raises the shield, its models, motion and light, and the GRAPPLER's cuff fitted to the forearm; built into
+  app/src/aster_quest.h, with the casters seated on the other gauntlets in the game.
+- **The JUNGLE FIELD SHIRT and JUNGLE CROP TOP** (0.3.33, shared folder): four tops with their UTILITY SHORTS, joined in
+  two outfits for both bodies, with country versions added in the game.
+- **VANGUARD, SCARAB and SENTINEL** (0.3.33, shared folder): the three sets rebuilt, both bodies.
+- **Outfits redone** (0.3.33, shared folder): the HOODIE, the BIKE SHORTS, the ATHLETIC SHORTS, the ARENA JERSEY with its
+  shoulder yoke and stripes, SKY PILOT's ribbed collar and webbing, the patterns, and ECHO SUIT's far models.
+- **Two fabrics** (0.3.33, shared folder): the stretch and plain weave textures that several outfits' clothes are drawn with.
+- **The Opus music player** (0.3.33, shared folder): the menu music at a third of its size.
+- **The team-colour rim light** (issue #37, 0.3.33): the finding that it lit plain fabric and the skin under the jaw.
 
 ## grantponting
 

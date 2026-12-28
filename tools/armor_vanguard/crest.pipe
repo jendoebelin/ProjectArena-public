@@ -1,0 +1,10 @@
+# Vanguard insignia. Local XY plane, relief towards +Z. Dimensions in mm.
+_mm = 0.001
+# Forged rim, open centre for the smoked lens.
+_outline = [(-30,12),(-25,19),(25,19),(30,12),(25,-3),(0,-24),(-25,-3)]
+_window = [(-24,11),(-21,14),(21,14),(24,11),(20,0),(0,-17),(-20,0)]
+escutcheon = extrude2d(_outline,-1,4,holes=[_window]) | bevel(top_rim,1.1) | scale(_mm) | mat("brushed_steel")
+_glyph = [(-18,9),(-10,9),(0,1),(10,9),(18,9),(16,4),(0,-10),(-16,4)]
+lens = extrude2d(_window,-1.5,1.7,holes=[_glyph]) | move(70,0,0) | scale(_mm) | mat("black_plastic")
+# The two ends of the device follow the top of the shield.
+signal = extrude2d(_glyph,1.7,2.2) | move(130,0,0) | scale(_mm) | mat("chrome")

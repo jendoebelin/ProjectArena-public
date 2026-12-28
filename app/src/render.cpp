@@ -17,6 +17,14 @@ layout(location=3) in vec2 aUV1;
 layout(location=4) in vec4 aCol;
 layout(location=5) in vec4 aBone;
 layout(location=6) in vec4 aWeight;
+#ifdef PA_INST   // (MANY AT ONCE, Renderer::instBegin: each copy's place, colour and texture offset)
+layout(location=7) in vec4 iR0;
+layout(location=8) in vec4 iR1;
+layout(location=9) in vec4 iR2;
+layout(location=10) in vec4 iTint;
+layout(location=11) in vec2 iUV;
+flat out vec4 vITint;
+#endif
 uniform mat4 uMVP;
 uniform mat4 uModel;
 uniform int uSkinned;
@@ -348,14 +356,24 @@ void main() {
         p = vec4(aPos + x * ((aUV0.x - 0.5) * w) + e * ((0.5 * w + 0.01) / d), 1.0);
         nrm = e / d;
     }
+#ifdef PA_INST
+    vW = vec3(dot(iR0, p), dot(iR1, p), dot(iR2, p));
+    gl_Position = uMVP * vec4(vW, 1.0);
+    vN = vec3(dot(iR0.xyz, nrm), dot(iR1.xyz, nrm), dot(iR2.xyz, nrm));
+    vITint = iTint;
+#else
     gl_Position = uMVP * p;
     vW = (uModel * p).xyz;
     vN = mat3(uModel) * nrm;
+#endif
     if (uUV == -1) {
         // The reflection proxy needs wall coordinates at the hex texture's full UV precision.
         vUV = abs(aNrm.x) > 0.5 ? vec2(vW.z, -vW.y)
             : abs(aNrm.z) > 0.5 ? vec2(vW.x, -vW.y) : vW.xz;
     } else vUV = (uUV == 1 ? aUV1 : aUV0) * uUVRect.xy + uUVRect.zw;
+#ifdef PA_INST
+    vUV += iUV;
+#endif
     vCol = aCol;
 #ifndef PA_LEAN
     vCol.r *= lidShade * armShade;   // (BLINKING: lidClose; YOUR FOREARMS IN YOUR CUFFS: its end)
@@ -400,7 +418,12 @@ in vec3 vTint;
 #else
 uniform int uShader;
 #endif
+#ifdef PA_INST
+flat in vec4 vITint;
+#define uTint vITint
+#else
 uniform vec4 uTint;
+#endif
 uniform vec4 uEmissive;
 uniform int uHasDiffuse;
 uniform int uHasMask;
@@ -426,6 +449,7 @@ uniform int uDesign;
 uniform vec4 uDesCol;
 uniform vec4 uDesGlow;
 uniform int uChar;        // avatar parts: character lighting (charLight: physically based, by the palette's gloss)
+uniform vec4 uFab;        // the cloth (kFabric): its weave's repeats across the UV, its contrast, the least roughness, the sheen
 uniform int uCloth;       // garment fabric: knit texture and sheen instead of a glossy highlight
 uniform highp int uSkin;    // avatar skin (channel CH_SKIN): light scattered under it, its own reflectance
 uniform highp int uHair;    // avatar hair (channel CH_HAIR): darker by the scalp (charTint)
@@ -466,6 +490,7 @@ float lidCover() {
 uniform sampler2D uFabric;
 uniform highp int uDecals;   // (highp: the vertex shader's int precision, or the two stages won't link)
 uniform sampler2D uDecalTex;
+uniform vec4 uPatch;
 in vec3 vDec0;
 in vec3 vDec1;
 in vec2 vDecN;
@@ -517,6 +542,13 @@ out vec4 oColor;
 vec3 printed(vec3 alb, vec3 d, float facing, inout float cover) {   // a print (uDecalTex) where this point lies in its
     if (facing <= 0.0 || abs(d.x) > 0.5 || abs(d.y) > 0.5 || abs(d.z) > 0.5) return alb;   // box, facing out
     vec4 t = texture(uDecalTex, vec2(d.x + 0.5, 0.5 - d.y));
+    if (uPatch.a > 0.0) {   // (A TEAM'S PATCH: its art has a ground of its own, which lay on a shirt as a black box, or on
+        // a black one as a faint square; the owner's pictures, 2026-12-24. Heights: 1 = the print's)
+        vec2 q = abs(vec2(d.x * 1.5, d.y)) - vec2(0.75 - 0.15, 0.5 - 0.15);
+        float e = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.15;   // (0 at the edge, less inside)
+        t.rgb = mix(t.rgb, uPatch.rgb, smoothstep(-0.075, -0.055, e));
+        t.a *= 1.0 - smoothstep(-0.015, 0.0, e);
+    }
     cover = max(cover, t.a);
     return mix(alb, t.rgb, t.a);
 }
@@ -581,7 +613,7 @@ vec3 arenaIrr(vec3 n) {
 // wet cornea (a tight highlight, the arena's lights in it)
 vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int skin, int eye) {
     float rough = charRough(gloss);
-    if (cloth == 1) rough = max(rough, 0.8);
+    if (cloth == 1) rough = max(rough, uFab.z);
     if (skin == 1) rough = max(rough, 0.42);
     if (eye == 1) rough = 0.07;
     // specular anti-aliasing (Tokuyoshi & Kaplanyan): roughness widened where the normal changes fast across a pixel,
@@ -618,7 +650,7 @@ vec3 charLight(vec3 alb, vec3 n, vec3 v, float ao, float gloss, int cloth, int s
     vec3 amb = arenaIrr(n) * (skin == 1 ? vec3(1.10, 0.97, 0.92) : vec3(1.0));   // skin: its shadows warm, not grey
     vec3 diff = alb * (1.0 - f0) * (amb + KEY * key);
     float e1 = 1.0 - nv;
-    if (cloth == 1) diff += alb * 0.30 * e1 * e1 * e1 * amb;   // fibres catching the light edge-on
+    if (cloth == 1) diff += alb * uFab.w * e1 * e1 * e1 * amb;   // fibres catching the light edge-on
     return diff + spec + env;
 }
 #endif
@@ -756,7 +788,8 @@ void shade() {
             float lum = max(tx.r, max(tx.g, tx.b));
             k = clamp((lum - uErode) / max(1e-3, 1.0 - uErode), 0.0, 1.0) / max(lum, 1e-3);
         }
-        oColor = vec4(uTint.rgb * tx.rgb * (k * uTint.a * vSoftK) + uEmissive.rgb, 1.0);
+        vec3 own = uVColTint == 1 ? vCol.rgb : vec3(1.0);   // (GLOW BATCH: each sprite's colour, in its vertices)
+        oColor = vec4(uTint.rgb * own * tx.rgb * (k * uTint.a * vSoftK) + uEmissive.rgb, 1.0);
     } else if (uShader == 3) {
         float f = uVColFade == 1 ? vCol.a : 1.0;
         if (uVColFade == 1) f *= sin(3.14159 * clamp(vUV.x, 0.0, 1.0));   // ribbons: feathered edges across the width
@@ -820,16 +853,15 @@ void shade() {
 #endif
 #else
         if (uChar == 1 && uCharPBR == 1 && !(lid > 0.5 && uLidUV.w > 0.5)) {   // PHYSICALLY BASED CHARACTERS (charLight)
-            if (uCloth == 1) alb *= 0.82 + 0.36 * texture(uFabric, vUV * 28.0).r;
+            if (uCloth == 1) alb *= 1.0 + uFab.y * (texture(uFabric, vUV * uFab.x).r - 0.5);
             c = charLight(alb, n, v, vCol.r, gloss, uCloth, lid > 0.5 ? 1 : uSkin, lid > 0.5 ? 0 : uEyeball) + uEmissive.rgb + glowAdd;
         } else if (uChar == 1) {   // (the 0.3.27 character lighting: a wrapped key and a fill from the viewer)
             float wrap = clamp((dot(n, -uLightDir) + 0.5) / 1.5, 0.0, 1.0);
             float fill = max(dot(n, v), 0.0);
             float diff = 0.10 + 0.12 * hemi + 0.42 * wrap + 0.36 * fill;
             if (uCloth == 1) {
-                float fab = texture(uFabric, vUV * 28.0).r;
-                alb *= 0.82 + 0.36 * fab;
-                float sheen = pow(max(1.0 - nv, 0.0), 3.0);
+                alb *= 1.0 + uFab.y * (texture(uFabric, vUV * uFab.x).r - 0.5);
+                float sheen = pow(max(1.0 - nv, 0.0), 3.0) * uFab.w / 0.30;
                 c = alb * (diff + 0.45 * sheen) + vec3(0.025) * sheen + uEmissive.rgb + glowAdd;
             } else {
                 c = alb * diff + spec + uEmissive.rgb + glowAdd;
@@ -843,8 +875,18 @@ void shade() {
         // bright line between the lips in the team's colour, on every face, the owner, 2026-12-04): vCol.g, the share
         // loadModel works out for a head's skin (none in the face's folds; 1 on other skin), and never into a crease (the
         // baked occlusion, vCol.r: the inside of the lips 0.42 to 0.53, the outline 0.8 and over; only the heads have it).
-        // The suits keep their rim as it was
-        float rimOcc = uSkin == 1 ? smoothstep(0.55, 0.9, vCol.r) * vCol.g : 1.0;
+        // And none on skin that faces down (issue #37, 0.3.33: under the jaw and chin, edge-on from in front, the rim drew
+        // a bright V in the team's colour below the face, and lit the nose's tip and nostrils): it fades out as the
+        // surface turns from level (n.y -0.15) to facing down (-0.55); the outline round the cheeks and jaw stays.
+        // Nothing but skin takes it (issue #37, the owner, 2026-12-19: from before/after pictures, "ones on the right look
+        // better", none on garment fabric; then on MOJO, "i still saw the glow in the characters": ECHO SUIT LIVE's collar
+        // band and the CIRCUIT SHORTS' waistband, materials not marked as fabric, kept a cyan edge): no rim on any suit,
+        // lower body, hair or headgear material. The team colour stays where the outfit lights itself (the CIRCUIT
+        // strips set to TEAM, glow channels: emissive, not the rim), and the skin's outline round the cheeks and jaw
+        // Nor on the neck or below (the owner on MOJO, 2026-12-19: "a little bit more on the neck": its sides edge-on
+        // drew a pale line down to the collar): skin above the chin only (the part's bind height, vBind.y, the heads'
+        // chin about 0.12 m), so the face keeps its outline and the neck, chest and arms take none
+        float rimOcc = uSkin == 1 ? smoothstep(0.55, 0.9, vCol.r) * vCol.g * smoothstep(-0.55, -0.15, n.y) * smoothstep(0.11, 0.14, vBind.y) : 0.0;
         c += uRim.rgb * (uRim.a * pow(max(1.0 - nv, 0.0), 2.5) * max(1.0 - 0.75 * matte, 0.0) * rimOcc);
         if (uRain.w > 0.0 && vBind.w > 0.5) {   // (CODE RAIN: the leg's end dissolving)
             vec2 dg = dissolveAt(vBind.xyz, vW, n.y, float(uRain.z));
@@ -924,6 +966,9 @@ void main() {
             k = uPortalWin.w > 1.5 ? 1.0 - kp + kp * kw : kp * kw;
         }
         oColor *= k;
+    } else if (uPortal.w < 0.0) {   // AROUND THE ARM (DrawParams::armHole): clear within that of the arm's line
+        highp float da = length(cross(vW - uPortal.xyz, uPortalWin.xyz));
+        oColor *= clamp((da + uPortal.w) / 0.02, 0.0, 1.0);
     }
 #ifndef PA_LEAN
     // (CODE RAIN's dissolve: how many of the pixel's samples it keeps, the first 0 to 4 of them, so a pixel is a quarter,
@@ -981,6 +1026,19 @@ GLuint Renderer::tuckTexture(int w, int h, const uint8_t* v) {
 }
 
 // ------------------------------------------------------------------ asset helpers
+// FABRICS (0.3.33, the owner, 2026-12-20): each cloth's weave (tools/fabrics.py) and look: its repeats across the UV (a
+// garment's UV is about 1.8 m across), its contrast, the least roughness, the sheen at the edges. KNIT: what every garment had
+struct Fabric { const char* tex; float look[4]; };
+static const Fabric kFabric[] = {
+    {"open_fabric", {28.f, 0.36f, 0.80f, 0.30f}},           // KNIT
+    {"open_fabric_stretch", {56.f, 0.16f, 0.52f, 0.14f}},   // STRETCH: smooth, a soft shine
+    {"open_fabric_plain", {40.f, 0.34f, 0.72f, 0.16f}},     // PLAIN WEAVE
+    {"open_fabric_fleece", {30.f, 0.34f, 0.98f, 0.80f}},    // FLEECE: no shine, a furry edge
+    {"open_fabric_twill", {20.f, 0.46f, 0.76f, 0.18f}},     // TWILL
+    {"open_fabric_mesh", {36.f, 0.52f, 0.66f, 0.14f}},      // MESH
+};
+constexpr int kFabrics = int(sizeof kFabric / sizeof kFabric[0]);
+
 GLuint Renderer::loadTexture(const std::string& rel, bool srgb) {
     if (rel.empty()) return 0;
     std::string key = rel + (srgb ? "#s" : "#l");
@@ -1479,6 +1537,31 @@ bool Renderer::createModel(Model& m, const void* vertsIn, uint32_t nv, bool skin
     return true;
 }
 
+// FAR AWAY for a model made at run time (EVERYONE'S OWN CONTROLLER): the lighter triangles over the same vertices
+void Renderer::addFar(Model& m, const std::vector<uint32_t>& idx, const std::vector<Section>& secs) {
+    if (!m.vao || m.vaoLod || idx.empty() || secs.size() != m.sections.size()) return;
+    const GLsizei v = m.skinned ? 52 : 44;
+    glGenVertexArrays(1, &m.vaoLod);
+    glBindVertexArray(m.vaoLod);
+    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    glGenBuffers(1, &m.iboLod);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.iboLod);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * 4, idx.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, v, (void*)0);
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, v, (void*)12);
+    glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, v, (void*)24);
+    glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, v, (void*)32);
+    glEnableVertexAttribArray(4); glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, v, (void*)40);
+    if (m.skinned) {
+        glEnableVertexAttribArray(5); glVertexAttribPointer(5, 4, GL_UNSIGNED_BYTE, GL_FALSE, v, (void*)44);
+        glEnableVertexAttribArray(6); glVertexAttribPointer(6, 4, GL_UNSIGNED_BYTE, GL_TRUE, v, (void*)48);
+    }
+    glBindVertexArray(0);
+    m.lodSections = secs;
+    m.lodType = GL_UNSIGNED_INT;
+    LOGI("model: %u triangles far away", (unsigned)(idx.size() / 3));
+}
+
 // a model's vertices replaced in place (THE LIVE HAND: the same count and layout, posed on the CPU)
 void Renderer::updateVertices(Model& m, const void* verts, size_t bytes) {
     if (!m.vbo) return;
@@ -1863,7 +1946,8 @@ static std::string withDefs(const char* src, const std::string& defs) {   // (af
 }
 
 // THE LEAN SHADER (Renderer::setLeanEnvironment): kVS and kFS with PA_LEAN defined, after their #version line
-static std::string leanSource(const char* src, int sh, bool noGloss = false, bool envMath = false, bool floorBake = false) {
+static std::string leanSource(const char* src, int sh, bool noGloss = false, bool envMath = false, bool floorBake = false,
+                              bool inst = false) {
     std::string s(src);
     const size_t nl = s.find('\n');
     std::string defs = std::string("#define PA_LEAN 1\n") + kHeadsetDefs;
@@ -1871,6 +1955,7 @@ static std::string leanSource(const char* src, int sh, bool noGloss = false, boo
     if (noGloss) defs += "#define PA_NOGLOSS 1\n";
     if (envMath) defs += "#define PA_ENVMATH 1\n";
     if (floorBake) defs += "#define PA_FLOORBAKE 1\n";
+    if (inst) defs += "#define PA_INST 1\n";
     s.insert(nl == std::string::npos ? s.size() : nl + 1, defs);
     return s;
 }
@@ -1884,12 +1969,14 @@ void Renderer::initLean() {
         "uSoftMin", "uLightDir", "uTeam0", "uTeam1", "uGrade", "uGradeK", "uCutN", "uCut", "uCutY", "uRoof", "uFloorBake", "uPortal", "uSolidA", "uPortalWin"};
     const std::string vsSrc = leanSource(kVS, -1);
     const GLuint vs = compile(GL_VERTEX_SHADER, vsSrc.c_str());
-    for (int i = 0; i <= kLeanVars + 2; ++i) {   // (then 383's one program; the lightmap's worked out, GPU PROFILE; then
+    const std::string vsInst = leanSource(kVS, -1, false, false, false, true);
+    for (int i = 0; i <= kLeanInst; ++i) {   // (then 383's one program; the lightmap's worked out, GPU PROFILE; then
                                                  //  THE FLOOR IN ONE PASS's)
-        const int kind = i < kLeanVars ? kKind[i] : i == kLeanVars ? -1 : SH_LIGHTMAP;
-        const std::string fs = leanSource(kFS, kind, i == kLeanVars - 1, i == kLeanVars + 1, i == kLeanVars + 2);   // (kind 6: lit, no gloss)
+        const bool inst = i == kLeanInst;   // (MANY AT ONCE: the additive kind's, its own vertex shader)
+        const int kind = inst ? int(SH_ADDITIVE) : i < kLeanVars ? kKind[i] : i == kLeanVars ? -1 : int(SH_LIGHTMAP);
+        const std::string fs = leanSource(kFS, kind, i == kLeanVars - 1, i == kLeanVars + 1, i == kLeanVars + 2, inst);   // (kind 6: lit, no gloss)
         GLuint p = glCreateProgram();
-        glAttachShader(p, vs);
+        glAttachShader(p, inst ? compile(GL_VERTEX_SHADER, vsInst.c_str()) : vs);
         glAttachShader(p, compile(GL_FRAGMENT_SHADER, fs.c_str()));
         glLinkProgram(p);
         GLint ok = 0;
@@ -2107,6 +2194,7 @@ bool Renderer::init() {
     mainN_ = mainCur_ = 0;
     avProg_ = 0;   // (AVATAR LIGHT: a new context's, made again when first asked for; the last one's name is stale)
     disProg_[0] = disProg_[1] = 0;   // (CODE RAIN's DISSOLVE: likewise)
+    for (RigSent& r : rigSent_) r.b = r.p = r.t = false;
     for (bool& b : armFitLive_) b = false;   // (new programs: their uniforms start at zero)
     disTried_[0] = disTried_[1] = false;
     avTried_ = false;
@@ -2168,6 +2256,7 @@ bool Renderer::init() {
     mainLoc(uTuckC_, "uTuckC");
     mainLoc(uDecals_, "uDecals");
     mainLoc(uDecalM_, "uDecalM");
+    mainLoc(uPatch_, "uPatch");
     mainLoc(uBones_, "uBones");
     mainLoc(uBend_, "uBend");
     mainLoc(uPelvis_, "uPelvis");
@@ -2188,6 +2277,7 @@ bool Renderer::init() {
     mainLoc(uDesGlow_, "uDesGlow");
     mainLoc(uChar_, "uChar");
     mainLoc(uCloth_, "uCloth");
+    mainLoc(uFab_, "uFab");
     mainLoc(uSkin_, "uSkin");
     mainLoc(uHair_, "uHair");
     mainLoc(uEyeball_, "uEyeball");
@@ -2304,7 +2394,8 @@ bool Renderer::init() {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
     // the open art set ships an anti-aliased stroke font in the same atlas layout (59 cells, ' '..'Z')
-    fabricTex_ = loadTexture("open_fabric", false);   // garments' knit (repeat + mipmaps)
+    for (int i = 0; i < kFabrics; ++i) fabricTex_[i] = loadTexture(kFabric[i].tex, false);   // (repeat + mipmaps)
+    for (GLuint& t : fabricTex_) if (!t) t = fabricTex_[0];
     if (GLuint f = loadTexture("open_font", false)) {
         g_fontTex = f;
         glBindTexture(GL_TEXTURE_2D, f);
@@ -2408,6 +2499,19 @@ static Vec3 intoModel(const Mat4& model, const Vec3& w) {
 void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int pass) {
     if (gated()) return;   // (PEEK: KEEP BALL's two steps)
     if (!m.valid()) return;
+    if (instOn_ && pass == 1 && instTake(m, model, dp)) return;   // (MANY AT ONCE)
+    {   // nothing of it in this pass (most of an avatar's parts have no see-through section): not set up at all. The
+        // sections as below: skip, only, and `blended`
+        bool any = false;
+        for (size_t si = 0; si < m.sections.size() && !any; ++si) {
+            if ((si < 64 && ((dp.skip >> si) & 1u)) || (dp.only >= 0 && (int)si != dp.only)) continue;
+            const uint32_t sh = dp.forceShader >= 0 ? uint32_t(dp.forceShader) : m.mats[m.sections[si].material].shader;
+            const bool blended = sh == SH_ADDITIVE || sh == SH_ARENA_REFLECTION || sh == SH_TRANSLUCENT ||
+                                 dp.alphaMul < 0.999f || (dp.floorBake == 1 && sh == SH_LIGHTMAP);
+            any = (pass == 1) == blended;
+        }
+        if (!any) return;
+    }
     // AVATAR LIGHT: a player's draw (the team's rim light) through its program; the standard one bound again after
     const bool av = (avLight_ || avWarming_) && dp.rim[3] > 0.f && (avProg_ || (!avTried_ && initAvLight()));
     if (av) {
@@ -2424,13 +2528,19 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     bool eyeMSet = false;   // (SOFT LINES: the eye in this model's space, once a soft line needs it)
     const bool skin = m.skinned && dp.bones;
     su1i(uSkinned_, skin ? 1 : 0);
-    if (skin) glUniformMatrix4fv(uBones_, 9, GL_FALSE, dp.bones[0].m);
+    RigSent& sent = rigSent_[std::max(0, mainCur_)];
+    auto fresh = [](float* had, bool& has, const float* now, size_t n) {   // (true: not what this program holds)
+        if (has && !std::memcmp(had, now, n * sizeof(float))) return false;
+        std::memcpy(had, now, n * sizeof(float));
+        return has = true;
+    };
+    if (skin && fresh(sent.bones, sent.b, dp.bones[0].m, 144)) glUniformMatrix4fv(uBones_, 9, GL_FALSE, dp.bones[0].m);
     su1i(uBend_, skin && dp.pelvis ? 1 : 0);
-    if (skin && dp.pelvis) glUniformMatrix4fv(uPelvis_, 1, GL_FALSE, dp.pelvis->m);
+    if (skin && dp.pelvis && fresh(sent.pelvis, sent.p, dp.pelvis->m, 16)) glUniformMatrix4fv(uPelvis_, 1, GL_FALSE, dp.pelvis->m);
     su2f(uChestMotion_, skin ? dp.chestMotion.y : 0.f, skin ? dp.chestMotion.z : 0.f);
     su3f(uBeardMotion_, skin ? dp.beardMotion.x : 0.f, skin ? dp.beardMotion.y : 0.f, skin ? dp.beardMotion.z : 0.f);
     su1i(uTwist_, skin && dp.twist ? 1 : 0);
-    if (skin && dp.twist) glUniform4fv(uTw_, 16, dp.twist);   // (the forearms', then the upper arms')
+    if (skin && dp.twist && fresh(sent.twist, sent.t, dp.twist, 64)) glUniform4fv(uTw_, 16, dp.twist);   // (the forearms', then the upper arms')
     static const float kNoCut[4] = {0, 0, 0, 0};
     su4fv(uArmCut_, skin && dp.armCut ? dp.armCut : kNoCut);
     if (skin && dp.armCut) su4fv(uArmEnd_, dp.armCut + 4);
@@ -2455,6 +2565,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     su1i(uDecals_, decals);
     if (decals) {
         glUniformMatrix4fv(uDecalM_, 2, GL_FALSE, dp.decal[0].m);
+        glUniform4fv(uPatch_, 1, dp.patch);
         glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D, dp.decalTex);
     }
     su1i(uTuck_, dp.tuck ? 1 : 0);
@@ -2511,7 +2622,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         const bool design = dp.channels && (mt.flags & MAT_DESIGN) && mt.mask && sh == SH_LIT;
         su1i(uDesign_, design ? 1 : 0);
         const bool chr = dp.rim[3] > 0 && sh == SH_LIT;   // avatar parts (players carry the team rim light)
-        const bool cloth = chr && (mt.flags & MAT_CLOTH) && fabricTex_;
+        const bool cloth = chr && (mt.flags & MAT_CLOTH) && fabricTex_[0];
         su1i(uChar_, chr ? 1 : 0);
         su1i(uCloth_, cloth ? 1 : 0);
         // FACE 5 and 6 (Model::ownSkin): their skin as they were made, in the 0.3.27 lighting, untinted
@@ -2561,7 +2672,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
             su4f(uLid_, 0, 0, 0, 0);
             su4f(uLidS_, 0, 0, 0, 0);
         }
-        if (cloth) { glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, fabricTex_); }
+        if (cloth) { glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, fabricTex_[matFabric(mt.flags)]); su4fv(uFab_, kFabric[std::min<uint32_t>(matFabric(mt.flags), kFabrics - 1)].look); }
         if (design) { su4fv(uDesCol_, dp.channels[2]); su4fv(uDesGlow_, dp.channels[3]); }
         if (pat) {
             float pc[4] = {mt.tint[0] * dp.tintMul[0] * dp.channels[2][0], mt.tint[1] * dp.tintMul[1] * dp.channels[2][1],
@@ -2593,8 +2704,8 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         const float* rf = dp.reflFade[0] > 0.f ? dp.reflFade : reflFadeAll;
         su2f(uRefl_, rf[0], rf[1]);
         static const float kNoPortal[4] = {0, 0, 0, 0};
-        su4fv(uPortal_, dp.portal ? dp.portal : kNoPortal);
-        su4fv(uPortalWin_, dp.portal && dp.portalWin ? dp.portalWin : kNoPortal);
+        su4fv(uPortal_, dp.portal ? dp.portal : dp.armHole ? dp.armHole : kNoPortal);
+        su4fv(uPortalWin_, dp.portal ? (dp.portalWin ? dp.portalWin : kNoPortal) : dp.armHole ? dp.armHole + 4 : kNoPortal);
         // (a see-through one: drawn as it is, then once more into the coverage alone, below)
         // (PORTAL's stadium too: some of its solid panels carry a texture's alpha, which let the room through them)
         su1f(uSolidA_, (solid && (additive || !blended)) || (dp.portal && !blended) ? 1.f : 0.f);
@@ -2621,6 +2732,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
         if (dissolve) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
         glDrawElements(GL_TRIANGLES, s.count, itype, (void*)(uintptr_t)(s.first * isz));
         if (dissolve) glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        ++drawCalls;
         trisDrawn += s.count / 3;
         if (lean) { glUseProgram(prog_); leanDrawn += s.count / 3; }
         if (solid && blended && !additive && !floorBaked && !avWarming_) {   // (glass that stays solid: its coverage made whole)
@@ -2634,6 +2746,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     glBindVertexArray(0);
     glFrontFace(GL_CCW);
     glDepthMask(GL_TRUE);
+    if (!av && !dis) {   // (an avatar's own programs are draw()'s alone, and it sets every one of these itself)
     su2f(uUVOff_, 0, 0);   // text / ribbons don't go through draw(): leave neutral values behind
     su1i(uSkinned_, 0);
     su1i(uBend_, 0);
@@ -2660,6 +2773,7 @@ void Renderer::draw(const Model& m, const Mat4& model, const DrawParams& dp, int
     su1i(uPattern_, 0);
     su4f(uRim_, 0, 0, 0, 0);
     su4f(uRain_, 0, 0, 0, 0);
+    }
     if (av || dis) useMain(0);
     if (avWarmLeft_ > 0 && !av && avProg_ && dp.rim[3] > 0.f) {   // AVATAR LIGHT warmed (prepareAvatarLight)
         --avWarmLeft_;
@@ -2757,6 +2871,7 @@ void Renderer::drawSpriteFlat(const Vec3& c, float size, const float rgba[4], co
     if (gated()) return;   // (PEEK: KEEP BALL)
     if (!g_softTex[0]) { g_softTex[0] = makeSoftTexture(0); g_softTex[1] = makeSoftTexture(1); }
     Quat q = fromTo({0, 0, 1}, normalize(n));
+    if (glowOn_ && !(tex & 1)) { glowQuad(Mat4::fromPose({q, c}, {size, size, 1}), rgba); return; }
     std::memcpy(quad.mats[0].tint, rgba, 16);
     quad.mats[0].shader = SH_ADDITIVE;
     quad.mats[0].diffuse = g_softTex[tex & 1];
@@ -2845,6 +2960,7 @@ void Renderer::drawSprite(const Vec3& c, float size, const float rgba[4], const 
     if (length2(n) < 1e-6f) n = {0, 0, 1};
     if (!g_softTex[0]) { g_softTex[0] = makeSoftTexture(0); g_softTex[1] = makeSoftTexture(1); }
     Quat q = fromTo({0, 0, 1}, normalize(n)) * Quat::axisAngle({0, 0, 1}, roll);
+    if (glowOn_ && !(tex & 1)) { glowQuad(Mat4::fromPose({q, c}, {size, size, 1}), rgba); return; }
     std::memcpy(quad.mats[0].tint, rgba, 16);
     quad.mats[0].shader = SH_ADDITIVE;
     quad.mats[0].diffuse = g_softTex[tex & 1];
@@ -2852,6 +2968,198 @@ void Renderer::drawSprite(const Vec3& c, float size, const float rgba[4], const 
     DrawParams dp;
     draw(quad, Mat4::fromPose({q, c}, {size, size, 1}), dp, 1);
     quad.mats[0].diffuse = 0;
+}
+
+// MANY AT ONCE (0.3.33): FIREBALL BLITZ's twelve fireballs and their 48 echoes were 190 draws for each eye, and the
+// headset's processor, not its graphics chip, held it under 90 (astrobleem's log, 2026-12-26: 1,110-1,190 draws a frame,
+// 84-88 a second). Between instBegin and instEnd, a draw that only adds light is kept instead, and each model's section
+// goes out in one instanced draw. Light adds up the same in any order, so the picture is the same. Anything else is drawn
+// at once, as is everything without its program or with PASSTHROUGH's solid things
+void Renderer::instBegin() {
+    instGroups_ = 0;
+    instOn_ = !instOff && lean_[kLeanInst].prog && !(keeper_ && solidKeepers_);
+}
+
+bool Renderer::instTake(const Model& m, const Mat4& M, const DrawParams& dp) {
+    if (m.skinned || dp.bones || dp.forceShader >= 0 || dp.skip || dp.only >= 0 || dp.mirrored || dp.erode > 0.f || dp.rim[3] > 0.f ||
+        dp.glowMul != 1.f || dp.portal || dp.armHole || dp.channels || dp.shapeTex || dp.tuck || dp.decalTex || dp.floorBake || dp.reflFade[0] > 0.f ||
+        dp.emissiveAdd[0] != 0.f || dp.emissiveAdd[1] != 0.f || dp.emissiveAdd[2] != 0.f) return false;
+    for (const Section& s : m.sections) {
+        const Material& mt = m.mats[s.material];
+        if (mt.shader != SH_ADDITIVE || mt.uv != 0 || mt.mask || (mt.flags & MAT_SOFTLINE) || matChannel(mt.flags) ||
+            mt.emissive[0] != 0.f || mt.emissive[1] != 0.f || mt.emissive[2] != 0.f) return false;
+    }
+    const bool lod = dp.distant && m.vaoLod && m.lodSections.size() == m.sections.size() && !lodOff_;
+    for (size_t si = 0; si < m.sections.size(); ++si) {
+        const Section& s = lod ? m.lodSections[si] : m.sections[si];
+        if (!s.count) continue;
+        const Material& mt = m.mats[s.material];
+        const GLuint ibo = lod ? m.iboLod : m.ibo;
+        InstGroup* g = nullptr;
+        for (size_t k = 0; k < instGroups_ && !g; ++k)
+            if (inst_[k].ibo == ibo && inst_[k].first == s.first && inst_[k].tex == mt.diffuse) g = &inst_[k];
+        if (!g) {
+            if (instGroups_ == inst_.size()) inst_.emplace_back();
+            g = &inst_[instGroups_++];
+            g->vbo = m.vbo; g->ibo = ibo; g->tex = mt.diffuse; g->first = s.first; g->count = s.count;
+            g->type = lod ? m.lodType : GL_UNSIGNED_INT;
+            g->at.clear();
+        }
+        InstVert v;
+        for (int r = 0; r < 3; ++r) for (int k = 0; k < 4; ++k) v.m[r * 4 + k] = M.m[k * 4 + r];
+        for (int k = 0; k < 3; ++k) v.tint[k] = mt.tint[k] * dp.tintMul[k];
+        v.tint[3] = mt.tint[3] * dp.tintMul[3] * dp.alphaMul;
+        v.uv[0] = dp.uvOff[0]; v.uv[1] = dp.uvOff[1];
+        g->at.push_back(v);
+    }
+    return true;
+}
+
+void Renderer::instEnd() {
+    if (!instOn_) return;
+    instOn_ = false;
+    if (!instGroups_) return;
+    size_t n = 0;
+    for (size_t k = 0; k < instGroups_; ++k) n += inst_[k].at.size();
+    if (!instVbo_) glGenBuffers(1, &instVbo_);
+    glBindBuffer(GL_ARRAY_BUFFER, instVbo_);
+    glBufferData(GL_ARRAY_BUFFER, n * sizeof(InstVert), nullptr, GL_STREAM_DRAW);
+    size_t at = 0;
+    for (size_t k = 0; k < instGroups_; ++k) {
+        glBufferSubData(GL_ARRAY_BUFFER, at * sizeof(InstVert), inst_[k].at.size() * sizeof(InstVert), inst_[k].at.data());
+        at += inst_[k].at.size();
+    }
+    // the uniforms as draw() has them for these (the lean program copies them: leanSync)
+    static const float zero[4] = {0, 0, 0, 0};
+    su1i(uShader_, SH_ADDITIVE);
+    su4fv(uEmissive_, zero);
+    su1i(uUV_, 0);
+    su1i(uHasMask_, 0);
+    su2f(uUVOff_, 0, 0);
+    su1f(uErode_, 0);
+    su1i(uSoftLine_, 0);
+    su2f(uRefl_, reflFadeAll[0], reflFadeAll[1]);
+    su4fv(uPortal_, zero);
+    su4fv(uPortalWin_, zero);
+    su1f(uSolidA_, 0.f);
+    glEnable(GL_BLEND);
+    blendAdditive();
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glFrontFace(GL_CCW);
+    glActiveTexture(GL_TEXTURE0);
+    LeanVar& lv = lean_[kLeanInst];
+    const Mat4 id = Mat4::identity();
+    at = 0;
+    for (size_t k = 0; k < instGroups_; ++k) {
+        const InstGroup& g = inst_[k];
+        GLuint vao = 0;
+        for (const InstVao& v : instVaos_) if (v.vbo == g.vbo && v.ibo == g.ibo) vao = v.vao;
+        if (!vao) {   // (the model's own vertices and triangles, and the copies' beside them)
+            glGenVertexArrays(1, &vao);
+            glBindVertexArray(vao);
+            glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.ibo);
+            glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 44, (void*)0);
+            glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 44, (void*)12);
+            glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 44, (void*)24);
+            glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, 44, (void*)32);
+            glEnableVertexAttribArray(4); glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 44, (void*)40);
+            for (int l = 7; l <= 11; ++l) { glEnableVertexAttribArray(l); glVertexAttribDivisor(l, 1); }
+            instVaos_.push_back({g.vbo, g.ibo, vao});
+        } else glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, instVbo_);
+        const size_t o = at * sizeof(InstVert);
+        for (int l = 0; l < 4; ++l) glVertexAttribPointer(7 + l, 4, GL_FLOAT, GL_FALSE, sizeof(InstVert), (void*)(uintptr_t)(o + l * 16));
+        glVertexAttribPointer(11, 2, GL_FLOAT, GL_FALSE, sizeof(InstVert), (void*)(uintptr_t)(o + 64));
+        su1i(uHasDiffuse_, g.tex ? 1 : 0);
+        glBindTexture(GL_TEXTURE_2D, g.tex);
+        glUseProgram(lv.prog);
+        leanSync(lv, viewProj_, id);
+        glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)g.count, g.type, (void*)(uintptr_t)(g.first * (g.type == GL_UNSIGNED_SHORT ? 2 : 4)), (GLsizei)g.at.size());
+        glUseProgram(prog_);
+        ++drawCalls;
+        trisDrawn += g.count / 3 * g.at.size();
+        leanDrawn += g.count / 3 * g.at.size();
+        at += g.at.size();
+    }
+    glBindVertexArray(0);
+    glDepthMask(GL_TRUE);
+}
+
+void Renderer::glowBegin() { glowOn_ = true; glow_.clear(); }
+
+void Renderer::glowQuad(const Mat4& m, const float rgba[4]) {
+    static const float x[4] = {-0.5f, 0.5f, 0.5f, -0.5f}, y[4] = {-0.5f, -0.5f, 0.5f, 0.5f};
+    for (int k = 0; k < 4; ++k) {
+        GlowVert v;
+        for (int i = 0; i < 3; ++i) { v.p[i] = m.m[i] * x[k] + m.m[4 + i] * y[k] + m.m[12 + i]; v.nrm[i] = m.m[8 + i]; }
+        v.uv[0] = x[k] + 0.5f; v.uv[1] = y[k] + 0.5f;   // (the blob is round: which way up doesn't show)
+        std::memcpy(v.c, rgba, 16);
+        glow_.push_back(v);
+    }
+}
+
+void Renderer::glowEnd() {
+    glowOn_ = false;
+    const size_t n = std::min<size_t>(16383, glow_.size() / 4);   // (16-bit indices)
+    if (!n) return;
+    // an invisible sprite first, the ordinary way: it leaves every state and uniform as the sprites have them
+    const float none[4] = {0, 0, 0, 0}, white[4] = {1, 1, 1, 1};
+    const Vec3 at{glow_[0].p[0], glow_[0].p[1], glow_[0].p[2]};
+    drawSprite(at, 1e-4f, none, eye_, 0);
+    if (!glowVao_) {
+        glGenVertexArrays(1, &glowVao_);
+        glGenBuffers(1, &glowVbo_);
+        glGenBuffers(1, &glowIbo_);
+        glBindVertexArray(glowVao_);
+        glBindBuffer(GL_ARRAY_BUFFER, glowVbo_);
+        const GLsizei st = sizeof(GlowVert);
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, (void*)0);
+        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, st, (void*)12);
+        glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, (void*)24);
+        glEnableVertexAttribArray(4); glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, st, (void*)32);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, glowIbo_);
+    }
+    glBindVertexArray(glowVao_);
+    if (glowCap_ < n) {
+        glowCap_ = std::min<size_t>(16383, std::max<size_t>(128, n * 2));
+        std::vector<uint16_t> idx(glowCap_ * 6);
+        for (size_t g = 0; g < glowCap_; ++g) {
+            const uint16_t b = (uint16_t)(g * 4);
+            const uint16_t q[6] = {b, (uint16_t)(b + 1), (uint16_t)(b + 2), b, (uint16_t)(b + 2), (uint16_t)(b + 3)};
+            std::memcpy(&idx[g * 6], q, sizeof q);
+        }
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * 2, idx.data(), GL_STATIC_DRAW);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, glowVbo_);
+    glBufferData(GL_ARRAY_BUFFER, n * 4 * sizeof(GlowVert), glow_.data(), GL_STREAM_DRAW);
+    const Mat4 id = Mat4::identity();
+    glUniformMatrix4fv(uMVP_, 1, GL_FALSE, viewProj_.m);
+    glUniformMatrix4fv(uModel_, 1, GL_FALSE, id.m);
+    su4fv(uTint_, white);
+    su1i(uUV_, 0);
+    su1i(uHasDiffuse_, 1);
+    su1i(uVColTint_, 1);
+    glEnable(GL_BLEND);
+    if (keeper_ && solidKeepers_) glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE); else blendAdditive();
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_softTex[0]);
+    const bool lean = leanOn_ && !(keeper_ && solidKeepers_);   // (THE LEAN SHADER, as Renderer::draw has the sprites)
+    if (lean) {
+        LeanVar& lv = lean_[leanSplit_ ? leanVar(SH_ADDITIVE, 1.f) : kLeanVars];
+        glUseProgram(lv.prog);
+        leanSync(lv, viewProj_, id);
+    }
+    glDrawElements(GL_TRIANGLES, (GLsizei)(n * 6), GL_UNSIGNED_SHORT, nullptr);
+    ++drawCalls;
+    trisDrawn += n * 2;
+    if (lean) { glUseProgram(prog_); leanDrawn += n * 2; }
+    su1i(uVColTint_, 0);
+    glBindVertexArray(0);
+    glDepthMask(GL_TRUE);
 }
 
 void Renderer::drawPanel(const Mat4& model, const float rgba[4]) {
@@ -3014,12 +3322,13 @@ void Renderer::uiGlyphs(std::vector<UiVert>& out, const std::string& s, const Ma
 }
 
 void Renderer::uiBegin() {
-    uiOn_ = true;
+    uiOn_ = !(keeper_ && solidKeepers_);   // (PASSTHROUGH's solid things: each panel its own draw, as drawPanel has them)
     uiQuads_.clear();
     uiText_.clear();
 }
 
 void Renderer::uiQuad(const Mat4& model, const float rgba[4]) {
+    if (gated()) return;   // (PEEK: KEEP BALL, as drawPanel)
     if (!uiOn_) { drawPanel(model, rgba); return; }
     const float a[4] = {rgba[0], rgba[1], rgba[2], rgba[3] * 0.998f};   // (as drawPanel: the blended pass)
     uint8_t c[4];
@@ -3110,12 +3419,18 @@ void Renderer::uiEnd() {
         if (!count) continue;
         glBindTexture(GL_TEXTURE_2D, part ? g_fontTex : whiteTex_);
         glDrawElements(GL_TRIANGLES, (GLsizei)(count * 6), GL_UNSIGNED_SHORT, (void*)(uintptr_t)(first * 6 * 2));
+        ++drawCalls;
         trisDrawn += count * 2;
     }
     su1i(uVColTint_, 0);
     glBindVertexArray(0);
     glDepthMask(GL_TRUE);
 }
+
+// (each ribbon's vertices in a fresh buffer of their own size: to 0.3.32 each was written over the last one's, still in
+// use, so the driver waited or copied for each: THE GUTTER's 36 lines were 30% of the SQUARE's drawing on the PC,
+// 2026-12-24. Mapped unsynchronized instead, the PC's driver stopped for each and the CPU's time doubled)
+static void streamVerts(const void* v, int n) { glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)n * 44, v, GL_STREAM_DRAW); }
 
 void Renderer::drawRibbon(const Vec3* pts, int n, float width, const float rgba[4], bool taper) {
     if (gated()) return;   // (PEEK: KEEP BALL)
@@ -3125,7 +3440,7 @@ void Renderer::drawRibbon(const Vec3* pts, int n, float width, const float rgba[
         glGenBuffers(1, &ribbonVbo_);
         glBindVertexArray(ribbonVao_);
         glBindBuffer(GL_ARRAY_BUFFER, ribbonVbo_);
-        glBufferData(GL_ARRAY_BUFFER, 256 * 2 * 44, nullptr, GL_DYNAMIC_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, 256 * 2 * 44, nullptr, GL_STREAM_DRAW);
         const GLsizei st = 44;
         glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, (void*)0);
         glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, st, (void*)12);
@@ -3161,7 +3476,8 @@ void Renderer::drawRibbon(const Vec3* pts, int n, float width, const float rgba[
         }
     }
     glBindBuffer(GL_ARRAY_BUFFER, ribbonVbo_);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, n * 2 * sizeof(V), buf);
+    static_assert(sizeof(V) == 44, "streamVerts' vertex");
+    streamVerts(buf, n * 2);
     Mat4 id = Mat4::identity();
     glUniformMatrix4fv(uMVP_, 1, GL_FALSE, viewProj_.m);
     glUniformMatrix4fv(uModel_, 1, GL_FALSE, id.m);
@@ -3193,7 +3509,7 @@ void Renderer::drawRibbons(const Ribbon* rs, int count) {
         glGenBuffers(1, &ribbonsVbo_);
         glBindVertexArray(ribbonsVao_);
         glBindBuffer(GL_ARRAY_BUFFER, ribbonsVbo_);
-        glBufferData(GL_ARRAY_BUFFER, kCap * 44, nullptr, GL_DYNAMIC_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, kCap * 44, nullptr, GL_STREAM_DRAW);
         const GLsizei st = 44;
         glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, (void*)0);
         glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, st, (void*)12);
@@ -3240,7 +3556,8 @@ void Renderer::drawRibbons(const Ribbon* rs, int count) {
     }
     if (m < 4) return;
     glBindBuffer(GL_ARRAY_BUFFER, ribbonsVbo_);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, m * sizeof(V), buf);
+    static_assert(sizeof(V) == 44, "streamVerts' vertex");
+    streamVerts(buf, m);
     Mat4 id = Mat4::identity();
     glUniformMatrix4fv(uMVP_, 1, GL_FALSE, viewProj_.m);
     glUniformMatrix4fv(uModel_, 1, GL_FALSE, id.m);
@@ -3311,7 +3628,7 @@ void Renderer::transparentOut(GLuint srgbTex) {
     glEnable(GL_DEPTH_TEST);
 }
 
-void Renderer::drawScreenTexture(GLuint tex, float alpha) {
+void Renderer::drawScreenTexture(GLuint tex, float alpha, bool behind) {
     if (!tex || alpha <= 0) return;
     Mat4 m = Mat4::identity();
     m.m[0] = 2; m.m[5] = 2; m.m[10] = 0;   // quad [-0.5, 0.5] -> clip [-1, 1], z = 0
@@ -3330,7 +3647,8 @@ void Renderer::drawScreenTexture(GLuint tex, float alpha) {
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
-    blendAlpha();
+    if (behind) glBlendFunc(GL_ONE_MINUS_DST_ALPHA, GL_ONE);   // (black only: the alpha filled, the colours kept)
+    else blendAlpha();
     glDepthMask(GL_FALSE);
     glBindVertexArray(quad.vao);
     glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
@@ -3683,6 +4001,13 @@ void Renderer::bloom(GLuint src, int w, int h, GLuint dst, float threshold, floa
         }
         bloomW_ = w; bloomH_ = h;
     }
+    // (a target drawn over whole: what it held isn't wanted, said so before its pass, or a tiled GPU reads it all back
+    // into its tiles first; 0.3.33, the first 30 s of a match in THE SQUARE at 77-88 a second with bloom, 90 without)
+    auto fresh = [&]() {
+        if (bloomReloads_) return;
+        const GLenum c = GL_COLOR_ATTACHMENT0;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &c);
+    };
     samplers();
     postState();
     glBindVertexArray(quad.vao);
@@ -3692,6 +4017,7 @@ void Renderer::bloom(GLuint src, int w, int h, GLuint dst, float threshold, floa
     glUniform2f(glGetUniformLocation(p, "uTexel"), 1.f / w, 1.f / h);
     glUniform1f(glGetUniformLocation(p, "uThreshold"), threshold);
     glBindFramebuffer(GL_FRAMEBUFFER, bloomFbo_[0]);
+    fresh();
     glViewport(0, 0, bloomLW_[0], bloomLH_[0]);
     glBindTexture(GL_TEXTURE_2D, src);
     glBindSampler(0, linear_);
@@ -3702,6 +4028,7 @@ void Renderer::bloom(GLuint src, int w, int h, GLuint dst, float threshold, floa
     GLint u = glGetUniformLocation(p, "uTexel");
     for (int i = 1; i < kBloomLevels; ++i) {
         glBindFramebuffer(GL_FRAMEBUFFER, bloomFbo_[i]);
+        fresh();
         glViewport(0, 0, bloomLW_[i], bloomLH_[i]);
         glUniform2f(u, 1.f / bloomLW_[i - 1], 1.f / bloomLH_[i - 1]);
         glBindTexture(GL_TEXTURE_2D, bloomTex_[i - 1]);

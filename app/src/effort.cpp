@@ -46,7 +46,7 @@ const float kShiftShare[kRegions] = {0, 0, 0, 0, 0, 0.15f, 0.85f};       // quic
 const char* const kRegionKey[kRegions] = {"workLeftArm", "workRightArm", "workShoulders", "workChest", "workBack",
                                           "workCore", "workLegs"};
 // effort.cfg's spans by level (0.3.30)
-const char* const kLevelKey[kLevels] = {"lesser", "standard", "harder", "custom"};
+const char* const kLevelKey[kLevels] = {"lesser", "standard", "harder", "custom", "classic"};
 // effort.cfg's version: 2 from 0.3.30, the hands' speeds held (a file before it: its FASTEST HAND and STRONGEST
 // THROW records were tracking jumps, left out once on reading it); 3 from 0.3.31, STANDARD the owner's save of
 // 2026-12-13 (a file before it: its STANDARD span was 0.3.30's, LIVELY WALLS alone, custom now: added into CUSTOM's)
@@ -184,7 +184,7 @@ const char* regionName(int r) {
 }
 
 const char* levelName(int lv) {
-    static const char* const k[kLevels] = {"LESSER", "STANDARD", "HARDER", "CUSTOM"};
+    static const char* const k[kLevels] = {"LESSER", "STANDARD", "HARDER", "CUSTOM", "CLASSIC"};
     return lv >= 0 && lv < kLevels ? k[lv] : "?";
 }
 

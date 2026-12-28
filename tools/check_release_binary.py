@@ -1,5 +1,5 @@
 """Refuses a release binary (the Quest library, the PC exe) that carries what players must never get (the owner,
-2026-11-18): the other game's name (The Crowd's own domain, aftersparc.com, aside), the private cross-play code, or
+2026-11-18): the other game's name (The Crowd's own domain, aftersparc.com, aside), a page only for the developers, or
 a folder path of the computer it was built on. Exit 1 with what was found.
 
 Usage: python -I tools/check_release_binary.py FILE [FILE ...]

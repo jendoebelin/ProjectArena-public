@@ -23,9 +23,19 @@ Third-party components shipped in the application:
    (Copyright (c) 2017 Sean Barrett): https://github.com/nothings/stb
 
 5. WebXR Input Profiles assets: the generic-hand, from which astrobleem made the hands of THE CONTROLLER IN YOUR HAND
-   (app/assets_open/hand_quest3.mdl, hand_live_left.mdl / .skw, hand_live_right.mdl / .skw)
+   (app/assets_open/hand_quest3.mdl, hand_live_left.mdl / .skw, hand_live_right.mdl / .skw), and the controllers' models
+   (app/assets_open/controllers/*.glb), from astrobleem's package of them: made lighter, with their colours only, and
+   moved into the game's hand
    Copyright (c) 2019 Amazon. Licensed under the MIT License (contrib/props/controllers/LICENSE-webxr-input-profiles.md)
    Source: https://github.com/immersive-web/webxr-input-profiles (packages/assets)
+   The controllers' models show their makers' trademarks, to show each device as it is; the licence does not grant
+   the use of those trademarks.
+
+6. libopus (v1.6.1), the decoder of the menu music
+   Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
+   Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon. Licensed under the 3-clause BSD licence (its text beside the
+   music in the builds, assets/music/libopus.txt): https://opus-codec.org/license/
+   Source: https://github.com/xiph/opus
 
 Licensed sounds shipped in the application (not part of this repository, not under its CC BY 4.0 asset licence):
 

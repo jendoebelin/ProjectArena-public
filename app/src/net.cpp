@@ -1,3 +1,4 @@
+#include "ctl_kinds.h"
 #include "net.h"
 #include <algorithm>
 #include <cstdio>
@@ -108,11 +109,15 @@ struct Reader {
 
 // a hand's tracked byte: 1 tracked, 3 tracked and bare (BARE HANDS, 0.3.29: older builds read anything but 0 as tracked),
 // 7 bare on RELEASE: SWING (0.3.29's third MOJO build: a game before it reads 7 as bare)
-static uint8_t trackedByte(const HandInput& hi) { return hi.tracked ? (hi.bare ? (hi.swing ? 7 : 3) : 1) : 0; }
+// bits 3 to 6: the kind of controller in it (0.3.33, EVERYONE'S OWN CONTROLLER: ctl_kinds.h; older builds pass over them)
+static uint8_t trackedByte(const HandInput& hi) {
+    return hi.tracked ? (hi.bare ? (hi.swing ? 7 : 3) : (uint8_t)(1 | ctlkind::valid(hi.ctl) << 3)) : 0;
+}
 static void readTracked(HandInput& hi, uint8_t b) {
     hi.tracked = b != 0;
     hi.bare = (b & 2) != 0 && hi.tracked;
     hi.swing = (b & 4) != 0 && hi.bare;
+    hi.ctl = hi.tracked && !hi.bare ? ctlkind::valid((b >> 3) & 15) : 0;
 }
 static void writeInput(Writer& w, const PlayerInput& in) {
     w.pose(in.head); w.put<uint8_t>(in.headTracked); w.put<uint8_t>(in.buttonA);
@@ -170,6 +175,23 @@ static void readPose(Reader& r, PlayerInput& in) {
     for (int h = 0; h < 2; ++h) { in.hand[h].grip = r.pose(); readTracked(in.hand[h], r.get<uint8_t>()); }
     in.avatar = r.get<AvatarDesc>();
     avatar::sanitize(in.avatar);
+}
+
+// THE FUSHIGI BALL (RoomInfo::Toy), 15 bytes: 0 none, else 1 + the hand (0, 1; 2 in the air); its place in millimetres
+constexpr int kToyBytes = 15;
+static void writeToy(Writer& w, const RoomInfo::Toy& t) {
+    w.put<uint8_t>(!t.on ? 0 : t.held == 0 ? 1 : t.held == 1 ? 2 : 3);
+    for (float v : {t.pos.x, t.pos.y, t.pos.z}) w.put<int16_t>((int16_t)std::lround(clampf(v, -32.f, 32.f) * 1000.f));
+    putQuat(w, t.q);
+}
+static RoomInfo::Toy readToy(Reader& r, const Pose& head) {   // (never far from its player, whatever the packet says)
+    RoomInfo::Toy t;
+    const uint8_t k = r.get<uint8_t>();
+    t.pos.x = r.get<int16_t>() / 1000.f; t.pos.y = r.get<int16_t>() / 1000.f; t.pos.z = r.get<int16_t>() / 1000.f;
+    t.q = getQuat(r);
+    t.on = r.ok && k >= 1 && k <= 3 && length(t.pos - head.p) < 2.f;
+    t.held = k == 1 ? 0 : k == 2 ? 1 : -1;
+    return t;
 }
 
 static void header(Writer& w, uint8_t type, uint32_t session, uint32_t seq) {
@@ -243,6 +265,14 @@ static bool readRoom(Reader& r, RoomInfo& ri, uint32_t& lastSeq) {
             RoomInfo::Addr x;
             x.id = r.get<uint32_t>(); x.vip = r.get<uint32_t>();
             if (r.ok && x.id && x.vip) n.addrs.push_back(x);
+        }
+    }
+    if (r.ok && r.p < r.e) {   // (hosts from 0.3.33: THE FUSHIGI BALLS out among the waiting players)
+        const uint8_t nt = r.get<uint8_t>();
+        for (uint8_t i = 0; i < nt && i < 8 && r.ok && r.e - r.p >= 1 + kToyBytes; ++i) {
+            const uint8_t k = r.get<uint8_t>();
+            const RoomInfo::Toy t = readToy(r, k < n.members.size() ? n.members[k].in.head : Pose{});
+            if (k < n.members.size()) n.members[k].toy = t;
         }
     }
     lastSeq = seq;
@@ -451,6 +481,7 @@ void Net::relaySend(uint8_t type, const void* body, int n) {
     if (n) std::memcpy(b + 21, body, n);
     rawSend(b, 21 + n, serverIp_, serverPort_);
 }
+
 
 uint64_t Net::muteCode(uint32_t session) const {
     const auto a = addrOf_.find(session);
@@ -711,6 +742,7 @@ void Net::join(uint32_t ip, bool play) {
     room_ = RoomInfo();
     takers_.clear();
     joinPlay_ = play;
+    joinRules_ = true;
     sendJoin(play);
     LOGI("net: joining host %s (%s)", ipStr(ip), play ? "play" : "room");
 }
@@ -893,7 +925,7 @@ static void writeState(Writer& w, const Game& g) {
         const int bank = g.tun.bankAssistNow();
         w.put<uint8_t>((uint8_t)((g.tun.wallsLivelyNow() ? 1 : 0) | (g.tun.wallGripNow() ? 2 : 0) | (bank << 2) |
                                  (g.tun.wallsClassicNow() ? 16 : 0) | (g.tun.curveAssistNow() ? 32 : 0) |
-                                 (g.tun.aimOffWallsNow() ? 64 : 0)));
+                                 (g.tun.aimOffWallsNow() ? 64 : 0) | (g.tun.aimSharpNow() ? 128 : 0)));   // (bit 7 SHARP, 0.3.33)
         if (bank > 0)
             for (int p = 0; p < 2; ++p) {
                 const Ball& b = g.pl[p].ball;
@@ -949,7 +981,7 @@ static void writeState(Writer& w, const Game& g) {
         const int bank = g.tun.bankAssistNow();
         w.put<uint8_t>((uint8_t)((g.tun.wallsLivelyNow() ? 1 : 0) | (g.tun.wallGripNow() ? 2 : 0) | (bank << 2) |
                                  (g.tun.wallsClassicNow() ? 16 : 0) | (g.tun.curveAssistNow() ? 32 : 0) |
-                                 (g.tun.aimOffWallsNow() ? 64 : 0)));
+                                 (g.tun.aimOffWallsNow() ? 64 : 0) | (g.tun.aimSharpNow() ? 128 : 0)));   // (bit 7 SHARP, 0.3.33)
         if (bank > 0)
             for (int p = 0; p < 4; ++p) {
                 const Ball& b = g.pl[p].ball;
@@ -996,9 +1028,27 @@ static void writeState(Writer& w, const Game& g) {
     w.put<uint8_t>(g.rulesRestarts);
     // (0.3.32, THE CLASSIC BALL as this match plays it: bit 0 BALL GROWTH: CLASSIC, bit 1 STRIKES: RETURNS ONLY, bit 2
     // RETURNS: HOMING. After the restarts' byte: older builds stop before it, and with an older player in the match
-    // every bit is 0 anyway (FAIR MATCHES))
+    // every bit is 0 anyway (FAIR MATCHES)). (0.3.33: bit 3 KNUCKLE RETURNS: CLASSIC, REGULATION in the byte above;
+    // bits 4 to 7 each player's ball JUGGLING. 0.3.32 reads bits 0 to 2)
+    uint8_t jug = 0;
+    for (int p = 0; p < g.np && p < 4; ++p)
+        if (g.pl[p].ball.juggling) jug |= (uint8_t)(16u << p);
     w.put<uint8_t>((uint8_t)((g.tun.ballGrowthNow() == 4 ? 1 : 0) | (g.tun.strikeSpeedNow() == 3 ? 2 : 0) |
-                             (g.tun.returnsHomingNow() ? 4 : 0)));
+                             (g.tun.returnsHomingNow() ? 4 : 0) | (g.tun.classicDeflectNow() ? 8 : 0) | jug));
+    // (0.3.33, THE CLASSIC THROW: bit 0 THROW POWER: CLASSIC, bit 1 STRIKES: THROWS AND RETURNS. After the classic
+    // ball's byte: older builds stop before it)
+    w.put<uint8_t>((uint8_t)((g.tun.classicThrowNow() ? 1 : 0) | (g.tun.strikeSpeedNow() == 4 ? 2 : 0)));
+    // (0.3.33, EVERYONE'S OWN CONTROLLER: each player's kind of controller, half a byte each, as both hands hold the same.
+    // After the classic throw's byte: older builds stop before it)
+    {
+        uint8_t two[2] = {0, 0};
+        for (int p = 0; p < g.np && p < 4; ++p) {
+            const HandInput* h = g.pl[p].in.hand;
+            const int k = h[1].tracked && !h[1].bare && h[1].ctl ? h[1].ctl : h[0].tracked && !h[0].bare ? h[0].ctl : 0;
+            two[p >> 1] |= (uint8_t)(ctlkind::valid(k) << (4 * (p & 1)));
+        }
+        for (int i = 0; i < (g.np + 1) / 2; ++i) w.put<uint8_t>(two[i]);
+    }
 }
 
 // Events ride at the front of every STATE packet: the last ~0.3 s of events with consecutive ids, so a lost or
@@ -1102,7 +1152,7 @@ static bool readState(Reader& r, Game& g, int localIndex) {
         const uint8_t o = r.get<uint8_t>();
         g.tun.maiden = (o & 1) != 0;
         g.tun.aimAssist = (o >> 1) & 3;
-        g.tun.strikeZone = std::min(2, (o >> 3) & 3);
+        g.tun.strikeZone = (o >> 3) & 3;   // (3 CLASSIC: hosts from 0.3.33, only with every game 0.3.33)
         g.tun.ballGrowth = (o >> 5) & 3;
     }
     g.tun.advancedRoundsToWin = 2;   // (ROUNDS, hosts from 0.3.21; older: BEST OF 3)
@@ -1113,7 +1163,7 @@ static bool readState(Reader& r, Game& g, int localIndex) {
     // keeps its own: only how the ball looks and feels)
     if (np == 2 && r.ok && r.e - r.p >= 1) g.tun.ballFeel = r.get<uint8_t>() & BALL_FEEL_ALL;
     g.tun.wallsLively = g.tun.wallGrip = false; g.tun.bankAssist = 0;   // (BOUNCES, hosts from 0.3.22; older: STANDARD)
-    g.tun.wallsClassic = g.tun.curveAssist = g.tun.aimOffWalls = false;   // (CLASSIC, CURVE ASSIST, AIM OFF WALLS: hosts from 0.3.27)
+    g.tun.wallsClassic = g.tun.curveAssist = g.tun.aimOffWalls = g.tun.aimSharp = false;   // (CLASSIC, CURVE ASSIST, AIM OFF WALLS: hosts from 0.3.27)
     if (np == 2 && r.ok && r.e - r.p >= 1) {
         const uint8_t o = r.get<uint8_t>();
         g.tun.wallsLively = (o & 1) != 0;
@@ -1122,6 +1172,7 @@ static bool readState(Reader& r, Game& g, int localIndex) {
         g.tun.wallsClassic = (o & 16) != 0;
         g.tun.curveAssist = (o & 32) != 0;
         g.tun.aimOffWalls = (o & 64) != 0;
+        g.tun.aimSharp = (o & 128) != 0;   // (0.3.33)
     }
     for (int p = 0; p < np && p < 2; ++p) {   // (BANK ASSIST: each ball's turn still to come, the host's)
         Ball& b = g.pl[p].ball;
@@ -1195,6 +1246,7 @@ static bool readState(Reader& r, Game& g, int localIndex) {
             g.tun.wallsClassic = (o & 16) != 0;   // (0.3.27)
             g.tun.curveAssist = (o & 32) != 0;
             g.tun.aimOffWalls = (o & 64) != 0;
+            g.tun.aimSharp = (o & 128) != 0;
             const float most = 2.4f * 0.017453293f;   // (never more than HIGH's 2.4 degrees)
             for (int p = 0; p < 4 && g.tun.bankAssist > 0 && r.ok && r.e - r.p >= 7; ++p) {
                 Ball& b = g.pl[p].ball;
@@ -1232,11 +1284,28 @@ static bool readState(Reader& r, Game& g, int localIndex) {
     // (THE CLASSIC BALL, hosts from 0.3.32; an older host: none, so BALL GROWTH and STRIKES as the bytes above say and
     // RETURNS: STRAIGHT)
     g.tun.returnsHoming = false;
+    for (int p = 0; p < kMaxPlayers; ++p) g.pl[p].ball.juggling = false;
     if (r.ok && r.e - r.p >= 1) {
         const uint8_t o = r.get<uint8_t>();
         if (o & 1) g.tun.ballGrowth = 4;
         if (o & 2) g.tun.strikeSpeed = 3;
         g.tun.returnsHoming = (o & 4) != 0;
+        if (o & 8) g.tun.knuckleReturns = 4;   // (KNUCKLE RETURNS: CLASSIC, hosts from 0.3.33)
+        for (int p = 0; p < np && p < 4; ++p) g.pl[p].ball.juggling = ((o >> (4 + p)) & 1) && g.pl[p].ball.state == BallState::Flying;
+    }
+    // (THE CLASSIC THROW, hosts from 0.3.33; an older host: none, so THROW POWER and STRIKES as the bytes above say)
+    if (r.ok && r.e - r.p >= 1) {
+        const uint8_t o = r.get<uint8_t>();
+        if (o & 1) g.tun.throwPower = 4;
+        if (o & 2) g.tun.strikeSpeed = 4;
+    }
+    // (EVERYONE'S OWN CONTROLLER, hosts from 0.3.33; an older host: not known)
+    for (int i = 0; i < (np + 1) / 2; ++i) {
+        const uint8_t o = r.ok && r.e - r.p >= 1 ? r.get<uint8_t>() : 0;
+        for (int p = 2 * i; p < std::min(np, 2 * i + 2); ++p) {
+            if (p == localIndex) continue;
+            for (HandInput& hi : g.pl[p].in.hand) hi.ctl = hi.tracked && !hi.bare ? ctlkind::valid((o >> (4 * (p & 1))) & 15) : 0;
+        }
     }
     return r.ok;
 }
@@ -1267,15 +1336,17 @@ uint8_t Net::wantBots() const {   // the empty places a bot plays (two players: 
     return m;
 }
 
-void Net::freeSpot(Member& m) {   // the lowest holding-area spot no other waiting member stands on
-    // (a room for four: eight spots, four on each side, so a full room with nobody playing has room for all; owner,
-    // 2026-11-02)
-    const int n = np_ == 4 ? 8 : 4;
-    bool used[8] = {false, false, false, false, false, false, false, false};
+// a holding-area spot for someone now waiting: the one they had if it is free, else the lowest free one. Those already
+// standing keep theirs (until 0.3.33 a newcomer was given the first one and whoever stood there was moved along: the
+// owner, 2026-12-26, "players look wrong locations in room"). Eight spots: a room for four has four on each side (owner,
+// 2026-11-02), a room for two four more between its four (both players and four waiting, after a match)
+void Net::freeSpot(Member& m) {
+    bool used[8] = {};
     for (const Member& o : members_)
-        if (&o != &m && !inTank(o.id)) used[o.spot % n] = true;
-    if (m.spot < n && !used[m.spot]) return;
-    for (int s = 0; s < n; ++s) if (!used[s]) { m.spot = (uint8_t)s; return; }
+        if (&o != &m && o.stands && !inTank(o.id)) used[o.spot & 7] = true;
+    m.spot &= 7;
+    for (int s = 0; used[m.spot] && s < 8; ++s) if (!used[s]) m.spot = (uint8_t)s;
+    m.stands = !used[m.spot];
 }
 
 // humans fill slot 0 first; one human plays the bot; any change of who is in the tank restarts the match.
@@ -1284,11 +1355,12 @@ void Net::compactTank(Game& g, bool reset, bool nextOne) {
     np_ = g.tun.players == 4 ? 4 : 2;
     expRoom_ = g.tun.expRoom;
     for (int p = np_; p < kMaxPlayers; ++p)   // (fewer places: those beyond them go back to waiting)
-        if (slot_[p]) { if (Member* m = member(slot_[p])) freeSpot(*m); slot_[p] = 0; }
+        slot_[p] = 0;
     int k = 0;   // the people in the first places, in order
     if (np_ == 2)
         for (int p = 0; p < np_; ++p) if (slot_[p]) { const uint32_t id = slot_[p]; slot_[p] = 0; slot_[k++] = id; }
-    for (Member& m : members_) if (!inTank(m.id)) freeSpot(m);
+    for (Member& m : members_) if (inTank(m.id)) m.stands = false;
+    for (Member& m : members_) if (!inTank(m.id) && !m.stands) freeSpot(m);
     if (reset) {
         if (np_ == 4 && g.tun.teamMode == TEAMS_3V1 && nextOne) {   // (online: the host is THE ONE, or the corner the host
             const int me = localSlot();                                //  picked, or it goes round; a host not playing:
@@ -1351,6 +1423,7 @@ void Net::hostRoomInfo() {
         if (inTank(m.id)) continue;
         RoomInfo::Member rm;
         rm.id = m.id; rm.role = RoomInfo::WAITING; rm.spot = m.spot; rm.in = m.in;
+        rm.toy = m.local ? localToy_ : m.toy;
         auto q = std::find(queue_.begin(), queue_.end(), m.id);
         rm.queuePos = q == queue_.end() ? -1 : (int8_t)(q - queue_.begin());
         room_.members.push_back(rm);
@@ -1483,6 +1556,18 @@ void Net::sendRoom() {
             w.put<uint8_t>((uint8_t)n);
             for (size_t i = 0; i < n; ++i) { w.put(v[i].id); w.put(v[i].vip); }
         }
+    }
+    // (0.3.33: THE FUSHIGI BALLS out among the waiting players, as many as fit; none out, nothing sent. At home no
+    // addresses, so their count goes first as 0)
+    std::vector<uint8_t> toys;
+    for (size_t i = 0; i < room_.members.size() && i < 8; ++i)
+        if (room_.members[i].toy.on && room_.members[i].in.headTracked) toys.push_back((uint8_t)i);
+    const size_t used = w.b.size() + (online_ ? 0 : 1) + 1;
+    if (!toys.empty() && used + 1 + kToyBytes <= 1200) {
+        if (!online_) w.put<uint8_t>(0);
+        const size_t n = std::min(toys.size(), (1200 - used) / (1 + kToyBytes));
+        w.put<uint8_t>((uint8_t)n);
+        for (size_t i = 0; i < n; ++i) { w.put<uint8_t>(toys[i]); writeToy(w, room_.members[toys[i]].toy); }
     }
     for (const Member& m : members_) if (!m.local) sendTo(w.b.data(), (int)w.b.size(), m.ip, kPort);
     for (const Spectator& sp : spectators_) sendTo(w.b.data(), (int)w.b.size(), sp.ip, kPort);
@@ -1691,12 +1776,12 @@ void Net::promote(Game& g, bool oldStays, uint32_t oldIp, uint32_t oldId) {
     const RoomInfo::Member* none = nullptr;
     auto was_ = [&](uint32_t id) { for (const RoomInfo::Member& rm : was.members) if (rm.id == id) return &rm; return none; };
     Member me; me.id = session_; me.local = true; me.seen = now_; me.active = now_;
-    if (const RoomInfo::Member* rm = was_(session_)) me.spot = rm->spot;
+    if (const RoomInfo::Member* rm = was_(session_)) { me.spot = rm->spot; me.stands = true; }
     members_.push_back(me);
     auto add = [&](uint32_t id, uint32_t ip, const char* nm) {
         if (!id || !ip || id == session_ || member(id)) return;
         Member m; m.id = id; m.ip = ip; m.active = now_; m.back = false;
-        if (const RoomInfo::Member* rm = was_(id)) { m.spot = rm->spot; m.in = rm->in; }   // (where they stood, till they're back)
+        if (const RoomInfo::Member* rm = was_(id)) { m.spot = rm->spot; m.stands = true; m.in = rm->in; }   // (where they stood, till they're back)
         for (int p = 0; p < kMaxPlayers; ++p) if (was.slot[p] == id && p < g.np) m.in = g.pl[p].in;
         m.seen = now_ + kResumeWait - kMemberTimeout;   // (time to find us: they go when that runs out)
         if (nm) std::memcpy(m.name, nm, 16);
@@ -1879,11 +1964,15 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
     }
     bool gotState = false;
     uint8_t buf[2048];
+    int strays = 0;
+    (void)strays;
     for (;;) {
         sockaddr_in from{}; socklen_t fl = sizeof from;
         int n = sock_ >= 0 ? (int)recvfrom(sock_, (char*)buf, sizeof buf, 0, (sockaddr*)&from, &fl) : -1;
 #ifdef _WIN32
-        if (n < 0 && WSAGetLastError() != WSAEWOULDBLOCK) continue;   // a stray ICMP error: keep reading
+        // a stray ICMP error: keep reading. Not for ever (until 0.3.33 it was): with no socket, or the PC's network gone,
+        // every read fails and the game froze here
+        if (n < 0 && sock_ >= 0 && WSAGetLastError() != WSAEWOULDBLOCK && ++strays < 64) continue;
 #endif
         if (n <= 0) break;
         if (now_ < deafUntil_) continue;   // (deafen: tests)
@@ -2084,7 +2173,7 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
             }
             if (m) {
                 m->lastSeen = now_;
-                if (type == MSG_ROOM) { if (readRoom(r, m->room, m->lastRoomSeq)) learnAddrs(m->room); }
+                if (type == MSG_ROOM) { if (readRoom(r, m->room, m->lastRoomSeq)) { learnAddrs(m->room); m->people.arrived(m->room, now_); } }
                 else {
                     readEvents(r, m->lastEventId, m->events);
                     if (m->events.size() > 64) m->events.erase(m->events.begin(), m->events.end() - 64);
@@ -2170,6 +2259,8 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
                 if (r.ok && r.e - r.p >= (long)sizeof(double)) {
                     const double ct = r.get<double>();
                     Member& m = *fromMember;
+                    m.toy = {};   // (THE FUSHIGI BALL, 0.3.33: after the clock, only while it is out)
+                    if (r.ok && r.e - r.p >= kToyBytes) m.toy = readToy(r, m.in.head);
                     if (std::isfinite(ct)) {
                         if (m.clockSet) m.clockOff -= (now_ - m.clockAt) * 0.005;   // (clocks drift a little)
                         const double off = ct - now_;
@@ -2292,7 +2383,7 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
             peerSession_ = session;
             peerSeen_ = now_;
             if (migrating_) arrived();
-            if (readRoom(r, room_, lastRoomSeq_)) learnAddrs(room_);
+            if (readRoom(r, room_, lastRoomSeq_)) { learnAddrs(room_); people_.arrived(room_, now_); }
         } else if (type == MSG_STATE && fromHost) {
             peerSession_ = session;   // the host's session, learned from its beacon or first snapshot
             peerSeen_ = now_;
@@ -2434,7 +2525,9 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
                 m.smooth.arrived(m.game, now_);   // (SMOOTH VIEWS WHILE WAITING: spectators too)
                 for (const LanGame& lg : games_) if (lg.ip == m.ip) std::memcpy(m.name, lg.name, sizeof m.name);
             }
+            m.game.guestFrame(-1, dt);   // (its clock runs between snapshots: shield casters extend for who watches)
             m.smooth.apply(m.game, now_);
+            m.people.apply(m.room, now_);
         }
         matches_.erase(std::remove_if(matches_.begin(), matches_.end(), [&](const SpecMatch& m) { return now_ - m.lastSeen > 4.0; }),
                        matches_.end());
@@ -2594,7 +2687,7 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
         }
         if (rotateRule && g.match == MatchState::MatchSummary)   // no skipping the rotation with A (A is READY before a match)
             for (int p = 0; p < kMaxPlayers; ++p) in[p].buttonA = false;
-        if (!humans()) return false;   // empty tank: the arena idles until someone queues
+        if (!humans()) { sendIdleState(g); return false; }   // empty tank: the arena idles until someone queues
         if (resumeWait_ > 0) {   // a match taken over: paused until its players have found us (or the wait is up)
             bool all = true;
             for (int p = 0; p < np_; ++p) if (const Member* m = member(slot_[p])) all &= m->back;
@@ -2612,12 +2705,14 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
     case Mode::Client: {
         // the snapshots do not say who is a bot: take it from the room (only slot 1 can be the host's bot). A flag
         // left over from practice or the lobby made the host flicker between its own look and the bot's, unsmoothed.
+        if (joinRules_) listedRules(g);
         for (int p = 0; p < kMaxPlayers; ++p) g.pl[p].isBot = room_.isBot(p);
         if (localSlot() < 0)
             for (const LanGame& lg : games_) if (lg.ip == peerIp_ && now_ - lg.seen < 3.0) g.tun.advanced = lg.advanced;
         if (peerIp_) {   // (none while we look for where our room went)
             Writer w; header(w, MSG_INPUT, session_, ++seq_); writeInput(w, local);
             w.put(now_);   // HAND TIMES: when this was taken, on our clock (older hosts stop reading before it)
+            if (localToy_.on && localSlot() < 0) writeToy(w, localToy_);   // (THE FUSHIGI BALL, waiting: older hosts stop before it)
             sendTo(w.b.data(), (int)w.b.size(), peerIp_, kPort);
         }
         const bool known = localSlot() >= 0 ||
@@ -2638,9 +2733,11 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
         } else {
             smooth_.reset();
         }
+        people_.apply(room_, now_);   // (SMOOTH PEOPLE WAITING: the tank's players see them too)
         g.events.swap(pendingEvents_);
         pendingEvents_.clear();
         if (s >= 0) g.pl[s].in = local;
+        bool looked = false;
         if (ahead) {
             // how far: to where the host's clock will be when what I do now reaches it. Its snapshots say its clock;
             // the quickest of them tells how its clock runs against ours (a late packet only looks further behind),
@@ -2655,8 +2752,9 @@ bool Net::exchange(const PlayerInput& local, PlayerInput* in, Game& g, float dt,
                 hostOff_ -= dt * 0.005;   // (clocks drift a little: the quickest packets keep it honest)
                 lead = (float)(now_ + hostOff_ - g.ahead.snapNow) + pingAvg_ / 1000.f;
             }
-            g.lookAhead(s, lead, dt);
+            looked = g.lookAhead(s, lead, dt);
         }
+        if (!looked) g.guestFrame(s, dt);   // (the clock, my hands and the ball in my hand, without it too)
         (void)in;
         if (migrating_) {   // HOST HANDOFF: knocking on the new host's door until it answers (or the next one's)
             // one of the people in line already hosts the room (its beacon says so): straight there
@@ -2736,6 +2834,38 @@ bool Net::slowStateDue(double now, double& last) {
     last += gap;
     if (now - last >= gap) last = now;   // (the first, or after a stall: from now, not a burst to catch up)
     return true;
+}
+
+// AN EMPTY TANK'S ARENA (0.3.33; the owner and ASTROBLEEM, 2026-12-26: straight from FIREBALL BLITZ practice into a SQUARE
+// room with nobody in its tank, one stood beside FIREBALL BLITZ's arena and the other saw them out of place). Snapshots
+// say which arena a room has, and none went out while its tank was empty: whoever came in kept the arena they last
+// played. Now one goes out twice a second (older games read it too), and a game that joins starts from the room's row
+// in the list (older hosts send that as well)
+void Net::sendIdleState(const Game& g) {
+    if (now_ - lastIdleState_ < 0.5) return;
+    lastIdleState_ = now_;
+    while (!eventLog_.empty() && now_ - eventLog_.front().t > 0.3) eventLog_.pop_front();
+    Writer w; header(w, MSG_STATE, session_, ++seq_); writeEvents(w, eventLog_); writeState(w, g);
+    for (const Member& m : members_) if (!m.local) sendTo(w.b.data(), (int)w.b.size(), m.ip, kPort);
+    for (const Spectator& sp : spectators_) sendTo(w.b.data(), (int)w.b.size(), sp.ip, kPort);
+}
+
+void Net::listedRules(Game& g) {
+    joinRules_ = false;
+    for (const LanGame& lg : games_) {
+        if (lg.ip != peerIp_) continue;
+        Tunables& t = g.tun;
+        t.experimental = lg.experimental; t.expRoom = lg.expRoom; t.players = lg.players == 4 ? 4 : 2; t.teamMode = lg.teamMode;
+        t.advanced = lg.advanced; t.shields = lg.shields; t.knuckleMode = lg.knuckleMode;
+        t.basicMatchTime = std::min(3600.f, lg.matchTime); t.advancedRoundTime = std::min(3600.f, lg.roundTime);
+        g.resetWithBots((1u << t.players) - 1u);   // (nothing of the match just left: an empty tank until the host's comes)
+        // FIREBALL BLITZ moved the places round its ring, and this reset does while its collision is still in use: the
+        // room's own again (a FIREBALL BLITZ room's ring comes with the host's first snapshot, which asks for ringMask 0)
+        const Tunables def;
+        for (int p = 0; p < kMaxPlayers; ++p) { t.start[p] = def.start[p]; t.spawner[p] = def.spawner[p]; }
+        g.ringMask = 0;
+        return;
+    }
 }
 
 void Net::sendState(const Game& g) {

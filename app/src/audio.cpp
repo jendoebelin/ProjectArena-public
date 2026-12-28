@@ -169,7 +169,7 @@ void Audio::mix(float* out, int frames) {
             g += (want - g) * 0.00005f;   // (about a second to its level)
             if (want <= 0.f && g < 1e-4f) { g = 0.f; break; }
             float l, r;
-            if (!self->musicPlay_.frame(l, r)) { self->musicReady_ = false; break; }   // (a broken file: no music)
+            if (!self->musicFrame(l, r)) { self->musicReady_ = false; break; }   // (a broken file: no music)
             const float k = g * self->duck_;
             out[f * 2] += l * k;
             out[f * 2 + 1] += r * k;
@@ -252,6 +252,20 @@ bool Audio::init() {
 void Audio::loadMusic(const std::string& asset) {
     if (musicThread_.joinable() || musicReady_) return;
     musicThread_ = std::thread([this, asset]() {
+#ifdef PA_MUSIC_OPUS
+        // (0.3.33: the track as Opus, about a third of the WAV's size; astrobleem's player, arena_opus.h. A build has one
+        // of the two (build.sh, build_pc.bat): the WAV below where it has no Opus, or one that doesn't read)
+        const std::string small = asset.substr(0, asset.rfind('.')) + ".opus";
+        if (assetRead(small, musicFile_)) {
+            if (musicOpus_.start(musicFile_.data(), musicFile_.size())) {
+                musicReady_.store(true, std::memory_order_release);
+                LOGI("music: %s (%zu bytes)", small.c_str(), musicFile_.size());
+                return;
+            }
+            LOGW("music: %s can't be played", small.c_str());
+            musicFile_.clear();
+        }
+#endif
         if (!assetRead(asset, musicFile_)) return;   // (a build without it: no music)
         ima::Wav w;
         if (!ima::parseWav(musicFile_.data(), musicFile_.size(), w) || (w.rate != 24000 && w.rate != 48000)) {
@@ -292,6 +306,7 @@ void Audio::resume() { paused_ = false; }
 #endif
 
 void Audio::play(const std::string& name, float gain, float pan, bool loop, bool duck, const SoundShape& shape) {
+    ++asked;
     const Clip* c = get(name);
     if (!c || !outOn_) return;
     float l = gain * std::sqrt(0.5f * (1 - pan)), r = gain * std::sqrt(0.5f * (1 + pan));
