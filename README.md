@@ -83,3 +83,5 @@ Install: `docs/INSTALL.md`. Build: `docs/BUILD.md`. Running a server: `docs/SERV
 ## License
 
 Code: MIT (`LICENSE`). Art and sound: CC BY 4.0 (`LICENSE-ASSETS.md`). Third-party notices: `NOTICE.txt`.
+
+The downloads also include licensed music and a cross-play part that are not in this repository.
