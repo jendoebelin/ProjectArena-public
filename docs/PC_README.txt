@@ -36,6 +36,9 @@ Controls
   Left grip      push to talk
 
 If the game does not start, open %APPDATA%\ProjectArena\projectarena_log.txt (it says what went wrong).
+If your PC has two graphics cards and the headset stays on "Waiting" while the window on the desktop shows the game, the
+two are on different cards. The game says so when it can tell. To fix it: Windows Settings > System > Display >
+Graphics, add ProjectArena.exe, choose the headset's card, then restart SteamVR (or Link) and the game.
 Clips you save from a replay (REPLAYS > MY REPLAYS) are in your Videos folder, Videos\Project Arena; score cards in
 Pictures\Project Arena.
 

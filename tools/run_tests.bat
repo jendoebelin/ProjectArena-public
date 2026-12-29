@@ -14,6 +14,14 @@ cl /nologo /std:c++17 /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fe"%ROOT%\build\t
 rem BARE HANDS on a PC (pc\pc_hands.h)
 cl /nologo /std:c++17 /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fe"%ROOT%\build\tests\test_pchands.exe" /Fo"%ROOT%\build\tests\\" "%ROOT%\app\tests\test_pchands.cpp" || exit /b 1
 "%ROOT%\build\tests\test_pchands.exe" || exit /b 1
+rem THE VIDEO CARD the game is on (pc\gpu_card.h)
+cl /nologo /std:c++17 /O2 /EHsc /W3 /Fe"%ROOT%\build\tests\test_gpucard.exe" /Fo"%ROOT%\build\tests\\" "%ROOT%\app\tests\test_gpucard.cpp" || exit /b 1
+"%ROOT%\build\tests\test_gpucard.exe" || exit /b 1
+rem what hangs from a head (hair, bandana, tail, earrings): still on a still head, no jumps (the swing cut out of main.cpp)
+if not exist "%ROOT%\build\tests\swing" mkdir "%ROOT%\build\tests\swing"
+python -I "%ROOT%\tools\cut_swing.py" "%ROOT%\app\src\main.cpp" "%ROOT%\build\tests\swing\swing.inc" || exit /b 1
+cl /nologo /std:c++17 /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /I"%ROOT%\build\tests\swing" /Fe"%ROOT%\build\tests\test_swing.exe" /Fo"%ROOT%\build\tests\swing\\" "%ROOT%\app\tests\test_swing.cpp" "%ROOT%\app\src\avatar.cpp" "%ROOT%\app\src\game.cpp" || exit /b 1
+"%ROOT%\build\tests\test_swing.exe" "%ROOT%\app\assets_open" || exit /b 1
 rem the packed assets (0.3.28): the game's readers against the packing tools' own files and their Python copies
 python -I "%ROOT%\tools\make_pack_fixtures.py" "%ROOT%\build\tests\packed" || exit /b 1
 cl /nologo /std:c++17 /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fe"%ROOT%\build\tests\test_packed.exe" /Fo"%ROOT%\build\tests\\" "%ROOT%\app\tests\test_packed.cpp" || exit /b 1

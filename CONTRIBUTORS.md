@@ -43,6 +43,8 @@ each is credited here, and as the author of a credit commit, so GitHub lists the
 - **Two fabrics** (0.3.33, shared folder): the stretch and plain weave textures that several outfits' clothes are drawn with.
 - **The Opus music player** (0.3.33, shared folder): the menu music at a third of its size.
 - **The team-colour rim light** (issue #37, 0.3.33): the finding that it lit plain fabric and the skin under the jaw.
+- **PCs with two graphics cards** (0.3.33.1, shared folder): the fault found and measured (the game on one card, the headset
+  on the other), the two hints that ask for the strong card, and the message when the headset's software refuses the game's.
 
 ## grantponting
 

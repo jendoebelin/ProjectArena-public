@@ -974,7 +974,7 @@ void main() {
     // (CODE RAIN's dissolve: how many of the pixel's samples it keeps, the first 0 to 4 of them, so a pixel is a quarter,
     // half or three quarters see-through, smooth; the owner's headset video, 2026-12-15: alpha to coverage's own pattern
     // of dots showed at the leg's end. Without sample masks (a GPU without the extension): alpha to coverage as before)
-#if defined(GL_OES_sample_variables) && defined(PA_DISSOLVE)   // (only the DISSOLVE programs: Renderer::initDissolve)
+#if defined(PA_DISSOLVE) && (defined(GL_OES_sample_variables) || __VERSION__ >= 320)   // (only the DISSOLVE programs: Renderer::initDissolve)
     gl_SampleMask[0] = gCover < 1.0 ? (1 << int(gCover * float(gl_NumSamples) + 0.5)) - 1 : -1;   // (every pixel writes it: else undefined; the samples there are, 4X, 2X or none)
 #else
     if (gCover < 1.0) oColor.a = (uSolidA > 0.5 ? oColor.a : 1.0) * gCover;
@@ -2119,16 +2119,31 @@ bool Renderer::initAvLight() {
 bool Renderer::initDissolve(int av) {
     disTried_[av] = true;
     const std::string defs = std::string("#define PA_DISSOLVE 1\n") + (av ? "#define PA_AVLIGHT 1\n" : "") + kHeadsetDefs;
-    const std::string vs = withDefs(kVS, defs), fs = withDefs(kFS, defs);
-    GLuint p = glCreateProgram();
-    const GLuint v = compile(GL_VERTEX_SHADER, vs.c_str()), f = compile(GL_FRAGMENT_SHADER, fs.c_str());
-    if (v) glAttachShader(p, v);
-    if (f) glAttachShader(p, f);
-    glLinkProgram(p);
-    if (v) glDeleteShader(v);
-    if (f) glDeleteShader(f);
+    std::string vs = withDefs(kVS, defs), fs = withDefs(kFS, defs);
+    GLuint p = 0, v = 0, f = 0;
     GLint ok = 0;
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    auto make = [&] {
+        p = glCreateProgram();
+        v = compile(GL_VERTEX_SHADER, vs.c_str());
+        f = compile(GL_FRAGMENT_SHADER, fs.c_str());
+        if (v) glAttachShader(p, v);
+        if (f) glAttachShader(p, f);
+        glLinkProgram(p);
+        if (v) glDeleteShader(v);
+        if (f) glDeleteShader(f);
+        glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    };
+    make();
+#ifdef _WIN32
+    // (AMD's PC driver says it has the extension and then doesn't know gl_SampleMask (astrobleem's log, 2026-12-28); in
+    // GLSL ES 3.20 the variable is the language's own. Asked for only once the first way has failed)
+    if (!ok || !v || !f) {
+        glDeleteProgram(p);
+        for (std::string* q : {&vs, &fs}) q->replace(0, q->find('\n'), "#version 320 es");
+        LOGI("code rain: dissolve program %d again, as GLSL ES 3.20", av);
+        make();
+    }
+#endif
     const int was = mainCur_;
     if (!ok || !v || !f) {
         char buf[2048] = "";

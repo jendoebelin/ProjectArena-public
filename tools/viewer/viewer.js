@@ -1144,7 +1144,7 @@ function partsOf(look) {
   // FACIAL HAIR (0.3.27): fitted to each face, skinned as the head is, in the hair colour; none under a mask
   if (look.facialhair && !look.mask && !machine) add(`av_fhair_${look.facialhair}_${fk}`, 'skin', 'FACIAL HAIR', { neon });
   if (look.visor && !machine) add(`av_visor_${look.visor}_${fk}`, 'head', 'FACE SHIELD');
-  if (look.mask && !machine) add(`av_mask_${look.mask}_${fk}`, 'head', 'MASK');
+  if (look.mask && !machine) add(`av_mask_${look.mask}_${fk}`, look.mask === 6 ? 'skin' : 'head', 'MASK');   // (SUGAR SKULL bends with the head, 0.3.33's fix)
   if (look.mask === 4 && !machine) add(`av_mask_4t_${b}`, 'head', 'MASK', { hair: true });   // (the BANDANA's tails)
   if (look.suit === 18) add(`av_top_18e_${b}`, 'head', 'SUIT', { hair: true });  // (the dress's hoop earrings)
   for (let h = 0; h < 2; h++) {

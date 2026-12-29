@@ -103,6 +103,7 @@ bool xrLoaderInit();   // pc/xr_loader.cpp
 #include "pc/webcam.h"        // the selfie overlay's webcam (PC only)
 #include "pc/updater.h"       // UPDATE NOW (PC only)
 #include "pc/ctl_model_ext.h" // the controllers' models from SteamVR (PC only)
+#include "pc/gpu_card.h"      // which video card the game and the headset are on (PC only)
 #endif
 #if __has_include("servers_default.h")
 #include "servers_default.h"   // generated at build time (tools/write_servers_header.py)
@@ -502,6 +503,8 @@ struct App {
     bool ptBlend = false;
     // ... or, over Steam Link, SteamVR shows the room wherever the picture is its key colour, once the player has set that
     // up for this game (pc/steamvr_info.h, its file looked at every 3 s: watchSteamVR; the page tells how: PT_SETUP)
+    gpucard::Cards cards;           // THE VIDEO CARD: the game's and the headset's (pc/gpu_card.h)
+    bool hasCardQuery = false;
     bool steamVR = false, ptKeyOffer = false;
     int ptKey = 0, ptKeyMade = -1;
     GLuint ptKeyTex = 0;
@@ -1197,7 +1200,7 @@ struct App {
     // (reach: how far the chain's hair hangs past its last point, a multiple of the last segment; tools/hair_reach.py)
     struct SwingChain { float k = 110, c = 7, follow = 0.35f, limitCos = 0.26f, reach = 1.f; int n = 0, bone0 = 1; Vec3 R[7]; float rmin[7] = {}; };
     struct SwingRig { int id = 0; bool exits = false; Vec3 centre{0, 0, 0}; std::vector<SwingChain> chains; };
-    struct SwingState { bool init = false; double t = 0; Pose head; Vec3 X[6][7], V[6][7]; };   // (head: at the last step)
+    struct SwingState { bool init = false; double t = 0; Pose head; Vec3 X[6][7], V[6][7]; float fold[6][7] = {}; };   // (head: at the last step)
     std::map<std::string, SwingRig> swingRigs;
     std::map<std::string, SwishShape> swishShapes;   // TENNIS SKIRT / KILT: each skirt's sway shape (<model>.swish)
     float shotSwish[3] = {0, 0, 0};   // (pictures, --swish X Z TWIST: every skirt swung this much)
@@ -2174,6 +2177,26 @@ static bool initInstance(App& a) {
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 34);
     ci.enabledExtensionCount = (uint32_t)enable.size();
     ci.enabledExtensionNames = enable.data();
+#ifdef _WIN32
+    // THE VIDEO CARD: the headset's is asked through D3D11's extension (nothing is drawn with it). Only where it is offered,
+    // and left out again if the instance won't start with it: a PC that started before starts as it did
+    for (auto& e : exts) a.hasCardQuery |= !strcmp(e.extensionName, gpucard::kExt);
+    if (a.hasCardQuery) {
+        std::vector<const char*> more = enable;
+        more.push_back(gpucard::kExt);
+        ci.enabledExtensionCount = (uint32_t)more.size();
+        ci.enabledExtensionNames = more.data();
+        const XrResult r = xrCreateInstance(&ci, &a.instance);
+        if (XR_FAILED(r)) {
+            LOGW("video card: no start with the question about the headset's (%d), again without it", (int)r);
+            a.hasCardQuery = false;
+            a.instance = XR_NULL_HANDLE;
+            ci.enabledExtensionCount = (uint32_t)enable.size();
+            ci.enabledExtensionNames = enable.data();
+        }
+    }
+    if (!a.hasCardQuery)
+#endif
     XR_CHECK(xrCreateInstance(&ci, &a.instance));
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
     xrGetInstanceProperties(a.instance, &ip);
@@ -2684,6 +2707,7 @@ static bool initSession(App& a) {
     gb.config = a.config;
     gb.context = a.context;
 #else
+    a.cards = gpucard::look(a.instance, a.system, a.hasCardQuery);   // (before OpenGL's own requirements: those come last)
     PFN_xrGetOpenGLGraphicsRequirementsKHR getReq = nullptr;
     xrGetInstanceProcAddr(a.instance, "xrGetOpenGLGraphicsRequirementsKHR", (PFN_xrVoidFunction*)&getReq);
     XrGraphicsRequirementsOpenGLKHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR};
@@ -2696,7 +2720,14 @@ static bool initSession(App& a) {
     XrSessionCreateInfo sc{XR_TYPE_SESSION_CREATE_INFO};
     sc.next = &gb;
     sc.systemId = a.system;
+#ifdef _WIN32
+    const XrResult xrCreateSessionResult = xrCreateSession(a.instance, &sc, &a.session);
+    a.cards.refused = xrCreateSessionResult == XR_ERROR_GRAPHICS_DEVICE_INVALID;
+    if (a.cards.refused) LOGE("video card: the headset's software refused the game's, %s", a.cards.game.name.c_str());
+    XR_CHECK(xrCreateSessionResult);
+#else
     XR_CHECK(xrCreateSession(a.instance, &sc, &a.session));
+#endif
 
     // Reference space: LOCAL_FLOOR (floor-level, user-facing origin) > STAGE > LOCAL.
     uint32_t n = 0;
@@ -3641,7 +3672,7 @@ static void drawOthersToy(App& a, const RoomInfo::Member& m, int pass);        /
 
 // ------------------------------------------------------------------ bug reports
 static const char* kBugCats[6] = {"GAMEPLAY", "MULTIPLAYER", "AVATAR / OUTFIT", "MENUS / TEXT", "GRAPHICS", "OTHER"};
-static const char* kAppVersion = "0.3.33";   // (0.3.20: the Meta competition build)
+static const char* kAppVersion = "0.3.33.1";   // (0.3.20: the Meta competition build)
 // A scrolling texture's offset, kept in [0, 1) (the textures repeat, so it looks the same). The headset's fragment
 // shader works at medium precision (16-bit floats): an offset that grows with the time played lost its fractions after
 // some minutes, and the ball's and fireballs' plasma broke into big square blocks (a tester's report, 2026-11-02).
@@ -7575,9 +7606,10 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
         const int i = a.trainer.lesson;
         const bool last = training::nextInTrack(i) < 0;
         if (a.trainer.phase == Phase::Card) {
-            v.push_back({"START", 0.19f, -0.25f, 0.36f, 0.08f, MenuAct::TrainStart, 0, true});
-            v.push_back({!a.film.have ? "VIDEO COMING SOON" : a.trainVideo ? "HIDE THE VIDEO" : "SHOW ME HOW", -0.19f, -0.25f, 0.36f, 0.08f,
-                         MenuAct::TrainVideo, 0, a.film.have});
+            // (no video button for a lesson without a video: it said VIDEO COMING SOON; the owner, 2026-12-28. START as wide as both)
+            v.push_back({"START", a.film.have ? 0.19f : 0.f, -0.25f, a.film.have ? 0.36f : 0.74f, 0.08f, MenuAct::TrainStart, 0, true});
+            if (a.film.have)
+                v.push_back({a.trainVideo ? "HIDE THE VIDEO" : "SHOW ME HOW", -0.19f, -0.25f, 0.36f, 0.08f, MenuAct::TrainVideo, 0, true});
             v.push_back({"TRAINING MENU", -0.19f, -0.355f, 0.36f, 0.06f, MenuAct::TrainList, 0, true});
             v.push_back({"LEADERBOARD", 0.19f, -0.355f, 0.36f, 0.06f, MenuAct::TrainBoard, (uint32_t)i, true});
             v.push_back({"MAIN MENU", 0, -0.445f, 0.36f, 0.06f, MenuAct::TrainLeave, 0, true});
@@ -7589,8 +7621,8 @@ static std::vector<MenuItem> menuItemsBase(App& a) {
             v.push_back({"TRAINING MENU", 0.19f, -0.39f, 0.36f, 0.06f, MenuAct::TrainList, 0, next});
             v.push_back({"MAIN MENU", 0, -0.47f, 0.36f, 0.06f, MenuAct::TrainLeave, 0, true});
         } else {
-            v.push_back({"RESUME", 0, 0.10f, 0.56f, 0.08f, MenuAct::Close, 0, true});
-            v.push_back({a.film.have ? "SHOW ME HOW" : "VIDEO COMING SOON", 0, 0.00f, 0.56f, 0.08f, MenuAct::TrainShow, 0, a.film.have});
+            v.push_back({"RESUME", 0, a.film.have ? 0.10f : 0.f, 0.56f, 0.08f, MenuAct::Close, 0, true});
+            if (a.film.have) v.push_back({"SHOW ME HOW", 0, 0.00f, 0.56f, 0.08f, MenuAct::TrainShow, 0, true});
             v.push_back({"RESTART THE LESSON", 0, -0.10f, 0.56f, 0.08f, MenuAct::TrainRetry, 0, true});
             v.push_back({"TRAINING MENU", 0, -0.20f, 0.56f, 0.08f, MenuAct::TrainList, 0, true});
             v.push_back({"MAIN MENU", 0, -0.30f, 0.56f, 0.08f, MenuAct::TrainLeave, 0, true});
@@ -10334,8 +10366,9 @@ static void drawMenu(App& a) {
             text(units::text(L.tip2, a.usUnits), 0, 0.065f, 0.021f, white);
             text(goal(), 0, -0.01f, 0.024f, gold);
             text(best, 0, -0.07f, 0.019f, grey);
-            text(!a.film.have ? "A VIDEO OF THIS LESSON IS COMING" : a.trainVideo ? "THE VIDEO ON THE RIGHT: A REAL RUN OF THIS LESSON"
-                                : "SHOW ME HOW: A VIDEO OF A REAL RUN, IN SLOW MOTION", 0, -0.13f, 0.019f, cyan);
+            if (a.film.have)
+                text(a.trainVideo ? "THE VIDEO ON THE RIGHT: A REAL RUN OF THIS LESSON" : "SHOW ME HOW: A VIDEO OF A REAL RUN, IN SLOW MOTION",
+                     0, -0.13f, 0.019f, cyan);
             text("START (OR PRESS " + readyName(a) + (L.timed() ? "): 3-2-1, THEN THE CLOCK RUNS" : ") - ONLY ACCURACY COUNTS HERE"), 0, -0.17f, 0.019f, grey);
         } else if (a.trainer.phase == Phase::Done) {
             const Result& r = a.trainer.result;
@@ -12079,9 +12112,13 @@ static void applyLook(DrawParams& dp, const AvatarLook& L) {
 // torso's bind space (measured on each body's own GRID RUNNER top: the back 12 / 9 cm behind the neck base, the
 // shoulders' tops 3 / -1 cm above it, 21 / 19 cm out to each side; its top rising beside the neck as theirs do), and each
 // hair point 1.5 cm off it: each chain's point and its hair's own end past it (SwingChain::reach)
+// ONE STEP A FRAME (0.3.33.1; the owner in the headset, 2026-12-28: the BANDANA, BOB, DREADLOCKS, HIGH PIGTAILS, the
+// HOPLITE HELM's tail and PELURU's earrings "jumping around", held still too): `now` is the frame's time, the body's own
+// (drawAvatarBody's rigTime), not the clock's. By the clock each eye and pass stepped it again, a millisecond on: the
+// little a limit or the shoulder moves a point in that millisecond became metres a second, and the next frame threw it
 struct SwingBody { Mat4 m, inv; int body = 0; };   // (the torso's skin matrix, bind -> world, and back; the body type)
 static bool g_noHairBody = false;   // --nohairbody: pictures without it (a before and after)
-static Vec3 outOfBody(const SwingBody& b, const Vec3& w) {
+static float bodyGap(const SwingBody& b, const Vec3& w) {   // (m off that box; under 0: inside it)
     auto xf = [](const Mat4& m, const Vec3& v) {
         return Vec3{m.m[0] * v.x + m.m[4] * v.y + m.m[8] * v.z + m.m[12], m.m[1] * v.x + m.m[5] * v.y + m.m[9] * v.z + m.m[13],
                     m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z + m.m[14]};
@@ -12089,7 +12126,7 @@ static Vec3 outOfBody(const SwingBody& b, const Vec3& w) {
     const bool fem = b.body == 1;
     Vec3 c{0.f, fem ? -0.205f : -0.185f, fem ? -0.04f : -0.02f};
     Vec3 h{fem ? 0.19f : 0.21f, fem ? 0.195f : 0.215f, fem ? 0.13f : 0.14f};
-    const float r = 0.05f, margin = 0.015f;
+    const float r = 0.05f;
     const Vec3 p = xf(b.inv, w);
     // (the shoulders rise toward the neck: the box's flat top is the shoulders' at the joints, and beside the neck, 7 to 12
     // cm out, they stand 1.5 to 3 cm higher (measured on the tops, masculine and feminine). BOB's strands and the
@@ -12097,27 +12134,46 @@ static Vec3 outOfBody(const SwingBody& b, const Vec3& w) {
     // over each side's slope, none over the neck and spine between, where the nape's hair hangs)
     const float ax = std::fabs(p.x), x0 = fem ? 0.05f : 0.055f, xp = fem ? 0.07f : 0.075f, x1 = fem ? 0.115f : 0.125f;
     const float bump = (fem ? 0.03f : 0.04f) * std::max(0.f, std::min(1.f, std::min((ax - x0) / (xp - x0), (x1 - ax) / (x1 - xp))));
-    c.y += 0.5f * bump;
-    h.y += 0.5f * bump;
+    // (and the chest falls away in front of the neck, 10 cm by the box's front (measured on the tops, 2026-12-28): under the
+    // flat top the BANDANA's point, held in front, stood out over the chest like a beak)
+    const float fall = std::min(0.12f, (fem ? 1.15f : 1.4f) * std::max(0.f, -(fem ? 0.063f : 0.07f) - p.z));
+    c.y += 0.5f * (bump - fall);
+    h.y += 0.5f * (bump - fall);
     const Vec3 d = p - c;
     const Vec3 q{std::fabs(d.x) - (h.x - r), std::fabs(d.y) - (h.y - r), std::fabs(d.z) - (h.z - r)};
     const Vec3 qo{std::max(q.x, 0.f), std::max(q.y, 0.f), std::max(q.z, 0.f)};
     const float lo = length(qo), dist = lo + std::min(std::max(q.x, std::max(q.y, q.z)), 0.f) - r;
-    if (dist >= margin) return w;
-    Vec3 n = lo > 1e-6f ? qo / lo : q.x >= q.y && q.x >= q.z ? Vec3{1, 0, 0} : q.y >= q.z ? Vec3{0, 1, 0} : Vec3{0, 0, 1};
-    n = {d.x < 0 ? -n.x : n.x, d.y < 0 ? -n.y : n.y, d.z < 0 ? -n.z : n.z};
-    return xf(b.m, p + n * (margin - dist));
+    return dist;
+}
+// FOLDED ONTO ITS OWN SIDE (0.3.33.1; the owner's report, 2026-12-28: "BANDANA FLIPS AT HIGHSPEED WHEN NECK IS BENT"):
+// how far (radians) a segment from `root` along `d` (its length and direction) turns about `axis`, down toward the side
+// it hangs on (a tail back, the BANDANA's point forward, a pigtail out), to lie 1.5 cm off the body, or as far off as
+// its root is. Until then it was pushed out the nearest way: held up from below by a shoulder or the chest it folded
+// either way, through the neck too, and whipped from one to the other, up to 180 degrees in a frame
+static float foldOut(const SwingBody& b, const Vec3& root, const Vec3& d, const Vec3& axis, float give = 0.f) {
+    const float want = std::min(0.015f, bodyGap(b, root) - 0.002f) - give;
+    if (bodyGap(b, root + d) >= want) return 0.f;
+    constexpr float kStep = 0.14f, kMost = 2.1f;   // (8 degrees; 120)
+    float lo = 0.f, hi = kStep;
+    for (; hi < kMost && bodyGap(b, root + Quat::axisAngle(axis, hi).rotate(d)) < want; hi += kStep) lo = hi;
+    for (int i = 0; i < 5; ++i) { const float m = 0.5f * (lo + hi); (bodyGap(b, root + Quat::axisAngle(axis, m).rotate(d)) < want ? lo : hi) = m; }
+    return hi;
 }
 
+static constexpr float kFoldSpeed = 9.f;   // (radians a second: no part is folded off the body faster)
+// (m: how much nearer the body its swing may come than where it hangs. With none, all that lies on the shoulders stopped
+// dead each time it swung in: "the dreadlocks lost their flowiness", the owner in the headset, 2026-12-28. A short piece,
+// the helmet's tail, less: 6% of its length)
+static constexpr float kFoldGive = 0.012f;
 static void swingBones(App& a, const App::SwingRig& rig, int key, const Pose& head, Mat4 out[7], double now,
                        const SwingBody* body = nullptr) {
     App::SwingState& s = a.swings[int64_t(key) * 1024 + rig.id];
     const int nc = (int)rig.chains.size();
-    bool reset = !s.init || now - s.t > 0.5;   // first sight, a long pause or a warp: at rest
+    bool reset = !s.init || std::fabs(now - s.t) > 0.5;   // first sight, a long pause or a warp: at rest
     for (int c = 0; c < nc && !reset; ++c) reset = length(s.X[c][0] - head.transform(rig.chains[c].R[0])) > 0.6f;
     if (reset) {
         for (int c = 0; c < nc; ++c)
-            for (int j = 0; j < rig.chains[c].n; ++j) { s.X[c][j] = head.transform(rig.chains[c].R[j]); s.V[c][j] = {0, 0, 0}; }
+            for (int j = 0; j < rig.chains[c].n; ++j) { s.X[c][j] = head.transform(rig.chains[c].R[j]); s.V[c][j] = {0, 0, 0}; s.fold[c][j] = 0.f; }
         s.init = true;
         s.t = now;
         s.head = head;
@@ -12125,10 +12181,11 @@ static void swingBones(App& a, const App::SwingRig& rig, int key, const Pose& he
     const float dt = (float)std::min(0.05, now - s.t);
     if (dt > 0.0005f) {
         s.t = now;
-        const int sub = 3;
+        constexpr int kSub = 12;
+        const int sub = std::max(3, std::min(kSub, (int)std::ceil(dt / 0.0042f)));   // (3 at 90 fps; a long frame no longer steps)
         const float h = dt / sub;
-        Pose hs[sub];
-        Quat qts[sub];
+        Pose hs[kSub];
+        Quat qts[kSub];
         for (int it = 0; it < sub; ++it) {   // the head through the substeps
             const float u = float(it + 1) / sub;
             hs[it] = {nlerp(s.head.q, head.q, u), lerp(s.head.p, head.p, u)};
@@ -12138,20 +12195,32 @@ static void swingBones(App& a, const App::SwingRig& rig, int key, const Pose& he
             const float sinL = std::sqrt(std::max(0.f, 1.f - ch.limitCos * ch.limitCos));
             const Vec3 vRoot = (head.transform(ch.R[0]) - s.head.transform(ch.R[0])) / dt;   // (the root's own speed)
             for (int it = 0; it < sub; ++it) {
-                Vec3 f = hs[it].q.rotate({0, 0, -1});
-                f.y = 0;
-                const Quat yawQ = length(f) > 1e-4f ? Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z)) : hs[it].q;
+                const Vec3 f = avatar::levelFacing(hs[it].q);   // (never round when looking straight up or down: the BANDANA)
+                const Quat yawQ = Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z));
                 qts[it] = nlerp(yawQ, hs[it].q, ch.follow);
             }
             Vec3* X = s.X[c];
             Vec3* V = s.V[c];
+            Vec3 axis{1, 0, 0};   // (FOLDED ONTO ITS OWN SIDE: turning about it takes down to where the chain hangs)
+            {
+                const Vec3 f = avatar::levelFacing(head.q), at = ch.R[ch.n - 1] - rig.centre;
+                const Vec3 side = Quat::axisAngle({0, 1, 0}, std::atan2(-f.x, -f.z)).rotate(Vec3{at.x, 0, at.z});
+                if (length(side) > 1e-3f) axis = normalize(cross(Vec3{0, -1, 0}, side));
+            }
             for (int it = 0; it < sub; ++it) {
                 const Quat& qt = qts[it];
                 const Vec3 Cw = hs[it].transform(rig.centre);
                 X[0] = hs[it].transform(ch.R[0]);
                 for (int j = 1; j < ch.n; ++j) {
-                    const Vec3 rest = qt.rotate(ch.R[j] - ch.R[j - 1]);
+                    Vec3 rest = qt.rotate(ch.R[j] - ch.R[j - 1]);
                     const float L = length(ch.R[j] - ch.R[j - 1]);
+                    const float reach = j == ch.n - 1 ? ch.reach : 1.f;   // (the hair's own end, past the chain's last point)
+                    if (body && !g_noHairBody) {   // where it would hang, folded off the shoulders, back and chest first
+                        float& fold = s.fold[c][j];
+                        const float ask = foldOut(*body, X[j - 1], rest * reach, axis), most = kFoldSpeed * h;
+                        fold += std::max(-most, std::min(most, ask - fold));
+                        if (fold > 1e-4f) rest = Quat::axisAngle(axis, fold).rotate(rest);
+                    }
                     const Vec3 rd = rest / std::max(L, 1e-5f);
                     const Vec3 prev = X[j];
                     V[j] += ((X[j - 1] + rest - X[j]) * ch.k - (V[j] - vRoot) * ch.c) * h;
@@ -12168,25 +12237,20 @@ static void swingBones(App& a, const App::SwingRig& rig, int key, const Pose& he
                         d = rd * ch.limitCos + perp * sinL;
                     }
                     X[j] = X[j - 1] + d * L;
-                    if (body && !g_noHairBody) {   // and out of the shoulders and back (its length kept, then out once more)
-                        const Vec3 o1 = outOfBody(*body, X[j]);
-                        if (length2(o1 - X[j]) > 1e-12f) {
-                            const Vec3 e = o1 - X[j - 1];
-                            const float el = length(e);
-                            X[j] = outOfBody(*body, el > 1e-5f ? X[j - 1] + e * (L / el) : o1);
-                        }
-                        // the hair's own end, past the chain's last point (its reach, tools/hair_reach.py), kept out too: the
-                        // segment turned out by as much, its length kept (BOB's strands hang 8 cm past its chains, the
-                        // DREADLOCKS' ends half again their chains; their ends swung into the shoulders and the back, the
-                        // owner's screenshots, 2026-11-30: "the hair is clipping into the back")
-                        if (j == ch.n - 1 && ch.reach > 1.001f) {
-                            const Vec3 end = X[j - 1] + (X[j] - X[j - 1]) * ch.reach;
-                            const Vec3 o2 = outOfBody(*body, end);
-                            if (length2(o2 - end) > 1e-12f) {
-                                const Vec3 e = o2 - X[j - 1];
-                                const float el = length(e);
-                                if (el > 1e-5f) X[j] = X[j - 1] + e * (L / el);
-                            }
+                    if (body && !g_noHairBody) {   // and its swing kept off them, its length kept
+                        // (its reach, tools/hair_reach.py: BOB's strands hang 8 cm past its chains, the DREADLOCKS' ends
+                        // half again their chains; their ends swung into the shoulders and the back, the owner's
+                        // screenshots, 2026-11-30: "the hair is clipping into the back")
+                        const float in = foldOut(*body, X[j - 1], d * (L * reach), axis, std::min(kFoldGive, 0.06f * L * reach));
+                        if (in > 1e-4f) {
+                            const Vec3 free = X[j];
+                            X[j] = X[j - 1] + Quat::axisAngle(axis, std::min(in, kFoldSpeed * h)).rotate(d * L);
+                            // (it lies on the body, never bounces off it: the way out gives it no speed of its own)
+                            const Vec3 away = X[j] - free, n = away / std::max(1e-6f, length(away));
+                            Vec3 v = (free - prev) / h - vRoot;
+                            v += n * std::max(0.f, -dot(v, n));
+                            V[j] = v + vRoot;
+                            continue;
                         }
                     }
                     V[j] = (X[j] - prev) / h;
@@ -12974,7 +13038,7 @@ static void drawAvatarBody(App& a, const PlayerInput& in, int team, int pass, co
                     }
                     rig = &sr->second;
                 }
-                swingBones(a, *rig, swingKey >= 0 ? swingKey : team, in.head, swing, nowSeconds(), &hairBody);
+                swingBones(a, *rig, swingKey >= 0 ? swingKey : team, in.head, swing, rigTime, &hairBody);   // (once a frame: ONE STEP A FRAME)
                 if (moved) {   // its bones work on the moved rest pose: the part is drawn moved, its bones in its own frame
                     const Mat4 to = Mat4::fromPose({Quat{}, off}), back = Mat4::fromPose({Quat{}, -off});
                     for (Mat4& b : swing) b = back * b * to;
@@ -19803,7 +19867,7 @@ static void drawTraining(App& a, int pass) {
 // slow motion, and what is happening in it
 static void drawTrainVideo(App& a, int pass) {
     using namespace training;
-    if (pass != 1 || !a.menuOpen || !a.trainVideo || !trainSide(a) || a.trainer.phase != Phase::Card) return;
+    if (pass != 1 || !a.menuOpen || !a.trainVideo || !a.film.have || !trainSide(a) || a.trainer.phase != Phase::Card) return;
     const Lesson& L = a.trainer.L();
     const Vec3 local{1.02f, -0.04f, 0.22f};
     const Vec3 eyeLocal = a.menuPose.q.conj().rotate(a.viewHead.p - a.menuPose.p);
@@ -19819,7 +19883,7 @@ static void drawTrainVideo(App& a, int pass) {
         a.gfx.drawText(t, {q, center + q.rotate({x, y, 0.005f})}, h, c);
     };
     text(std::string("SHOW ME HOW - ") + L.name + " - SLOW MOTION", 0, 0.30f, 0.026f, gold);
-    if (!a.film.have || !a.rttTex[0]) {
+    if (!a.rttTex[0]) {
         text("NO VIDEO FOR THIS LESSON YET", 0, 0.02f, 0.03f, white);
         text(units::text(L.tip1, a.usUnits), 0, -0.05f, 0.02f, grey);
         text(units::text(L.tip2, a.usUnits), 0, -0.09f, 0.02f, grey);
@@ -27965,6 +28029,7 @@ int main(int argc, char** argv) {
     const char* probeName = nullptr;
     double probeSeconds = 60;
     bool noDialog = false;
+    bool cardTest = false;   // --card-test: as if the headset were on another video card (its message, on a PC with one)
     bool spectateArg = false;   // --spectate: the desktop spectator window even with a headset connected
     std::string priorityArg;    // --priority normal|above: the process priority (PC VR play: above; the spectator: normal)
     const char* serverArg = nullptr;
@@ -28158,6 +28223,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--player-report") && i + 2 < argc) { bugServer = argv[i + 1]; bugNoteArg = argv[i + 2]; i += 2; playerReport = true; }
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) probeSeconds = atof(argv[++i]);
         else if (!strcmp(argv[i], "--no-dialog")) noDialog = true;
+        else if (!strcmp(argv[i], "--card-test")) cardTest = true;
         else if (!strcmp(argv[i], "--spectate")) spectateArg = true;
         else if (!strcmp(argv[i], "--priority") && i + 1 < argc) priorityArg = argv[++i];   // normal|above (PROCESS PRIORITY)
         else if (!strcmp(argv[i], "--tag") && i + 1 < argc) {   // a name for this spectator window's title
@@ -28209,6 +28275,12 @@ int main(int argc, char** argv) {
     }
     const bool vr = !spectateArg && initInstance(a) && initActions(a) && initSession(a);
     if (!initContent(a)) { LOGE("initialisation failed"); return 1; }
+    if (cardTest) {
+        a.cards.headset.name = "TEST CARD (--card-test)";
+        a.cards.match = gpucard::Match::Differ;
+        LOGI("video card: --card-test, the message for two different cards");
+    }
+    if (a.cards.worthTelling() && !noDialog) gpucard::tell(a.cards);   // (the game goes on: some software may manage)
     a.serverOverride = serverArg ? serverArg : "";
     discord::start();   // (only here: never for pictures, probes or reports)
     if (!vr) {

@@ -12,7 +12,7 @@ each piece is a part of its own, on the player's own head and body:
                       sways (.swish) and takes the LOWER BODY's place
   av_top_18e_m/f      the dress's hoop earrings, which swing (.swing)
   av_gear_10_m/f      HEADGEAR 10 SOMBRERO, its crown keeping the hair inside (.tuck)
-  av_mask_6_<face>    MASK 6 SUGAR SKULL, a mask fitted to each of the eight faces, with eye holes where the eyes are
+  av_mask_6_<face>    MASK 6 SUGAR SKULL, a mask fitted to each of the twelve faces, with eye holes where the eyes are
   tex/open_design_peluru_{tux,dress,skull}.tex   the design masks: R the TRIM COLOR, G the GLOW, B white
 
 Colours: the cloth is the MAIN COLOR, its embroidery the TRIM COLOR and its flowers the GLOW; the lapels and the
@@ -38,7 +38,7 @@ ASSETS = Path(__file__).resolve().parents[1] / 'app' / 'assets_open'
 TAU = math.tau
 # head space (the head pieces' models) is the body's model space less the eyes' midpoint (avatar_bodies.inc)
 EYE = {'m': np.array((0.0, .17797, -.11099)), 'f': np.array((0.0, .17103, -.10375))}
-FACES = ('m', 'm1', 'm2', 'm3', 'f', 'f1', 'f2', 'f3')
+FACES = ('m', 'm1', 'm2', 'm3', 'm4', 'm5', 'f', 'f1', 'f2', 'f3', 'f4', 'f5')   # (FACE 5 and 6: 2026-12-28)
 
 # ---------------------------------------------------------------- materials
 SH_LIT = 0
@@ -729,41 +729,119 @@ def hoops(sex, dtype):
     write_rig_text(str(ASSETS / ('av_top_18e_' + sex)), np.array((0, .19, -.024)) - eye, chains)
 
 
+def front_map(T, X, Y):
+    """over a grid of points: how far forward the triangles T reach (z; the front is -Z), and which triangle does"""
+    Z, who = np.full(X.shape, np.inf), np.full(X.shape, -1)
+    for i, (a, b, c) in enumerate(T):
+        d = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        if abs(d) < 1e-14:
+            continue
+        lo, hi = np.minimum(np.minimum(a, b), c), np.maximum(np.maximum(a, b), c)
+        m = (X >= lo[0]) & (X <= hi[0]) & (Y >= lo[1]) & (Y <= hi[1])
+        if not m.any():
+            continue
+        x, y = X[m], Y[m]
+        u = ((x - a[0]) * (c[1] - a[1]) - (y - a[1]) * (c[0] - a[0])) / d
+        w = ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])) / d
+        z = np.where((u >= -1e-6) & (w >= -1e-6) & (u + w <= 1 + 1e-6),
+                     a[2] + u * (b[2] - a[2]) + w * (c[2] - a[2]), np.inf)
+        old = Z[m]
+        Z[m] = np.minimum(old, z)
+        who[m] = np.where(z < old, i, who[m])
+    return Z, who
+
+
+def clear_skin(P, faces, T, bare, cy, ax, ay, eye_c):
+    """the shell lifted wherever the skin comes through between its points (a lip, a nostril, a cheekbone), seen from the
+    front, from both sides and from below (the owner, 2026-12-28: "the sugar skull ... I am looking at a bad one")"""
+    c = bare.mean(1)   # (from an angle only the skin the shell covers counts: not the cheek beside it, the lids, the lashes)
+    under = (c[:, 0] / ax) ** 2 + ((c[:, 1] - cy) / ay) ** 2 < .9
+    for e in eye_c:
+        under &= ((c[:, 0] - e[0]) / .0205) ** 2 + ((c[:, 1] - e[1]) / .0145) ** 2 > 1
+    mid = np.array((0, cy, 0))
+    turn = np.sign(np.cross(P[faces[:, 1]] - P[faces[:, 0]], P[faces[:, 2]] - P[faces[:, 0]])[:, 2].sum())
+    front = (0, 0, .0015, T)
+    views = [front] + [(y, x, .001, bare[under]) for y, x in ((40, 0), (-40, 0), (65, 0), (-65, 0), (0, 35), (30, 30), (-30, 30))]
+    for yaw, pitch, gap, skin_t in views * 2 + [front]:
+        a, b = math.radians(yaw), math.radians(pitch)
+        ry = np.array(((math.cos(a), 0, math.sin(a)), (0, 1, 0), (-math.sin(a), 0, math.cos(a))))
+        rx = np.array(((1, 0, 0), (0, math.cos(b), -math.sin(b)), (0, math.sin(b), math.cos(b))))
+        rot = rx @ ry   # (turned so that the view looks along Z, as from the front)
+        Q, S = (P - mid) @ rot.T, (skin_t - mid) @ rot.T
+        lo, hi = Q.min(0), Q.max(0)
+        X, Y = np.meshgrid(np.arange(lo[0], hi[0], .0008), np.arange(lo[1], hi[1], .0008))
+        skin, _ = front_map(S, X, Y)
+        for _ in range(6):
+            q = Q[faces]   # (only the triangles turned this way: the others aren't drawn)
+            seen = np.where(np.cross(q[:, 1] - q[:, 0], q[:, 2] - q[:, 0])[:, 2] * turn > 0)[0]
+            shell, who = front_map(q[seen], X, Y)
+            who = seen[who]
+            ok = np.isfinite(shell) & np.isfinite(skin)
+            short = np.where(ok, np.where(ok, shell, 0) - np.where(ok, skin, 0) + gap, 0)
+            bad = (short > 1e-5) & (short < (1 if skin_t is T else .008))   # (deeper: a part behind another, not a hole)
+            if not bad.any():
+                break
+            lift = np.zeros(len(P))
+            for col in faces.T:
+                np.maximum.at(lift, col[who[bad]], np.minimum(short[bad], .004 if skin_t is T else .0015))
+            for _ in range(6):   # (the points round about eased along, so that no lump stands there)
+                total, count = np.zeros(len(P)), np.zeros(len(P))
+                for i, j in ((0, 1), (1, 2), (2, 0), (1, 0), (2, 1), (0, 2)):
+                    np.add.at(total, faces[:, i], lift[faces[:, j]])
+                    np.add.at(count, faces[:, i], 1)
+                lift = np.maximum(lift, .8 * total / np.maximum(count, 1))
+            Q[:, 2] -= lift
+        P[:] = Q @ rot + mid
+
+
 def sugar_skull(fk, dtype):
-    """MASK 6 on one face: a shell 3 mm off the face's skin over an oval from the forehead to the chin, holes where the
+    """MASK 6 on one face: a shell 2 - 3 mm off the face's skin over an oval from the forehead to the chin, holes where the
     eyes are, the sugar skull's picture on it"""
     sex = fk[0]
     e = EYE[sex]
     v, idx, sections, mats = reader.load_mdl('av_bhead_' + fk)
-    tris, eyes = [], []
+    tris, bare, eyes = [], [], []
     for start, count, mi in sections:
         t = idx[start:start + count].reshape(-1, 3)
         ch = (mats[mi]['flags'] >> 8) & 15
         if ch in (CH_SKIN, 6):   # (the skin and the brows: the mask goes over both)
             tris.append(v['p'][t].astype(float))
+        if ch == CH_SKIN:
+            bare.append(v['p'][t].astype(float))
         elif ch == CH_NONE:   # the eyes (their own picture)
             eyes.append(v['p'][t].reshape(-1, 3))
     T = np.concatenate(tris)
     E = np.concatenate(eyes)
     eye_c = [E[E[:, 0] < 0].mean(0), E[E[:, 0] > 0].mean(0)]
-    a, b, c = T.transpose(1, 0, 2)
-    ba, ca = b - a, c - a
-    det = ba[:, 0] * ca[:, 1] - ba[:, 1] * ca[:, 0]
-    det = np.where(abs(det) > 1e-12, det, np.inf)
-    nrm = np.cross(ba, ca)
-    nrm /= np.maximum(np.linalg.norm(nrm, axis=1)[:, None], 1e-12)
-    nrm[nrm[:, 2] > 0] *= -1   # (outward: toward the front)
+    # the face as a cast of it would be (2026-12-28): the skin's own front, each point as far forward as anything within
+    # 2.4 mm of it, then smoothed, so the shell runs across the lips' and nostrils' creases instead of into them
+    step = .0008
+    gx = np.arange(-.072, .072 + step / 2, step)
+    gy = np.arange(e[1] - .013 - .1, e[1] - .013 + .1 + step / 2, step)
+    Z, _ = front_map(T, *np.meshgrid(gx, gy))
+    there = np.isfinite(Z)
+    cast = Z.copy()
+    for di in range(-3, 4):
+        for dj in range(-3, 4):
+            if 0 < di * di + dj * dj <= 9:
+                cast = np.minimum(cast, np.roll(Z, (di, dj), (0, 1)))
+    known = np.isfinite(cast)
+    total, weight = np.zeros(Z.shape), np.zeros(Z.shape)
+    for di in range(-4, 5):
+        for dj in range(-4, 5):
+            g = math.exp(-(di * di + dj * dj) / (2 * 1.8 ** 2))
+            total += g * np.roll(np.where(known, cast, 0), (di, dj), (0, 1))
+            weight += g * np.roll(known, (di, dj), (0, 1))
+    cast = total / np.maximum(weight, 1e-9)
 
     def front(x, y):
-        dx, dy = x - a[:, 0], y - a[:, 1]
-        u = (dx * ca[:, 1] - dy * ca[:, 0]) / det
-        w = (dy * ba[:, 0] - dx * ba[:, 1]) / det
-        keep = (u >= -1e-6) & (w >= -1e-6) & (u + w <= 1 + 1e-6) & np.isfinite(det)
-        if not keep.any():
+        u, w = (x - gx[0]) / step, (y - gy[0]) / step
+        i, j = int(u), int(w)
+        if not there[j:j + 2, i:i + 2].all():
             return None
-        z = a[:, 2] + u * ba[:, 2] + w * ca[:, 2]
-        i = np.where(keep)[0][np.argmin(z[keep])]
-        return np.array((x, y, z[i])) + nrm[i] * .003
+        u, w = u - i, w - j
+        z = (cast[j, i] * (1 - u) + cast[j, i + 1] * u) * (1 - w) + (cast[j + 1, i] * (1 - u) + cast[j + 1, i + 1] * u) * w
+        return np.array((x, y, z - .002))
     # the oval: polar rings round the face's middle
     cy = e[1] - .013
     ax, ay = .064, .092
@@ -801,6 +879,7 @@ def sugar_skull(fk, dtype):
     used, inv = np.unique(faces, return_inverse=True)
     P = P[used]
     faces = inv.reshape(-1, 3)
+    clear_skin(P, faces, T, np.concatenate(bare), cy, ax, ay, eye_c)
     n = np.zeros_like(P)
     cross = np.cross(P[faces[:, 1]] - P[faces[:, 0]], P[faces[:, 2]] - P[faces[:, 0]])
     for col in faces.T:
@@ -812,13 +891,28 @@ def sugar_skull(fk, dtype):
     piece = Piece(sex, dtype)
     mesh = np.zeros(len(P), dtype)
     uv = np.array([skull_uv(sex, x, y) for x, y in P[:, :2]])
-    mesh['p'] = P - e
+    mesh['p'] = P   # (body space, as the head is)
     mesh['n'] = n
     mesh['u0'] = uv
     mesh['c'] = 255
+    # skinned as the skin under it is (2026-12-28): the neck pulls the mouth and chin along a little as the head turns,
+    # and a stiff mask let the nose and chin through
+    on = np.unique(np.concatenate([idx[a:a + n_] for a, n_, k in sections if (mats[k]['flags'] >> 8) & 15 == CH_SKIN]))
+    S = v['p'][on].astype(float)
+    B = np.zeros((len(on), 256))
+    for k in range(4):
+        np.add.at(B, (np.arange(len(on)), v['bi'][on][:, k]), v['bw'][on][:, k] / 255.0)
+    for i in range(len(P)):
+        d2 = ((S - P[i]) ** 2).sum(1)
+        near = np.argpartition(d2, 8)[:8]
+        w = np.exp(-(d2[near] - d2[near].min()) / .004 ** 2) @ B[near]
+        top = np.argsort(-w)[:4]
+        b = np.floor(w[top] / w[top].sum() * 255).astype(int)
+        b[0] += 255 - b.sum()
+        mesh['bi'][i], mesh['bw'][i] = np.where(b > 0, top, 0), b
     piece.add(mesh, faces, 'skull')
     mats = {'skull': material(CH_NONE, (.06, .06, .07), 0.25, 0, 'open_design_peluru_skull')}
-    piece.write('av_mask_6_' + fk, mats, 2)
+    piece.write('av_mask_6_' + fk, mats, 3)
 
 
 def main():
@@ -834,7 +928,7 @@ def main():
         sombrero(sex, v.dtype)
     for fk in FACES:
         v, _, _, _ = reader.load_mdl('av_bhead_' + fk)
-        sugar_skull(fk, np.dtype([(f, v.dtype[f]) for f in ('p', 'n', 'u0', 'u1', 'c')]))
+        sugar_skull(fk, v.dtype)
 
 
 if __name__ == '__main__':

@@ -7,6 +7,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include "pc/media_parts.h"
 #include <algorithm>
 #include <cstring>
 
@@ -92,6 +93,7 @@ bool Encoder::open(const std::string& path, int w, int h, int fps, int bitrate, 
     m.withSound = false;
     m.pcm.clear();
     m.soundAt = 0;
+    if (!mediaParts()) { err_ = "Windows' Media Feature Pack is missing"; return false; }
     if (FAILED(MFStartup(MF_VERSION))) { err_ = "Media Foundation would not start"; return false; }
     m.mf = true;
     const int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);

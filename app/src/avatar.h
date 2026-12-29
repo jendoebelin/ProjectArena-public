@@ -483,6 +483,11 @@ void buildHandShape(HandShape& s, const uint8_t* verts, int stride, int nv, cons
 // one part of a drawn hand: its shape, where it is drawn (place may mirror) and the way back
 struct HandPart { const HandShape* shape = nullptr; Mat4 place, inv; };
 Mat4 affineInverse(const Mat4& m);
+// The level way a head faces, without turning round when it looks straight up or down (the owner's bug report, 2026-12-28:
+// "BANDANA FLIPS AT HIGHSPEED WHEN NECK IS BENT": the nose's level direction reverses there from one frame to the next,
+// and the body and all that hangs turned with it). The nose's, as ever, up to 60 degrees of nod; past 75 the head's own
+// turn about the vertical (its twist), which goes on through 90; between them, from one to the other
+Vec3 levelFacing(const Quat& head);
 // how far to move hand b (hand a moving the other way: half each) so that no surface point of either is inside the
 // other, at most maxShift; zero when they don't meet
 Vec3 handsApartShift(const HandPart* a, int na, const HandPart* b, int nb, float maxShift);

@@ -1,6 +1,6 @@
 # Project Arena
 
-**[Watch the Trailer](https://www.youtube.com/watch?v=YuG306OO5O0)**
+**[Watch the Trailer](https://www.youtube.com/watch?v=vcaAfxuuE28)**
 
 ![A match in the SQUARE, seen in the headset](docs/images/play_1.jpg)
 

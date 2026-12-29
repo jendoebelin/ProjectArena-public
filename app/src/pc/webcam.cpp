@@ -8,6 +8,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include "media_parts.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -39,13 +40,15 @@ void fail(const char* w) { std::lock_guard<std::mutex> lk(mu); if (tGen == gen) 
 void loop(int device, int myGen, std::shared_ptr<std::atomic<bool>> done) {
     tGen = myGen;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    MFStartup(MF_VERSION);
+    const bool media = mediaParts();   // (not on Windows N)
+    if (media) MFStartup(MF_VERSION);
     IMFAttributes* attr = nullptr;
     IMFActivate** devs = nullptr;
     UINT32 n = 0;
     IMFMediaSource* src = nullptr;
     IMFSourceReader* reader = nullptr;
     do {
+        if (!media) { fail("WINDOWS MEDIA PACK MISSING"); break; }
         if (FAILED(MFCreateAttributes(&attr, 1)) ||
             FAILED(attr->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)) ||
             FAILED(MFEnumDeviceSources(attr, &devs, &n))) { fail("NO CAMERA ACCESS"); break; }
@@ -124,7 +127,7 @@ void loop(int device, int myGen, std::shared_ptr<std::atomic<bool>> done) {
     if (src) { src->Shutdown(); release(src); }
     if (devs) { for (UINT32 i = 0; i < n; ++i) release(devs[i]); CoTaskMemFree(devs); }
     release(attr);
-    MFShutdown();
+    if (media) MFShutdown();
     CoUninitialize();
     *done = true;
 }

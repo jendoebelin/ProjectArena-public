@@ -1108,7 +1108,9 @@ HAIR_RIGS = {
     8: dict(free=[('scalp', 0.006, 0.020)], regions=(_FRONT, _LEFT, _RIGHT, _BACK), width=0.7, pivot='centre',
             spring=(170, 8, 0.9, 8)),                                                                             # TOUSLED
     10: dict(free=[('hang', 0.01, -0.13)], regions=(_LEFT, _RIGHT, _BACK, (-0.8, 0.1, 0.8), (0.8, 0.1, 0.8)),
-             width=0.55, pivot='hang', hang_y=0.01, spring=(95, 6.5, 0.5, 28)),                                  # DREADLOCKS
+             width=0.55, pivot='hang', hang_y=0.01,   # DREADLOCKS: a spring for each lock, softer the longer it is, a little apart
+             # from its neighbours' so they don't swing in step (0.3.33.1; was (95, 6.5, 0.5, 28) for all: "lost their flowiness")
+             spring=[(64.2, 4, 0.4, 45), (52.3, 3.62, 0.4, 45), (42.1, 3.24, 0.4, 45), (33.6, 2.9, 0.4, 45), (46.2, 3.4, 0.4, 45)]),
 }
 
 
@@ -1171,7 +1173,7 @@ def write_hair_rig(base, groups, head, spec):
             pivot = C + ray * np.linalg.norm(on - C, axis=1).mean()
         elif modes[i] == 'hang':
             pivot[1] = max(pivot[1], spec['hang_y'])
-        chains.append((spec['spring'], [pivot, tip]))
+        chains.append((spec['spring'][len(chains)] if isinstance(spec['spring'], list) else spec['spring'], [pivot, tip]))
         print('    chain %d: pivot %s tip %s (%.1f cm), free hair %.0f verts' % (
             i + 1, np.round(pivot, 3), np.round(tip, 3), np.linalg.norm(tip - pivot) * 100, (m[:, i] * f).sum()))
     write_rig_text(base, C, chains)

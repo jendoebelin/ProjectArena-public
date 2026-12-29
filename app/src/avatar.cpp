@@ -619,11 +619,6 @@ Build buildOf(int b) {
     return k[b < 0 ? 0 : b > 5 ? 5 : b];
 }
 
-static Vec3 flat(Vec3 v) {
-    v.y = 0;
-    return length(v) > 1e-4f ? normalize(v) : Vec3{0, 0, -1};
-}
-
 Vec3 elbowIK(const Vec3& s, const Vec3& w, float l1, float l2, const Vec3& pole) {
     Vec3 d = w - s;
     float dist = length(d);
@@ -823,6 +818,19 @@ float armInBody(const Rig& r, const AvatarDesc& d, int k) {
 }
 
 const BodyBind& bodyBind(int body) { return kBodyBind[body < 0 ? 0 : body > 1 ? 1 : body]; }
+
+Vec3 levelFacing(const Quat& q) {
+    Vec3 f = q.rotate({0, 0, -1});
+    f.y = 0;
+    const float lf = length(f), tw = std::sqrt(q.w * q.w + q.y * q.y);
+    if (tw < 1e-3f) return lf > 1e-4f ? f / lf : Vec3{0, 0, -1};
+    const Vec3 t = Quat{0, q.y / tw, 0, q.w / tw}.rotate({0, 0, -1});
+    if (lf < 1e-4f || dot(f, t) <= 0.f) return t;   // (straight up or down, and past it)
+    float w = std::min(1.f, std::max(0.f, (lf - 0.26f) / 0.24f));   // (level part: 0.5 at 60 degrees, 0.26 at 75)
+    if (w >= 1.f) return f / lf;
+    w = w * w * (3.f - 2.f * w);
+    return normalize(t * (1.f - w) + f * (w / lf));
+}
 
 Mat4 affineInverse(const Mat4& m) {
     const float* a = m.m;   // column-major 3x3 + translation
@@ -1411,7 +1419,7 @@ RigFrame frameOf(const PlayerInput& in, const AvatarDesc& d) {
     F.neckTop = h.transform(K.neckTop - K.eye + T.neck);
     // at rest: the head's heading pulled toward the hands (looking aside while throwing keeps the chest on the throw),
     // never more than torsoLimitDeg from where the head looks
-    const Vec3 hf = flat(h.q.rotate({0, 0, -1}));
+    const Vec3 hf = levelFacing(h.q);
     const Vec3 base0 = F.neckTop + Vec3{0, -K.neckTop.y, 0};
     Vec3 f = hf;
     Vec3 mid{0, 0, 0};
@@ -2717,7 +2725,12 @@ void drawList(const Rig& r, const PlayerInput& in, const AvatarDesc& din, std::v
     }
     if (d.visor && !machineHead(d)) { std::snprintf(name, sizeof name, "av_visor_%d_%s", d.visor, fk); add(name, head, false); }
     // (the BANDANA's point below the chin swings, its cloth drawn as hair is: av_mask_4_*.swing)
-    if (const int mk = machineHead(d) ? 0 : maskOf(d)) { std::snprintf(name, sizeof name, "av_mask_%d_%s", mk, fk); add(name, head, false, mk == 4 ? PART_HAIR : 0); }
+    if (const int mk = machineHead(d) ? 0 : maskOf(d)) {
+        std::snprintf(name, sizeof name, "av_mask_%d_%s", mk, fk);
+        // (SUGAR SKULL: skinned as the head is, the owner, 2026-12-28: stiff, the nose and chin came through as the head turned)
+        if (mk == 6) add(name, I, false, PART_SKINNED);
+        else add(name, head, false, mk == 4 ? PART_HAIR : 0);
+    }
     if (maskOf(d) == 4 && !machineHead(d)) {   // BANDANA: its two tails, a part of their own (one per body, every face): they swing as hair does
         std::snprintf(name, sizeof name, "av_mask_4t_%c", bk);
         add(name, head, false, PART_HAIR);

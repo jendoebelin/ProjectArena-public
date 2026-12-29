@@ -1353,8 +1353,13 @@ static void avatarTests(const std::vector<CollisionTri>& tris) {
                     if (face) std::snprintf(mask, sizeof mask, "av_mask_6_%c%d", bk, face);
                     else std::snprintf(mask, sizeof mask, "av_mask_6_%c", bk);
                     int m = 0;
-                    for (const avatar::PartDraw& p : list) m += !std::strcmp(p.model, mask);
+                    for (const avatar::PartDraw& p : list) m += !std::strcmp(p.model, mask) && (p.flags & avatar::PART_SKINNED);
                     worn &= has(list, gear) == 1 && m == 1;
+                    // (a mask of its own for every face: FACE 5 and 6 borrowed FACE 1's until 2026-12-28, their cheeks through it)
+                    bool found = false;
+                    for (const char* dir : {"app/assets_open/", "../app/assets_open/", "../../app/assets_open/"})
+                        if (FILE* f = std::fopen((std::string(dir) + mask + ".mdl").c_str(), "rb")) { found = true; std::fclose(f); }
+                    worn &= found;
                 }
             }
             CHECK(dress, "PELURU LAYERED DRESS: its skirt takes the LOWER BODY's place and sways; its earrings swing as hair");
@@ -4602,6 +4607,38 @@ static void testHeldTrail() {
     CHECK(worst < 1e-4f && length(t.off) > 0.001f && length(t.off) < 0.02f, "held a long time, it still trails as it did");
     t.step({q, p + Vec3{0.1f, 0, 0}}, hold, 0, 0.5f);
     CHECK(length(t.off) < 0.13f, "a long frame doesn't throw it past its place");
+}
+
+// LOOKING STRAIGHT UP OR DOWN (the owner's bug report, 2026-12-28: "BANDANA FLIPS AT HIGHSPEED WHEN NECK IS BENT"): the
+// level facing the body and the hanging hair go by never turns round there, and up to 60 degrees of nod it is the nose's own
+static void testLevelFacing() {
+    std::printf("== looking straight up or down: the body and the hair keep their facing\n");
+    float worst = 0, off = 0, body = 0;
+    for (float yaw : {0.f, 70.f, 180.f, -130.f}) for (float roll : {0.f, 25.f, -25.f}) {
+        Vec3 prev{}, prevB{};
+        for (int k = -1200; k <= 1200; ++k) {   // a tenth of a degree at a time, from 120 down to 120 up
+            const float pitch = k * 0.1f;
+            const Quat q = Quat::axisAngle({0, 1, 0}, deg2rad(yaw)) * Quat::axisAngle({1, 0, 0}, deg2rad(pitch)) * Quat::axisAngle({0, 0, 1}, deg2rad(roll));
+            const Vec3 f = avatar::levelFacing(q);
+            if (k > -1200) worst = std::max(worst, length(f - prev));
+            prev = f;
+            Vec3 nose = q.rotate({0, 0, -1});
+            nose.y = 0;
+            if (std::fabs(pitch) < 59.f) off = std::max(off, length(normalize(nose) - f));
+            if (k % 5) continue;   // (the drawn body, half a degree at a time)
+            PlayerInput in;
+            in.headTracked = true;
+            in.head = {q, {0, 1.6f, 0}};
+            const avatar::Rig r = avatar::solveRig(in, in.avatar);
+            const Vec3 b = r.torso.q.rotate({0, 0, -1});
+            if (k > -1200) body = std::max(body, length(b - prevB));
+            prevB = b;
+        }
+    }
+    std::printf("       (the biggest step in 0.1 degrees of nod: %.2f degrees; the body's in 0.5: %.2f)\n", worst * 57.2958f, body * 57.2958f);
+    CHECK(worst < deg2rad(1.f), "nodding through straight up and straight down, the facing never turns round");
+    CHECK(off < 1e-4f, "up to 60 degrees of nod it is the nose's own, as ever");
+    CHECK(body < deg2rad(5.f), "nor does the drawn body");
 }
 
 int main(int argc, char** argv) {
@@ -9026,6 +9063,7 @@ int main(int argc, char** argv) {
     testBuzzFeel(tris);
     testHeldTrail();
     testArmsAndShield();
+    testLevelFacing();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
