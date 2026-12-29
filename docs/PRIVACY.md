@@ -1,6 +1,6 @@
 # Project Arena privacy policy
 
-_Last updated: 27 December 2026. Contact: vrsportsfan@gmail.com._
+_Last updated: 29 December 2026. Contact: vrsportsfan@gmail.com._
 
 Project Arena is a free, open-source VR game. This policy explains what the game and the community servers do with
 information about you.
@@ -242,7 +242,7 @@ for each lesson you passed: your best time, your best accuracy (how many of how 
 - **MENU → MY STATS → DELETE MY STATS** erases them together with your statistics. They are also removed 24 months
   after your last improvement.
 - Results that can't be real for a lesson (too fast, more throws than it has) are refused and noted in the server's log
-  with the player name.
+  with the player name. A new training best is noted there too: the player name, the lesson and the result.
 
 ## SOUND STUDIO votes (from version 0.3.16)
 

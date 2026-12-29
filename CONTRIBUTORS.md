@@ -32,6 +32,8 @@ each is credited here, and as the author of a credit commit, so GitHub lists the
 - **Three outfits redone** (0.3.32, sent through the studio's shared folder): the STREET JACKET (a clean collar and a
   zip to the top), the ARENA JERSEY (a clean hem) and the TRAINING TEE (its shoulder panels redrawn as clean yokes),
   both cuts of each, with their far models and designs.
+- **The wrist in a throw** (issue #36, 0.3.32): the cause found and measured, the gauntlet leaving the forearm's end and
+  bending off its line at release; the game's fix is the studio's own, built on that finding.
 - **The Shieldcaster** (0.3.33, sent through the studio's shared folder): the mechanism on the gauntlet that opens and
   raises the shield, its models, motion and light, and the GRAPPLER's cuff fitted to the forearm; built into
   app/src/aster_quest.h, with the casters seated on the other gauntlets in the game.
