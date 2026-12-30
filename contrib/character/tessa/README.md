@@ -1,5 +1,5 @@
 # Tessa
-by: Project Arena / CrossGenGaming
+by: astrobleem
 kind: character (head, hair, body) on the game's own nine-bone rig
 fits: feminine FACE 6; the hair, LOW PONYTAIL (14), fits both heads; the body is the feminine BUILD SOFT (any face, any outfit)
 notes: in the game as feminine FACE 6 (av_bhead_f5), HAIR LOW PONYTAIL (14) (av_hair_*) and BUILD SOFT: native/ holds the top and shorts

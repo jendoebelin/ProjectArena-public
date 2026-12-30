@@ -1,5 +1,5 @@
 # Rowan
-by: Project Arena / CrossGenGaming
+by: astrobleem
 kind: character (head, hair, body) on the game's own nine-bone rig
 fits: masculine FACE 6; the hair, SHORT CROP (13), fits both heads; the body is the masculine BUILD LEAN (any face, any outfit)
 notes: in the game as masculine FACE 6 (av_bhead_m5), HAIR SHORT CROP (13) (av_hair_*) and BUILD LEAN: native/ holds the top and shorts

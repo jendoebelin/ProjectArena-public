@@ -1,5 +1,5 @@
 # Sable
-by: Project Arena / CrossGenGaming
+by: astrobleem
 kind: character (head, hair, body) on the game's own nine-bone rig
 fits: feminine FACE 5; the hair, SIDE PART (11), fits both heads; the body is the feminine BUILD STRONG (any face, any outfit)
 notes: in the game as feminine FACE 5 (av_bhead_f4), HAIR SIDE PART (11) (av_hair_*) and BUILD STRONG: native/ holds the top and shorts

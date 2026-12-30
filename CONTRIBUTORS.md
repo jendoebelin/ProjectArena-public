@@ -14,6 +14,9 @@ each is credited here, and as the author of a credit commit, so GitHub lists the
   of the avatars' anatomy and clothing (brought in by tools/import_pr25.py).
 - **PELURU** (pull request #30, 0.3.22): the PELURU TUXEDO, the PELURU LAYERED DRESS, the SOMBRERO and the SUGAR SKULL
   mask, fitted to every body and face by tools/build_peluru.py.
+- **Two outfits and four characters** (0.3.27, sent to the studio): the DRAGON SILK QIPAO and the CHERRY POODLE SKIRT, and
+  Sable, Rook, Rowan and Tessa, whose heads, hair and bodies are FACE 5 and 6, HAIR 11 to 14 and the builds STRONG, LEAN
+  and SOFT; the skirt's wider swing and the dresses' country versions were added in the game.
 - **HOPLITE** (pull request #32, 0.3.28): the HOPLITE CUIRASS and HOPLITE CLOAK suits, the HOPLITE HELM and the leather
   strips, which the game wears as the HOPLITE PTERUGES, a lower body of its own; brought in by tools/import_hoplite.py, with
   the cloak's and the helm's horsehair's movement and the set's country colours added in the game.
